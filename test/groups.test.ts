@@ -65,6 +65,151 @@ const text = (s: string, key: Uint8Array): string => Buffer.from(seal(key, new T
 const openText = (ct: string, key: Uint8Array): string =>
   (JSON.parse(new TextDecoder().decode(open(key, Buffer.from(ct, 'base64')))) as { text: string }).text
 
+function botPurgeFixture(beforeSave?: (plain: string) => void) {
+  const { reg, saved } = makeRegistry(undefined, beforeSave)
+  const phone = new FakeWS('purge-owner'), bot = new FakeWS('purge-bot')
+  const { groupId, code } = createAndInvite(reg, phone, '私聊·待注销')
+  bind(reg, bot, { role: 'cli', cid: 'purge-machine' })
+  reg.handle(bot, JSON.stringify({ op: 'group-join', reqId: 'join', payload: { inviteCode: code, member: { name: '待注销', platform: 'claude' } } }))
+  const snapshot = ((bot.last().payload as GroupResult).data as { snapshot: { members: GroupMember[] } }).snapshot
+  const memberId = snapshot.members.find(m => m.name === '待注销')!.memberId
+  reg.handle(bot, JSON.stringify({ op: 'group-post', groupId, reqId: 'bot-post', payload: { memberId, ct: 'BOT_PURGE_CIPHERTEXT', readUpTo: 0 } }))
+  expect((bot.last().payload as GroupResult).ok).toBe(true)
+  reg.handle(phone, JSON.stringify({ op: 'group-post', groupId, reqId: 'owner-post', payload: { ct: 'OWNER_PURGE_CIPHERTEXT', readUpTo: 1 } }))
+  reg.onClose(bot)
+  reg.handle(phone, JSON.stringify({ op: 'group-keyslot-set', groupId, reqId: 'slot', payload: { groupId, memberId, slot: 'PRIVATE_KEY_SLOT' } }))
+  reg.handle(phone, JSON.stringify({ op: 'group-agent-code-set', groupId, reqId: 'agent-code', payload: { groupId } }))
+  const agentCode = ((phone.last().payload as GroupResult).data as { code: string }).code
+  const purge = (src = phone, target: string | undefined = memberId) => {
+    reg.handle(src, JSON.stringify({ op: 'group-bot-purge', groupId, reqId: 'purge', payload: { groupId, ...(target === undefined ? {} : { memberId: target }) } }))
+    return src.last().payload as GroupResult
+  }
+  const sync = () => {
+    reg.handle(phone, JSON.stringify({ op: 'group-sync', groupId, reqId: 'sync', payload: { afterSeq: 0 } }))
+    return phone.last().payload as GroupResult
+  }
+  return { reg, saved, phone, bot, groupId, code, memberId, agentCode, purge, sync }
+}
+
+test('永久注销私聊只清除指定数字人与群主的房间，密文、槽和邀请一并落盘移除', () => {
+  const f = botPurgeFixture()
+  const other = createAndInvite(f.reg, f.phone, '保留的共享项目')
+  const removed: Array<[string, string]> = []
+  f.reg.onMemberRemoved((groupId, memberId) => removed.push([groupId, memberId]))
+  for (const value of ['BOT_PURGE_CIPHERTEXT', 'OWNER_PURGE_CIPHERTEXT', 'PRIVATE_KEY_SLOT', f.code, f.agentCode]) expect(f.saved.at(-1)).toContain(value)
+  expect(f.purge()).toMatchObject({ ok: true, data: { purged: true, preserved: false } })
+  expect(f.reg.groupIds()).toEqual([other.groupId])
+  const disk = f.saved.at(-1)!
+  for (const value of [f.groupId, 'BOT_PURGE_CIPHERTEXT', 'OWNER_PURGE_CIPHERTEXT', 'PRIVATE_KEY_SLOT', f.code, f.agentCode]) expect(disk).not.toContain(value)
+  expect(makeRegistry(() => disk).reg.groupIds()).toEqual([other.groupId])
+  expect(f.sync()).toMatchObject({ ok: false, error: { code: 'no_group' } })
+  expect(removed).toContainEqual([f.groupId, f.memberId])
+  expect(f.phone.sent.map((_, index) => f.phone.env(index)).some(e => e.op === 'group-meta' && (e.payload as { event?: string }).event === 'dissolved' && e.groupId === f.groupId)).toBe(true)
+})
+
+test('永久注销私聊允许指定数字人已退群，仍按历史 memberId识别而不是名称', () => {
+  const f = botPurgeFixture()
+  f.reg.handle(f.bot, JSON.stringify({ op: 'group-leave', groupId: f.groupId, reqId: 'leave', payload: { groupId: f.groupId, memberId: f.memberId } }))
+  expect((f.bot.last().payload as GroupResult).ok).toBe(true)
+  expect(f.purge()).toMatchObject({ ok: true, data: { purged: true, preserved: false } })
+  expect(f.reg.groupIds()).toEqual([])
+})
+
+test('永久注销私聊拒绝非群主手机、CLI和访客，未注册连接也不能清理', () => {
+  const f = botPurgeFixture()
+  const other = new FakeWS('other'), guest = new FakeWS('guest'), unregistered = new FakeWS('unregistered')
+  bind(f.reg, other, { role: 'phone', phoneId: 'ph_2' })
+  bind(f.reg, guest, { role: 'guest' })
+  for (const src of [other, f.bot, guest, unregistered]) expect(f.purge(src)).toMatchObject({ ok: false, error: { code: 'not_member' } })
+  expect(f.reg.groupIds()).toEqual([f.groupId])
+})
+
+test('永久注销私聊保留有第三个当前成员的共享房间', () => {
+  const f = botPurgeFixture(), third = new FakeWS('third')
+  bind(f.reg, third, { role: 'cli', cid: 'third-machine' })
+  f.reg.handle(third, JSON.stringify({ op: 'group-join', reqId: 'third-join', payload: { inviteCode: f.code, member: { name: '其他数字人' } } }))
+  expect((third.last().payload as GroupResult).ok).toBe(true)
+  expect(f.purge()).toMatchObject({ ok: true, data: { purged: true, preserved: true } })
+  expect(f.reg.groupIds()).toEqual([f.groupId])
+  expect(f.sync()).toMatchObject({ ok: true, data: { msgs: expect.arrayContaining([expect.objectContaining({ ct: 'BOT_PURGE_CIPHERTEXT' })]) } })
+})
+
+test('永久注销私聊保留第三人已退出但仍有历史消息的共享房间', () => {
+  const f = botPurgeFixture(), third = new FakeWS('third')
+  bind(f.reg, third, { role: 'cli', cid: 'third-machine' })
+  f.reg.handle(third, JSON.stringify({ op: 'group-join', reqId: 'third-join', payload: { inviteCode: f.code, member: { name: '其他数字人' } } }))
+  const snapshot = ((third.last().payload as GroupResult).data as { snapshot: { members: GroupMember[] } }).snapshot
+  const thirdId = snapshot.members.find(m => m.name === '其他数字人')!.memberId
+  f.reg.handle(third, JSON.stringify({ op: 'group-post', groupId: f.groupId, reqId: 'third-post', payload: { memberId: thirdId, ct: 'OTHER_PERSON_HISTORY', readUpTo: 2 } }))
+  f.reg.handle(third, JSON.stringify({ op: 'group-leave', groupId: f.groupId, reqId: 'third-leave', payload: { memberId: thirdId } }))
+  expect(f.purge()).toMatchObject({ ok: true, data: { purged: true, preserved: true } })
+  expect(f.saved.at(-1)).toContain('OTHER_PERSON_HISTORY')
+})
+
+test('永久注销私聊不以名称猜测目标，不允许指定人类 memberId冒充数字人', () => {
+  const f = botPurgeFixture()
+  f.reg.handle(f.phone, JSON.stringify({ op: 'group-bot-purge', groupId: f.groupId, reqId: 'missing-bot', payload: { groupId: f.groupId } }))
+  expect(f.phone.last().payload).toMatchObject({ ok: true, data: { purged: true, preserved: true } })
+  expect(f.purge(f.phone, 'unknown-member')).toMatchObject({ ok: true, data: { purged: true, preserved: true } })
+  const state = JSON.parse(f.saved.at(-1)!)
+  const group = state.groups.find((g: { id: string }) => g.id === f.groupId)
+  const target = group.members.find(([id]: [string]) => id === f.memberId)[1]
+  target.human = true; target.phoneId = 'ph_2'
+  const restored = makeRegistry(() => JSON.stringify(state)).reg
+  bind(restored, f.phone, { role: 'phone', phoneId: 'ph_1' })
+  restored.handle(f.phone, JSON.stringify({ op: 'group-bot-purge', groupId: f.groupId, reqId: 'human-bot', payload: { groupId: f.groupId, memberId: f.memberId } }))
+  expect(f.phone.last().payload).toMatchObject({ ok: true, data: { purged: true, preserved: true } })
+  expect(restored.groupIds()).toEqual([f.groupId])
+  // 即使该人已离开，也不能把同一个目标 ID 的人类历史当作数字人内容清除。
+  group.members = group.members.filter(([id]: [string]) => id !== f.memberId)
+  group.msgs.find((m: GroupStoredMsg) => m.from.memberId === f.memberId).from.human = true
+  const withHumanHistory = makeRegistry(() => JSON.stringify(state)).reg
+  bind(withHumanHistory, f.phone, { role: 'phone', phoneId: 'ph_1' })
+  withHumanHistory.handle(f.phone, JSON.stringify({ op: 'group-bot-purge', groupId: f.groupId, reqId: 'human-history', payload: { groupId: f.groupId, memberId: f.memberId } }))
+  expect(f.phone.last().payload).toMatchObject({ ok: true, data: { purged: true, preserved: true } })
+})
+
+test('永久注销私聊持久化失败恢复房间、不广播，重试落盘成功后才完成', () => {
+  let failSave = false
+  const f = botPurgeFixture(() => { if (failSave) throw new Error('disk unavailable') })
+  const dissolved = () => f.phone.sent.map((_, index) => f.phone.env(index)).filter(e => e.op === 'group-meta' && (e.payload as { event?: string }).event === 'dissolved')
+  failSave = true
+  for (let attempt = 0; attempt < 2; attempt++) {
+    expect(f.purge()).toMatchObject({ ok: false, error: { code: 'storage_error' } })
+    expect(f.reg.groupIds()).toEqual([f.groupId])
+    expect(dissolved()).toEqual([])
+    expect(f.saved.at(-1)).toContain('BOT_PURGE_CIPHERTEXT')
+  }
+  failSave = false
+  expect(f.purge()).toMatchObject({ ok: true, data: { purged: true, preserved: false } })
+  expect(dissolved()).toHaveLength(1)
+  expect(makeRegistry(() => f.saved.at(-1)!).reg.groupIds()).toEqual([])
+  expect(f.purge()).toMatchObject({ ok: true, data: { purged: true, preserved: false } })
+  expect(dissolved()).toHaveLength(1)
+})
+
+test('永久注销私聊缺房幂等回执仍要求已认证手机身份及有效群编号', () => {
+  const { reg } = makeRegistry(), phone = new FakeWS('phone'), cli = new FakeWS('cli')
+  bind(reg, phone, { role: 'phone', phoneId: 'ph_1' }); bind(reg, cli, { role: 'cli', cid: 'machine' })
+  for (const src of [phone, cli]) {
+    reg.handle(src, JSON.stringify({ op: 'group-bot-purge', groupId: 'missing-room', reqId: 'missing', payload: { groupId: 'missing-room' } }))
+    expect(src.last().payload).toMatchObject(src === phone ? { ok: true, data: { purged: true, preserved: false } } : { ok: false, error: { code: 'not_member' } })
+  }
+  reg.handle(phone, JSON.stringify({ op: 'group-bot-purge', reqId: 'invalid', payload: {} }))
+  expect(phone.last().payload).toMatchObject({ ok: false })
+})
+
+test('永久注销私聊在旧消息已裁剪、无法证明全部历史专属时保守保留', () => {
+  const f = botPurgeFixture()
+  const state = JSON.parse(f.saved.at(-1)!)
+  state.groups.find((g: { id: string }) => g.id === f.groupId).baseSeq = 40
+  const restored = makeRegistry(() => JSON.stringify(state)).reg
+  bind(restored, f.phone, { role: 'phone', phoneId: 'ph_1' })
+  restored.handle(f.phone, JSON.stringify({ op: 'group-bot-purge', groupId: f.groupId, reqId: 'trimmed', payload: { groupId: f.groupId, memberId: f.memberId } }))
+  expect(f.phone.last().payload).toMatchObject({ ok: true, data: { purged: true, preserved: true } })
+  expect(restored.groupIds()).toEqual([f.groupId])
+})
+
 // ─── 基本流程 ───────────────────────────────────────────────────────────────
 
 test('建群 → 邀请 → join → post 广播双方可见,relay 存的是密文', () => {

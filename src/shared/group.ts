@@ -34,6 +34,9 @@ export type GroupOp =
   | 'group-leave'
   // 手机→relay:解散。payload: {groupId}。
   | 'group-dissolve'
+  // 群主手机→relay:永久注销数字人时清理专属私聊。payload: GroupBotPurgeReq。
+  // 其他成员/历史参与者存在或历史不完整时保留整群，返回 {purged:true,preserved:true}。
+  | 'group-bot-purge'
   // 手机→relay:群钥密文槽下发。payload: {groupId, memberId, slot} —— slot =
   // b64(临时公钥(32B) || seal(临时私钥×成员公钥 派生键, 群钥))。relay 存槽并转发给成员机,
   // 永不解槽(E2E 群钥定案:relay 全程只见密文)。
@@ -180,6 +183,12 @@ export interface GroupAckReq {
 
 /** group-leave 的 payload。memberId 语义同 GroupPostReq;手机端省略。 */
 export interface GroupLeaveReq {
+  groupId: string;
+  memberId?: string;
+}
+
+/** 仅凭持久 memberId识别待注销数字人，缺省时只能清理群主自己的空房间。 */
+export interface GroupBotPurgeReq {
   groupId: string;
   memberId?: string;
 }

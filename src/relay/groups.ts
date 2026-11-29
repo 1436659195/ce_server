@@ -19,6 +19,7 @@ import { randomBytes } from 'node:crypto'
 import {
   GROUP_LIMITS,
   type GroupAckReq,
+  type GroupBotPurgeReq,
   type GroupEnvelope,
   type GroupAgentCodeInfo,
   type GroupHireInfo,
@@ -527,6 +528,55 @@ export class GroupRegistry {
       this.fanout.delete(env.groupId!)
       this.save()
       this.reply(src, { reqId: env.reqId ?? '', ok: true })
+    },
+
+    'group-bot-purge': (src, id, env) => {
+      if (id.role !== 'phone' || !id.phoneId) {
+        this.reply(src, err('not_member', '只有已认证群主手机能清理数字人私聊'), env.reqId)
+        return
+      }
+      const p = env.payload as GroupBotPurgeReq | undefined
+      const groupId = env.groupId
+      if (typeof groupId !== 'string' || !groupId || p?.groupId !== groupId) {
+        this.reply(src, err('no_group', '缺有效群编号'), env.reqId)
+        return
+      }
+      const g = this.groups.get(groupId)
+      if (!g) {
+        this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { purged: true, preserved: false } })
+        return
+      }
+      if (id.phoneId !== g.ownerPhoneId) {
+        this.reply(src, err('not_member', '只有群主能清理数字人私聊'), env.reqId)
+        return
+      }
+      const memberId = typeof p.memberId === 'string' && p.memberId ? p.memberId : undefined
+      const ownerIds = new Set([...g.members.values()].filter(m => m.human === true && m.phoneId === g.ownerPhoneId && !m.guest).map(m => m.memberId))
+      // 历史 from 不含 phoneId；只接受仍在成员表中经认证的群主 ID，不凭名称猜测。
+      const exclusivelyOwned = (m: Pick<GroupMember, 'memberId' | 'human' | 'guest'>) =>
+        m.human === true && !m.guest && ownerIds.has(m.memberId) || m.human !== true && memberId !== undefined && m.memberId === memberId
+      // 旧消息裁剪后无法证明早期没有第三人，因此不把旧共享房误判成数字人私聊。
+      if (!ownerIds.size || g.baseSeq > 1 || [...g.members.values(), ...(this.pendingLeaves.get(groupId)?.values() ?? [])].some(m => !exclusivelyOwned(m)) || g.msgs.some(m => !exclusivelyOwned(m.from))) {
+        this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { purged: true, preserved: true } })
+        return
+      }
+      this.groups.delete(groupId)
+      if (!this.save()) {
+        this.groups.set(groupId, g)
+        this.reply(src, err('storage_error', '私聊清理状态保存失败，请保持连接并重试'), env.reqId)
+        return
+      }
+      this.broadcast(groupId, { op: 'group-meta', groupId, payload: { event: 'dissolved', groupId } satisfies GroupMetaEvent })
+      const removed = new Map([...g.members, ...(this.pendingLeaves.get(groupId) ?? [])])
+      this.pendingLeaves.delete(groupId)
+      for (const memberId of removed.keys()) {
+        this.unbindMember(groupId, memberId)
+        for (const cb of this.memberRemovedListeners) {
+          try { cb(groupId, memberId) } catch { /* 观察者失败不回滚已保存的清理 */ }
+        }
+      }
+      this.fanout.delete(groupId)
+      this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { purged: true, preserved: false } })
     },
 
     'group-keyslot-set': (src, id, env) => {
