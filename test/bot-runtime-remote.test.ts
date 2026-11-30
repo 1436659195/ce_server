@@ -27,6 +27,7 @@ function fixture(withComputer: boolean) {
   const sent: RuntimeReply[] = []
   const routerContexts: any[] = []
   const channelCalls: Array<Record<string, unknown>> = []
+  const channels: RemoteChannel[] = []
   const replies = new Map<string, string[]>()
   let workerTool: ((call: CodexToolCall) => Promise<unknown>) | undefined
   const service = new BotRuntimeService({
@@ -54,6 +55,7 @@ function fixture(withComputer: boolean) {
         close: () => { ;(channel as { isOpen: boolean }).isOpen = false },
         emit: (text: string) => channel.onOutput('5', text),
       } as RemoteChannel & { emit: (t: string) => void }
+      channels.push(channel)
       return channel
     },
     createClient: (role, options) => {
@@ -87,8 +89,28 @@ function fixture(withComputer: boolean) {
     await until(() => workerTool !== undefined)
     return workerTool!({ tool, arguments: args, threadId: 'worker-thread', turnId: 'wt', callId: 'c1' } as CodexToolCall)
   }
-  return { store, service, sent, routerContexts, channelCalls, replies, send, call }
+  return { store, service, sent, routerContexts, channelCalls, channels, replies, send, call }
 }
+
+test('远端断线后查询保留原命令结果，输入不落到新终端，只有新命令才重连', async () => {
+  const f = fixture(true)
+  f.send('检查远程电脑')
+  f.replies.set('echo original', ['original'])
+  const original = await f.call('remote_run', { computerId: COMPUTER.id, command: 'echo original' }) as RemoteRunResult
+  f.channels[0].onState('offline')
+  expect(await f.call('remote_poll', { computerId: COMPUTER.id, opId: original.opId })).toMatchObject({ state: 'done', output: 'original\n' })
+  await expect(f.call('remote_input', { computerId: COMPUTER.id, text: 'MUST_NOT_SEND' })).rejects.toThrow(/断开|中断/)
+  expect(f.channelCalls.filter(c => c.op === 'createTerminal')).toHaveLength(1)
+  expect(await f.call('remote_run', { computerId: COMPUTER.id, command: 'echo recovered' })).toMatchObject({ state: 'done', exitCode: 0 })
+  expect(f.channelCalls.filter(c => c.op === 'createTerminal')).toHaveLength(2)
+})
+
+test('关闭远程会话是幂等操作，不为关闭而连接并创建新终端', async () => {
+  const f = fixture(true)
+  f.send('检查远程电脑')
+  for (let i = 0; i < 2; i++) expect(await f.call('remote_close', { computerId: COMPUTER.id })).toMatchObject({ closed: true })
+  expect(f.channelCalls).toHaveLength(0)
+})
 
 test('挂了电脑的数字人才有远程工具;没挂的没有;和基础工具不重名', () => {
   const base = FULL_ACCESS_WORKER_TOOLS.map(t => t.name)

@@ -32,7 +32,7 @@ function nextCheck(d: AutomationDefinition, now: number): number | undefined {
 }
 /** Uses the runtime's SAME connection so accepting work and consuming an occurrence commit together. */
 export class AutomationStore {
-  constructor(private readonly db: Database) {
+  constructor(private readonly db: Database, private readonly isPurged: (botId: string) => boolean) {
     for (const table of ['automation_jobs', 'automation_occurrences']) db.exec(`CREATE TABLE IF NOT EXISTS ${table}(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL,body TEXT NOT NULL CHECK(json_valid(body))); CREATE INDEX IF NOT EXISTS ${table}_bot ON ${table}(bot_id);`)
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS automation_creation ON automation_jobs(bot_id,json_extract(body,'$.creationKey'));
       CREATE UNIQUE INDEX IF NOT EXISTS automation_occurrence_key ON automation_occurrences(bot_id,json_extract(body,'$.key'));
@@ -48,6 +48,7 @@ export class AutomationStore {
   }
   saveJob(job: AutomationJob): void { this.write('automation_jobs', job) }
   private write(table: string, record: { id: string; botId: string }): void {
+    if (this.isPurged(record.botId)) throw new Error('数字人已永久注销，不能写入自动事件')
     this.db.query(`INSERT INTO ${table}(id,bot_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE bot_id=excluded.bot_id`).run(record.id, record.botId, JSON.stringify(record))
   }
   jobs(botId?: string, status?: AutomationJob['status']): AutomationJob[] {

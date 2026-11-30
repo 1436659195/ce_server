@@ -78,14 +78,13 @@ export function buildFixture(s: ConversationScenario, platform: 'codex' | 'claud
     artifactIds: artifacts.map(a => a.id), artifactSummaries: artifacts.map(a => ({ artifactId: a.id, hash: a.hash, revision: a.revision, summary: s.worker!.text,
       requirements: task.acceptance, checks: s.worker!.checks, limitations: [] })),
   } : undefined
-  const text = routerContext({ bot, profile: '负责示例工程维护，也和用户自然聊天。', inputs, input: inputs.at(-1), messages,
+  const text = routerContext({ bot, now: anchor + (history.length + inputs.length + 1) * 1000, profile: '负责示例工程维护，也和用户自然聊天。', inputs, input: inputs.at(-1), messages,
     previousReplies: history.flatMap((m, i) => m.role === 'router' ? [{ text: m.text, createdAt: anchor + i * 1000, taskId: task?.id, caseId: task?.caseId }] : []),
     cases, tasks: task ? [task] : [], relatedTaskIds: task ? [task.id] : [], artifacts,
     workerMessage, workerRequest: task?.goal, workerArtifacts: artifacts.map(a => ({ id: a.id, name: a.name!, mime: a.mime, size: a.size })),
     memories: { long: memories.map(memorySummary), mid: [], overflow: 0, revision: 'eval-v1', retrieval: { mode: 'keyword' } }, experienceSummaries: [],
   })
   const context = JSON.parse(text)
-  context.observedAt = anchor + (history.length + inputs.length + 1) * 1000
   const bindings = { policyRevision: 1, currentInputIds: inputs.map(m => m.id), workerReplyId: workerMessage?.id,
     workerSource: { worker: !!workerMessage, files: !!artifacts.length },
     tasks: new Map(task ? [[task.id, { revision: 1, questionId: task.question?.id, caseId: task.caseId }]] : []),

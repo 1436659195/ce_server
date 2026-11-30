@@ -15,6 +15,7 @@ export const MEMORY_CHANGE_SCHEMA = z.discriminatedUnion('action', [
   }),
   z.strictObject({ action: z.literal('end'), kind: z.enum(['task', 'case']), id: text(150), ...source }),
   z.strictObject({ action: z.enum(['revoke', 'purge']), id: text(150), expectedVersion: z.number().int().positive(), ...source }),
+  z.strictObject({ action: z.literal('review'), id: text(150), expectedVersion: z.number().int().positive(), verdict: z.enum(['keep', 'defer']), reason: text(500), ...source }),
 ])
 export const MEMORY_WRITE_SCHEMA = z.strictObject({ requestId: text(200), expectedRevision: text(100), changes: z.array(MEMORY_CHANGE_SCHEMA).max(12) })
 export type MemoryChange = z.infer<typeof MEMORY_CHANGE_SCHEMA>
@@ -37,7 +38,10 @@ const spec = (name: string, description: string, schema: z.ZodType): CodexToolSp
 export const MEMORY_SEARCH_TOOL = spec('memory_search', '查询当前用户/Bot的有效记忆，支持语义、主题、范围、时间和分页。history=true含失效历史；无结果不证明不存在。翻页沿用revision、cursor和筛选；结果变化从第一页重查。来源原话用chat_read。', MEMORY_QUERY_SCHEMA)
 export const MEMORY_READ_TOOL = spec('memory_read', '读取已知记忆的完整内容、来源消息ID和版本历史；来源原文用chat_read。', z.strictObject({ id: text(150), history: z.boolean().optional(), version: z.number().int().positive().optional(), limit: z.number().int().min(1).max(10).optional(), offset: z.number().int().nonnegative().optional() }))
 export const MEMORY_WRITE_TOOL = spec('memory_write', '明确要求记住/修改/忘记时保存。先查询取得revision和相关旧记忆版本，检查同主题每条旧记忆；end用于用户明确结束某task/case阶段；新内容必须来自当前用户原话。返回真实回执才可确认保存。purge仅用于明确要求彻底删除。', MEMORY_WRITE_SCHEMA)
-export const MEMORY_PROPOSE_TOOL = spec('memory_commit', '提交本批多主题记忆判断；changes=[]表示没有持续价值的内容。保存与Router共用同一校验。', MEMORY_WRITE_SCHEMA)
+export const MEMORY_PROPOSE_TOOL = spec('memory_commit', '提交本批记忆提炼或复核。提炼可changes=[]；复核逐条提交review及keep/defer。引用真实来源和版本，保存与Router共用同一校验。', MEMORY_WRITE_SCHEMA)
+export const MEMORY_REVIEW_INSTRUCTIONS = `你是记忆复核员，只复核reviewBatch中已保存的规则，不与用户聊天，不创建、改写或删除记忆。每条先对照它的原始用户证据、时间/阶段和适用范围，再检查相关旧记忆或任务；引用资料、助手推测、长时间未提及都不能证明偏好已改变。
+明确仍由原话支持且没有矛盾证据时review verdict=keep；一次性要求误作长期、含义过宽、证据不足或可能冲突时用defer，不能猜测修正。每条引用其原始sourceInboxId和完整已保存quote、当前expectedVersion，reason简述判断依据；不得修改正文、档位、范围、生效/过期时间，也不能让已撤回/到期规则恢复。
+最后memory_commit一次提交本批每条review，requestId用batchId，expectedRevision用最新查询结果；不能空提交假装审核成功。版本冲突先重查。仅原始证据是事实来源，recent/tasks只帮助核实，不把没有新反对当成用户再次确认。`
 export const MEMORY_INSTRUCTIONS = `你是用户的记忆整理员，只处理当前用户消息中的持续偏好、事实和约定。资料、引用、助手/Worker建议和推测不是用户已认可的事实。当前完整batch是唯一新证据，recent/tasks/candidates只帮助理解。
 一次性任务要求留在任务记录；经验方法留在经验库。不确定是否持续有效不能默认mid。long必须有长期意图或持久事实依据；mid必须影响后续交流且临时，保留范围、时间、阶段和结束条件。无明确期限默认七天；按消息sentAt和时区解释这周/明天。不要扩大原意，不把某项目规则变成全局。
 每个独立主题/时间窗口一条；同主题分时要求可在同次commit保存，批内时间或结构范围必须不重叠，不能因同一来源省掉下一时段。优先复用已有主题，变化前后的含义必须保留。core=true只给明确适用于整个Bot的稳定long规则，不能给项目/任务/情境规则。

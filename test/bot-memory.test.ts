@@ -19,7 +19,7 @@ function memory(p: Partial<RuntimeMemory> & Pick<RuntimeMemory, 'id' | 'prompt'>
   const now = Date.now()
   return { botId: 'b', channel: 'dm', senderId: 'owner', tier: 'long', status: 'active', source: { inboxId: `msg-${p.id}`, quote: p.prompt, context: '', sentAt: now }, triggers: { count: 0 }, createdAt: now, updatedAt: now, ...p }
 }
-function fixture(options: { tickMs?: number; memoryEmbedding?: MemoryEmbedding; getBot?: (botId: string) => RuntimeBot } = {}) {
+function fixture(options: { tickMs?: number; memoryEmbedding?: MemoryEmbedding; getBot?: (botId: string) => RuntimeBot; purgeSessions?: ConstructorParameters<typeof BotRuntimeService>[0]['purgeSessions'] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-memory-'))
   const store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
   const bot: RuntimeBot = { botId: 'b', name: '小林', groupId: 'dm', ownerPhoneId: 'owner', sourceCwd: dir, directory: dir, platform: 'codex', policyRevision: 1, commandSandbox: false,
@@ -55,7 +55,7 @@ function fixture(options: { tickMs?: number; memoryEmbedding?: MemoryEmbedding; 
         return { threadId, turnId, done }
       }, steer: async () => '', interrupt: async () => {}, close: async () => { resolve?.({ id: 'closed', status: 'interrupted' }) } }
   }
-  const serviceOptions = { memoryEmbedding: options.memoryEmbedding, store, rootDir: dir, routerQuietMs: 0, bubbleGapMs: 0, tickMs: options.tickMs ?? 3_600_000, getBot: options.getBot ?? (() => bot), sendReply: async (reply: RuntimeReply) => { sent.push(reply) }, checkAccess: async () => { throw new Error('no worker') }, openTools: () => { throw new Error('no worker') }, createClient }
+  const serviceOptions = { purgeSessions: options.purgeSessions, memoryEmbedding: options.memoryEmbedding, store, rootDir: dir, routerQuietMs: 0, bubbleGapMs: 0, tickMs: options.tickMs ?? 3_600_000, getBot: options.getBot ?? (() => bot), sendReply: async (reply: RuntimeReply) => { sent.push(reply) }, checkAccess: async () => { throw new Error('no worker') }, openTools: () => { throw new Error('no worker') }, createClient }
   let service = new BotRuntimeService(serviceOptions)
   store.saveSettings({ ...store.settings('b'), mode: 'router-worker', revision: 1 })
   let seq = 0
@@ -68,6 +68,19 @@ function fixture(options: { tickMs?: number; memoryEmbedding?: MemoryEmbedding; 
 
 const change = (payload: any, extra: Record<string, unknown> = {}) => ({ action: 'save', tier: 'long', kind: 'preference', topic: '回复长度', prompt: '回复保持简短', core: true, sourceInboxId: payload.batch[0].id, quote: payload.batch[0].text.slice(0, 100), ...extra })
 const command = (payload: any, changes: unknown[]) => ({ requestId: payload.batchId, expectedRevision: payload.revision, changes })
+
+test('ephemeral Router and memory sessions remain in the purge ledger after a runtime restart', async () => {
+  const purged: Array<{ platform: string; id: string }> = []
+  const f = fixture({ tickMs: 10, purgeSessions: sessions => { purged.push(...sessions) } })
+  f.proposals.push(p => command(p, [change(p)]))
+  const message = f.send('以后回复简短。'); await until(() => f.turns.length === 1)
+  await f.turns[0].decide({ replies: ['好。'] }); f.turns[0].finish()
+  await until(() => f.store.inbox(message.id)?.memoryJob?.state === 'done')
+  await f.restart()
+  await f.service.purgeBot('b', { platform: 'codex' })
+  expect(purged).toContainEqual({ platform: 'codex', id: 'thread' })
+  expect(purged).toContainEqual({ platform: 'codex', id: 'memory-thread' })
+})
 
 test('background sees full messages, commits multiple topics through the shared writer and records real success', async () => {
   const f = fixture({ tickMs: 10 })
@@ -245,4 +258,46 @@ test('background commits both time windows from a single message in one atomic m
   expect(f.store.inbox(msg.id)?.memoryJob?.state).toBe('done')
   expect(f.state.memoryCalls).toBe(1)
   expect(f.store.memories('b').map(m => m.prompt)).toEqual(['简短回复', '详细回复'])
+})
+
+
+test('idle memory maintenance semantically reviews flagged records through the existing client and writer', async () => {
+  const f = fixture({ tickMs: 10 })
+  const source = f.store.receive({ botId: 'b', groupId: 'dm', seq: 501, senderId: 'owner', memberId: 'om', text: '以后回复简短。', createdAt: Date.now() - 40 * DAY })
+  f.store.markInput(source.id, 'routed')
+  f.store.saveMemory(memory({ id: 'review-me', version: 1, prompt: '回复保持简短', needsReview: true, createdAt: source.createdAt, source: { inboxId: source.id, quote: source.text, context: '', sentAt: source.createdAt } }))
+  f.proposals.push(p => ({ requestId: p.batchId, expectedRevision: p.revision, changes: [{ action: 'review', id: 'review-me', expectedVersion: 1, sourceInboxId: source.id, quote: source.text, verdict: 'keep', reason: '原话明确长期简短，无冲突' }] }))
+  await until(() => f.store.memory('review-me')?.needsReview === false)
+  expect(f.state.memoryCalls).toBe(1)
+  expect(f.memoryPayloads[0].reviewBatch[0].memory.id).toBe('review-me')
+  expect(f.store.memory('review-me')?.lastReviewedAt).toBeGreaterThan(0)
+  expect(f.sent).toHaveLength(0)
+  await f.restart(); await Bun.sleep(30); expect(f.state.memoryCalls).toBe(1)
+})
+
+test('ordinary extraction cannot clear a review flag even when the original evidence is in its own batch', async () => {
+  const f = fixture(), source = f.send('以后回复保持简短。')
+  await until(() => f.turns.length === 1)
+  await f.turns[0].decide({ replies: ['好。'] }); f.turns[0].finish()
+  f.store.saveMemory(memory({ id: 'flagged', version: 1, prompt: '回复保持简短', needsReview: true, nextReviewAt: Date.now() + DAY, source: { inboxId: source.id, quote: source.text, context: '', sentAt: source.createdAt } }))
+  f.proposals.push(p => command(p, [{ action: 'review', id: 'flagged', expectedVersion: 1, sourceInboxId: source.id, quote: source.text, verdict: 'keep', reason: '原话支持' }]))
+  ;(f.service as any).runMemoryJobs('b')
+  await until(() => f.store.inbox(source.id)?.memoryJob?.state === 'failed')
+  expect(f.memoryPayloads[0].reviewBatch).toBeUndefined()
+  expect(f.store.inbox(source.id)?.memoryJob?.error).toContain('普通记忆提炼不能执行复核')
+  expect(f.store.memory('flagged')).toMatchObject({ needsReview: true, version: 1 })
+})
+
+test('semantic review cannot create a new memory from its original evidence', async () => {
+  const f = fixture(), source = f.store.receive({ botId: 'b', groupId: 'dm', seq: 501, senderId: 'owner', memberId: 'om', text: '以后回复简短。', createdAt: Date.now() - 40 * DAY })
+  f.store.markInput(source.id, 'routed')
+  f.store.saveMemory(memory({ id: 'review-only', version: 1, prompt: '回复保持简短', needsReview: true, source: { inboxId: source.id, quote: source.text, context: '', sentAt: source.createdAt } }))
+  f.proposals.push(p => command(p, [change(p, { topic: '新偏好', prompt: '擅自创建的新偏好', quote: source.text })]))
+  ;(f.service as any).runMemoryJobs('b')
+  await until(() => f.store.memoryLog('b').some(log => log.note?.includes('复核失败')))
+  expect(f.memoryPayloads[0].reviewBatch[0].memory.id).toBe('review-only')
+  expect(f.store.memories('b')).toHaveLength(1)
+  expect(f.store.memory('review-only')).toMatchObject({ needsReview: true, version: 1, prompt: '回复保持简短' })
+  expect(f.store.memoryLog('b').some(log => log.note?.includes('只能逐条复核本批记忆'))).toBe(true)
+  expect(f.sent).toHaveLength(0)
 })

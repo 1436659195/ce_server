@@ -1,3 +1,4 @@
+import type { ContactPatch, ContactView } from './proactive'
 import type { BotOperation, BotPermissions } from '../bot-permissions'
 
 /** 聊天中仅传引用；路径和操作者身份由本机账本保存。 */
@@ -25,6 +26,7 @@ export interface RuntimeSettings {
   /** 有主人消息的前台轮次累计数；不决定记忆有效期。 */
   rounds?: number
 }
+export type RuntimeSettingsPatch = Partial<Pick<RuntimeSettings, 'mode' | 'profile' | 'model'>> & { proactive?: ContactPatch }
 /** Reusable content is separate from the delivery report and belongs to one Bot. */
 export interface ExperienceScope { project?: string; service?: string; os?: string; versionRange?: string | null; version?: string }
 export interface ExperienceRef { experienceId: string; version: number }
@@ -78,6 +80,8 @@ export interface RuntimeMemory {
   supersedes?: string; supersededBy?: string; suppressedBy?: string; revokedReason?: string
   /** 长期 30 天没被触发：进「待你看一眼」，只提示不删。 */
   needsReview?: boolean
+  /** 自动复核只更新审核时间，不延长记忆有效期。 */
+  lastReviewedAt?: number; nextReviewAt?: number
   createdAt: number; updatedAt: number
 }
 export type MemoryLogAction = 'create' | 'duplicate' | 'supersede' | 'promote' | 'expire' | 'suppress' | 'unsuppress' | 'revoke' | 'review' | 'update' | 'override' | 'purge'
@@ -137,10 +141,14 @@ export interface RuntimeRemoteOp {
   finishedAt?: number
 }
 export interface RuntimeInbox {
+  /** Peer messages are Bot facts, never fabricated owner instructions. */
+  author?: 'human' | 'bot'; peerRequestId?: string; rootSourceId?: string; sourceSeq?: number
   id: string; botId: string; groupId: string; seq: number; senderId: string; memberId: string
   text: string; createdAt: number; state: 'pending' | 'routed' | 'failed'; error?: string; decision?: unknown
   /** 本机持久化接收时间，收消息等待不信任客户端时钟。 */
   receivedAt?: number
+  conversationEpoch?: number; mentioned?: boolean; executionBotId?:string
+  relevance?: { decision: 'relevant' | 'irrelevant' | 'uncertain'; checkedAt: number }
   targetTaskId?: string; questionId?: string
   attachments?: RuntimeAttachment[]
   /** 主人撤回了这条消息：本地原文清空，以它为来源的规矩作废。 */
@@ -165,11 +173,15 @@ export interface RuntimeMandate {
 }
 export type RuntimeTaskState = 'queued' | 'running' | 'waiting_user' | 'completed' | 'stopping' | 'stopped' | 'recovering' | 'failed'
 export interface RuntimeTask {
+  publicSummary?:string
+  publicResult?:{text:string;artifactIds:string[];sourceIds:string[];revision:number}
+  peerWait?: { requestId: string; runId: string }
+  peer?: { external?:boolean; requestId: string; rootId: string; rootTaskId: string; rootBotId: string; rootSourceId: string; parentRequestId?: string }
   /** A scheduled task references its actual source message and a separately persisted trigger. */
   automationOccurrenceId?: string
   id: string; botId: string; caseId: string; originInputId: string; groupId: string; requesterMemberId: string
   goal: string; acceptance: string[]; mandate: RuntimeMandate; state: RuntimeTaskState; revision: number
-  summary: string; createdAt: number; updatedAt: number; latestRunId?: string; error?: string
+  summary: string; createdAt: number; updatedAt: number; queuedAt?: number; latestRunId?: string; error?: string
   executionGuidance?: string
   experienceRefs?: ExperienceRef[]
   review?: { state: 'pending' | 'approved' | 'changes_requested'; rounds: number; feedback?: string }
@@ -196,6 +208,7 @@ export interface RuntimeTask {
   resumeIntent?: { requestId: string; actor: string; requestedAt: number; expiresAt: number; expired?: true; inputIds?: string[] }
 }
 export interface RuntimeTaskInput {
+  author?: 'human' | 'bot'; peerRequestId?: string; rootSourceId?: string; sourceSeq?: number
   id: string; botId: string; taskId: string; inboxId: string; kind: 'append' | 'ask_worker' | 'answer' | 'correction'
   text: string; revision: number; delivery: 'pending' | 'accepted' | 'unknown'; consumedAt?: number
   resolution?: string; createdAt: number
@@ -205,7 +218,15 @@ export interface RuntimeTaskInput {
   attachments?: RuntimeAttachment[]
 }
 export interface RuntimeRun {
+  inputRevision?:number
+  sourceRefs?:Array<{id:string;version:number}>
+  conversationId?:string
   id: string; botId: string; taskId: string; threadId?: string; turnId?: string
+  /** Remote grant identities, no credentials; retained while exit is unknown. */
+  remoteClaims?: Array<{ key: string; computerId: string }>
+  clientExited?: true
+  /** Advisory write scope, held until explicitly released or confirmed run exit. */
+  changeClaims?: string[]
   state: 'starting' | 'running' | 'draining' | 'exited' | 'unknown'; createdAt: number; updatedAt: number
   reconciliation?: { actor: string; at: number; note: string; confirmedStopped: true }
 }
@@ -217,6 +238,10 @@ export interface RuntimeOperation {
   reconciliation?: { actor: string; at: number; note: string; confirmedStopped: true }
 }
 export interface RuntimeReply {
+  /** Exact host-approved fragment delivery; never accepted from model output. */
+  sharingFragmentId?: string
+  conversationEpoch?:number
+  sourceRefs?:Array<{id:string;version:number}>
   lesson?: Omit<ExperienceSaveCommand, 'requestId'>
   experienceUsage?: ExperienceUsageReport[]
   automationOccurrenceId?: string
@@ -236,6 +261,7 @@ export interface RuntimeReply {
   /** 仅v1升级迁移标记：旧版本已经开始发送的消息，保持原ID/正文完成传输重试。 */
   legacyDeliveryRecovery?: true
   /** 不阻塞提问的再次提醒：前台可以决定不再提（0 个气泡并写依据）。 */
+  proactiveRunId?: string
   followupReminder?: true
 }
 export interface RuntimeArtifactSummaryInput {
@@ -249,7 +275,12 @@ export interface RuntimeArtifact {
   name?: string
 }
 export interface RuntimeView {
-  protocol: 1; settings: RuntimeSettings; capabilities: { activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean }
+  sharings?:Array<Pick<import('./sharing').SharingProposal,'id'|'revision'|'state'|'sourceId'|'sourceVersion'|'targetId'|'targetEpoch'|'text'|'attachments'|'recipientIds'|'fragmentId'>>
+  conversationId?: string
+  collaborations?: Array<{id:string;revision:number;state:'pending'|'approved'|'rejected'|'revoked'|'expired';initiator:{botId:string;name:string};helper:{botId:string;name:string};beneficiary:{botId:string;name:string};taskId:string;goal:string;machineId:string;directory:string;operations:Array<'read'|'create'|'edit'|'delete'|'execute'>;expiresAt:number;error?:string}>
+  roles?: import('./conversations').ConversationRole[]
+  protocol: 1; settings: RuntimeSettings; capabilities: { groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1 }
+  proactive?: ContactView
   cases: RuntimeCase[]; tasks: RuntimeTask[]; inputs: RuntimeTaskInput[]; artifacts: Array<Omit<RuntimeArtifact, 'path'>>
   operations: Array<{ id: string; taskId: string; tool: string; state: RuntimeOperation['state']; summary: string; error?: string; canReconcile: boolean }>
   recoveries: Array<{ taskId: string; runIds: string[]; canReconcile: boolean }>

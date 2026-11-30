@@ -22,7 +22,7 @@ import { sharedSecret, seal, open } from '../shared/crypto'
 import { encodeFrame, decodeFrame, FrameType, type Frame } from '../shared/frame'
 import { detectServers, isAlive, toLoopback, resolveOsRoot } from './jupyter-detect'
 import { launchJupyter } from './jupyter-launch'
-import { makeJupyterClient, handleRpc, listTerminalsRetry, toRemoteTerminals, type RpcRequest, type RpcResponse } from './bridge'
+import { deleteJupyterTerminal, makeJupyterClient, handleRpc, listTerminalsRetry, toRemoteTerminals, type RpcRequest, type RpcResponse } from './bridge'
 import { runPreflight, type PreflightItem } from './preflight'
 import { KernelManager } from './kernels'
 import { UploadSessions } from './uploads'
@@ -35,7 +35,10 @@ import { loadOrCreateIdentity } from './identity'
 import { handleHttpProxy, type HttpProxyRequest } from './http-proxy'
 import { tryAcquire } from './ownership'
 import { TermRegistry, gateAttach, type AttachGate } from './term-registry'
-import { RemoteGrants, cwdWithinGrant, grantHandshake, grantRpcAllowed, grantTerminalAllowed, grantTicket, normalizeLogical, resolveGrantDirectory, type RemoteGrant } from './remote-grants'
+import { RemoteGrants, cwdWithinGrant, grantHandshake, grantUsable, grantRpcAllowed, grantTerminalAllowed, grantTicket, normalizeLogical, resolveGrantDirectory, type RemoteGrant, type RemoteCollaborationScope } from './remote-grants'
+import { sameCollaborationScope } from './remote-peer'
+import { collaborationGrantScope } from './bot-runtime/collaboration'
+import { executeGrantFileOperation, type GrantFileRequest } from './remote-provider'
 import { CloseProbe } from './close-probe'
 import { loadAuthorized, loadPaired, addAuthorized, removeAuthorized, authorize, loadPin, savePin, type PairingMode } from './pairing'
 import { spawn, execFile } from 'node:child_process'
@@ -557,6 +560,10 @@ async function main(): Promise<void> {
   const remoteGrants = new RemoteGrants(join(homedir(), '.ce', 'remote-grants.json'))
   /** 该对端若带凭证,返回它登记的目录;undefined = 普通手机(全部接口)。 */
   const peerGrant = (peerId: string) => phoneKeys.get(peerId)?.grant
+  const currentPeerGrant = (peerId: string) => {
+    const marker = peerGrant(peerId)
+    return marker ? remoteGrants.get(marker.id) : undefined
+  }
   /** 终端属主是否远程数字人:人接上时按「旁观」放行。 */
   const ownedByAgent = (ownerId?: string) => (ownerId ? remoteGrants.byPeer(ownerId) !== undefined : false)
   /** 终端旁观者:terminalName → 正在看的人。输出同时发属主和旁观者,归属不变。 */
@@ -635,6 +642,30 @@ async function main(): Promise<void> {
     pubKey: identity.publicKey,
     statePath: join(homedir(), '.ce', 'chat-state.json'),
     rootDir: root,
+    localCollaborationProvider: {
+      sid: () => relaySid,
+      issue: (actor, proposal) => {
+        if (!relayUrl || !relaySid || !relayJoinToken || proposal.scope.providerId !== relaySid || proposal.ownerPhoneId !== actor) throw new Error('本机提供端或主人身份未确认')
+        const target = resolveGrantDirectory(root, proposal.scope.directory)
+        if (!target.ok) throw new Error(target.error)
+        const created = remoteGrants.createCollaboration({ label: '数字人任务协作', directory: target.directory, directoryAbs: target.abs, createdBy: actor, collaboration: collaborationGrantScope(proposal) }, { actorPhoneId: actor, ownerPhoneId: proposal.ownerPhoneId })
+        return grantTicket(created, { relayUrl, sid: relaySid, cliPub: cliPubB64, token: relayJoinToken, platform: process.platform })
+      },
+      ticket: grantId => {
+        const grant = remoteGrants.get(grantId)
+        return grant?.collaboration && relaySid && relayJoinToken ? grantTicket(grant, { relayUrl, sid: relaySid, cliPub: cliPubB64, token: relayJoinToken, platform: process.platform }) : undefined
+      },
+      verify: ticket => {
+        const grant = remoteGrants.get(ticket.grantId)
+        if (!grantUsable(grant) || !grant.collaboration || ticket.sid !== relaySid || ticket.cliPub !== cliPubB64 || ticket.key !== grant.key || ticket.peerId !== grant.peerId || ticket.directory !== grant.directory || ticket.directoryAbs !== grant.directoryAbs || !ticket.collaboration || !sameCollaborationScope(ticket.collaboration, grant.collaboration)) throw new Error('本机协作票据已失效或范围不符')
+        return { grantId: grant.id, peerId: grant.peerId, directory: grant.directory, directoryAbs: grant.directoryAbs, collaboration: grant.collaboration }
+      },
+      revoke: ticket => {
+        const grant = remoteGrants.get(ticket.grantId)
+        if (!grant?.collaboration || ticket.sid !== relaySid || ticket.cliPub !== cliPubB64 || ticket.key !== grant.key || ticket.peerId !== grant.peerId) throw new Error('本机协作撤销身份不符')
+        remoteGrants.revoke(grant.id)
+      },
+    },
     botCliPaths: { claude: claudeBin ?? undefined },
     people: () => loadPaired().map(person => ({ phoneId: person.id, name: person.name })),
     commandSandbox: () => commandSandbox,
@@ -663,7 +694,12 @@ async function main(): Promise<void> {
     resolveDirectory: directory => chatHub.resolveRuntimeDirectory(directory),
     changeDirectory: (botId, actor, revision, directory) => chatHub.commitRuntimeDirectory(botId, actor, revision, directory),
     sendReply: reply => chatHub.sendRuntimeReply(reply),
-    checkAccess: (bot, memberId, operation) => chatHub.checkRuntimeAccess(bot.botId, memberId, operation),
+    revokeGroupMessage: (botId, groupId, seq) => chatHub.revokeRuntimeMessage(botId, groupId, seq),
+    checkAccess: (bot, memberId, operation, conversationId) => chatHub.checkRuntimeAccess(bot.botId, memberId, operation, conversationId ?? bot.groupId),
+    revokeCollaboration: receipt => chatHub.revokeCollaborationReceipt(receipt),
+    sendPeer: (fromBotId, groupId, targetBotId, event) => chatHub.sendPeer(fromBotId, groupId, targetBotId, event),
+    handlePeerControl:(auth,event)=>chatHub.handlePeerControl(auth,event),
+    collaborationPermit:(helperBotId,rootTaskId,grantId)=>chatHub.collaborationPermit(helperBotId,rootTaskId,grantId),
       remoteTicket: (botId, computerId) => chatHub.remoteTicket(botId, computerId),
     openTools: (bot, memberId, authorize) => {
       // 每个具体操作一个短期凭据；模型不可见，取消时立即撤销。
@@ -671,12 +707,13 @@ async function main(): Promise<void> {
       return { call: (tool, args) => botTools.call(grant.connection.token, tool, args), close: () => grant.close() }
     },
   })
-  chatHub.attachBotRuntime(botRuntime)
+  await chatHub.attachBotRuntime(botRuntime)
   let shuttingDownRuntime = false
+  let restartRequested = false
   const stopRuntime = () => {
     if (shuttingDownRuntime) return
     shuttingDownRuntime = true
-    void botRuntime.close().finally(() => { botRuntimeStore.close(); process.exit(0) })
+    void botRuntime.close().finally(() => { botRuntimeStore.close(); process.exit(restartRequested ? 75 : 0) })
   }
   process.once('SIGINT', stopRuntime)
   process.once('SIGTERM', stopRuntime)
@@ -716,11 +753,14 @@ async function main(): Promise<void> {
     timeoutMs: 55_000,
   })
 
-  /** 重启 daemon:spawn detached 新自己(带原参数)+ 当前进程优雅退出。更新/重启共用。 */
+  /** 系统托管时由 supervisor 拉起；独立运行保留 detached 重启。 */
   function restartDaemon(): void {
-    const args = process.argv.slice(2)
-    if (!args.includes('--daemon')) args.push('--daemon')
-    spawn(process.execPath, args, { detached: true, stdio: 'ignore', cwd: process.cwd() }).unref()
+    if (process.env.INVOCATION_ID || process.env.CE_SUPERVISED === '1') restartRequested = true
+    else {
+      const args = process.argv.slice(2)
+      if (!args.includes('--daemon')) args.push('--daemon')
+      spawn(process.execPath, args, { detached: true, stdio: 'ignore', cwd: process.cwd() }).unref()
+    }
     setTimeout(() => process.kill(process.pid, 'SIGINT'), 50) // 先回 Response 再退
   }
 
@@ -978,8 +1018,10 @@ async function main(): Promise<void> {
   /** 硬删一个 Jupyter 终端:关 ce 侧 WS、出册、清旁观者、Jupyter DELETE。cc 会话不走这里。 */
   async function destroyTerminal(name: string): Promise<void> {
     const tws = terms.get(name)
+    if (tws) expectedCloses.add(name)
+    try { await deleteJupyterTerminal(baseUrl, token, name) }
+    catch (error) { expectedCloses.delete(name); throw error }
     if (tws) {
-      expectedCloses.add(name) // 主动关闭:close 处理器据此跳过「死亡点名」
       try {
         tws.close()
       } catch {
@@ -991,14 +1033,6 @@ async function main(): Promise<void> {
     termRegistry.remove(name) // 硬删 → 出册(指纹/归属随终端一起消失)
     managedTerms.remove(name) // 硬删 → 不再 managed(杀 app 重开不恢复)
     termViewers.delete(name)
-    try {
-      await fetch(`${baseUrl}/api/terminals/${encodeURIComponent(name)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Token ${token}` },
-      })
-    } catch {
-      /* 尽力删,失败不阻塞(至多留服务端孤儿终端) */
-    }
   }
   /**
    * 接上某终端前的统一裁决(resize 与 stdin 共用):
@@ -1008,7 +1042,7 @@ async function main(): Promise<void> {
    */
   async function judgeAttach(name: string, srcPhone: string, presentedFinger?: string): Promise<AttachGate> {
     const owner = termRegistry.ownerOf(name)
-    if (peerGrant(srcPhone) && !grantTerminalAllowed(owner, srcPhone, name)) return { verdict: 'denied', occupiedBy: owner?.name ?? '' }
+    if (peerGrant(srcPhone) && (!grantUsable(currentPeerGrant(srcPhone)) || !grantTerminalAllowed(owner, srcPhone, name, currentPeerGrant(srcPhone)))) return { verdict: 'denied', occupiedBy: owner?.name ?? '' }
     const input = { owner, finger: termRegistry.fingerOf(name), presentedFinger, phoneId: srcPhone, agentOwned: ownedByAgent(owner?.id) }
     let gate = gateAttach(input)
     if (gate.verdict === 'unknown') {
@@ -1343,9 +1377,29 @@ async function main(): Promise<void> {
           // butlerStart 的合成 init 要排在 RPCResp 之【后】发(见 butlerStart 分支注释),此处先占位。
           let postRespInit: { sid: string } | null = null
           // 远程数字人(带凭证的对端)只开终端四个接口;其余一律拒绝(exec、文件、内核、转发、chat.*、管家、上传)。
-          const grant = peerGrant(srcPhone)
-          if (grant && !grantRpcAllowed(req.op)) {
-            resp = { ok: false, error: '远程授权只开放终端操作' }
+          const marker = peerGrant(srcPhone)
+          const grant = currentPeerGrant(srcPhone)
+          if (marker && (!grantUsable(grant) || !grantRpcAllowed(req.op, grant))) {
+            resp = { ok: false, error: '远程授权已失效或不允许此操作' }
+          } else if (req.op === 'remoteGrantSelfRevoke') {
+            try {
+              if (!grant?.collaboration) throw new Error('只能撤销当前连接自己的协作授权')
+              remoteGrants.revoke(grant.id)
+              // Keep the encryption marker for this final acknowledgement. Every subsequent RPC rechecks revocation.
+              resp = { ok: true, data: { grantId: grant.id, revoked: true } }
+            } catch (error) { resp = { ok: false, error: (error as Error).message } }
+          } else if (req.op === 'remoteGrantStatus') {
+            resp = grant?.collaboration
+              ? { ok: true, data: { grantId: grant.id, peerId: grant.peerId, directory: grant.directory, directoryAbs: grant.directoryAbs, collaboration: grant.collaboration } }
+              : { ok: false, error: '需要当前连接的任务协作授权' }
+          } else if (req.op === 'remoteGrantFile') {
+            try {
+              if (!grant?.collaboration) throw new Error('需要任务限定的协作授权')
+              const body = req as unknown as GrantFileRequest & { taskId: string; helperBotId: string; revision: number }
+              resp = { ok: true, data: executeGrantFileOperation(remoteGrants, { grantId: grant.id, peerId: srcPhone, taskId: body.taskId, helperBotId: body.helperBotId, revision: body.revision }, body) }
+            } catch (error) {
+              resp = { ok: false, error: (error as Error).message }
+            }
           } else if (req.op === 'listTerminals') {
             // 转发 GET /api/terminals 拿「Jupyter 上所有终端」+ 用 ce 的 terms map 标 managed。
             // 手机「+」面板显示全部;杀 app 重开自动恢复只挑 managed(= ce 经手过的),零回归。
@@ -1396,7 +1450,7 @@ async function main(): Promise<void> {
           } else if (req.op === 'deleteTerminal' && (req as { name?: string }).name) {
             // 手机「关闭终端」:关 ce 端 terminado + Jupyter DELETE,否则杀 app 重开又恢复回来
             const termName = (req as { name?: string }).name!
-            if (grant && !grantTerminalAllowed(termRegistry.ownerOf(termName), srcPhone, termName)) {
+            if (grant && !grantTerminalAllowed(termRegistry.ownerOf(termName), srcPhone, termName, grant)) {
               resp = { ok: false, error: '远程授权只能关闭自己创建的终端' }
             } else if (termName.startsWith('cc-')) {
               // CC 对话 agent 会话:停 agent-runner(非 Jupyter 终端,无 terminado/DELETE)
@@ -1412,7 +1466,7 @@ async function main(): Promise<void> {
             //   Jupyter 终端仍在(GET /api/terminals 仍返回)→「+」面板可见、可重新接管。
             const termName = (req as { name?: string }).name!
             const termOwner = termRegistry.ownerOf(termName)
-            if (grant && !grantTerminalAllowed(termOwner, srcPhone, termName)) {
+            if (grant && !grantTerminalAllowed(termOwner, srcPhone, termName, grant)) {
               resp = { ok: false, error: '远程授权只能移除自己创建的终端' }
             } else if (grant) {
               // 数字人「移除」自己的终端 = 关掉(它不该留着孤儿会话)
@@ -1491,7 +1545,7 @@ async function main(): Promise<void> {
             resp = { ok: true, data: { grants: remoteGrants.publicList() } }
           } else if (req.op === 'remoteGrant') {
             // 开一张远程授权:编号、对端编号、密钥都由本机生成;票据带本机的连接信息,由手机转交给对端。
-            const body = req as { label?: unknown; directory?: unknown }
+            const body = req as { label?: unknown; directory?: unknown; collaboration?: RemoteCollaborationScope }
             const label = typeof body.label === 'string' ? body.label.trim() : ''
             const target = typeof body.directory === 'string' ? resolveGrantDirectory(root, body.directory) : undefined
             if (!label || label.length > 60 || /[\r\n\0]/u.test(label)) resp = { ok: false, error: '标签需要 1～60 个字符' }
@@ -1499,7 +1553,10 @@ async function main(): Promise<void> {
             else if (!relayUrl || !relaySid || !relayJoinToken) resp = { ok: false, error: '本机尚未连上中继,稍后再试' }
             else {
               try {
-                const created = remoteGrants.create({ label, directory: target.directory, directoryAbs: target.abs, createdBy: srcPhone })
+                const parameters = { label, directory: target.directory, directoryAbs: target.abs, createdBy: srcPhone }
+                const created = body.collaboration !== undefined
+                  ? remoteGrants.createCollaboration({ ...parameters, collaboration: body.collaboration }, { actorPhoneId: srcPhone, ownerPhoneId: srcPhone })
+                  : remoteGrants.create(parameters)
                 resp = { ok: true, data: grantTicket(created, { relayUrl, sid: relaySid, cliPub: cliPubB64, token: relayJoinToken, platform: process.platform }) }
                 console.log(`[ce] 开远程授权 id=${created.id} label=${label} directory=${target.directory} (phone=${srcPhone})`)
               } catch (error) {
@@ -1510,6 +1567,7 @@ async function main(): Promise<void> {
             const grantId = (req as { grantId?: unknown }).grantId
             const target = typeof grantId === 'string' ? remoteGrants.get(grantId) : undefined
             if (!target) resp = { ok: false, error: '授权不存在' }
+            else if (target.collaboration && target.createdBy !== srcPhone) resp = { ok: false, error: '只有批准此协作的主人可以撤销' }
             else {
               await revokeGrant(target)
               console.log(`[ce] 撤销远程授权 id=${target.id} (phone=${srcPhone})`)
@@ -1670,14 +1728,14 @@ async function main(): Promise<void> {
             const q = req as Partial<Parameters<ChatHub['addAgent']>[0]>
             resp = await chatHub.addAgent({ ...q, code: q.code ?? '', name: q.name ?? '' }, srcPhone)
           } else if (req.op === 'chat.botRuntime' || req.op === 'chat.botWork') {
-            const q = req as { name?: string; botId?: string }
-            resp = await chatHub.botRuntime(q.botId ?? q.name ?? '', srcPhone)
+            const q = req as { name?: string; botId?: string; conversationId?:string }
+            resp = await chatHub.botRuntime(q.botId ?? q.name ?? '', srcPhone, q.conversationId)
           } else if (req.op === 'chat.botRuntimeUpdate') {
             const q = req as { name?: string; botId?: string; expectedRevision?: number; patch?: Partial<Pick<RuntimeSettings, 'mode' | 'profile' | 'model'>> }
             resp = await chatHub.botRuntimeUpdate(q.botId ?? q.name ?? '', srcPhone, q.expectedRevision ?? -1, q.patch ?? {})
           } else if (req.op === 'chat.botWorkControl') {
-            const q = req as { name?: string; botId?: string; control?: RuntimeControl }
-            resp = q.control ? await chatHub.botWorkControl(q.botId ?? q.name ?? '', srcPhone, q.control) : { ok: false, error: '缺少任务控制参数' }
+            const q = req as { name?: string; botId?: string; conversationId?:string; control?: RuntimeControl }
+            resp = q.control ? await chatHub.botWorkControl(q.botId ?? q.name ?? '', srcPhone, q.control, q.conversationId) : { ok: false, error: '缺少任务控制参数' }
           } else if (req.op === 'chat.botMemoryControl') {
             const q = req as { name?: string; botId?: string; control?: RuntimeMemoryControl }
             resp = q.control ? await chatHub.botMemoryControl(q.botId ?? q.name ?? '', srcPhone, q.control) : { ok: false, error: '缺少记忆管理参数' }
@@ -1685,11 +1743,11 @@ async function main(): Promise<void> {
             const q = req as { name?: string; botId?: string; request?: RuntimeUploadRequest }
             resp = q.request ? chatHub.botUpload(q.botId ?? q.name ?? '', srcPhone, q.request) : { ok: false, error: '缺少附件上传参数' }
           } else if (req.op === 'chat.botAttachment') {
-            const q = req as { name?: string; botId?: string; attachment?: Pick<RuntimeAttachment, 'id' | 'kind'>; offset?: number; length?: number }
-            resp = q.attachment ? chatHub.botAttachment(q.botId ?? q.name ?? '', srcPhone, q.attachment, q.offset ?? 0, q.length ?? 262144) : { ok: false, error: '缺少附件引用' }
+            const q = req as { name?: string; botId?: string; conversationId?:string; sharingFragmentId?:string; attachment?: Pick<RuntimeAttachment, 'id' | 'kind'>; offset?: number; length?: number }
+            resp = q.attachment ? chatHub.botAttachment(q.botId ?? q.name ?? '', srcPhone, q.attachment, q.offset ?? 0, q.length ?? 262144,q.conversationId,q.sharingFragmentId) : { ok: false, error: '缺少附件引用' }
           } else if (req.op === 'chat.botArtifact') {
-            const q = req as { name?: string; botId?: string; artifactId?: string }
-            resp = chatHub.botArtifact(q.botId ?? q.name ?? '', srcPhone, q.artifactId ?? '')
+            const q = req as { name?: string; botId?: string; conversationId?:string; artifactId?: string }
+            resp = chatHub.botArtifact(q.botId ?? q.name ?? '', srcPhone, q.artifactId ?? '', q.conversationId)
           } else if (req.op === 'chat.botPolicy') {
             const q = req as { name?: string; permissions?: BotPermissions }
             resp = await chatHub.botPolicy(q.name ?? '', srcPhone, q.permissions)
@@ -1697,8 +1755,8 @@ async function main(): Promise<void> {
             const q = req as { name?: string; expectedRevision?: number; directory?: unknown }
             resp = await chatHub.botDirectory(q.name ?? '', srcPhone, q.expectedRevision ?? -1, q.directory)
           } else if (req.op === 'chat.botRetire') {
-            const q = req as { name?: string }
-            resp = await chatHub.botRetire(q.name ?? '', srcPhone)
+            const q = req as { name?: string; purge?: boolean }
+            resp = await chatHub.botRetire(q.name ?? '', srcPhone, q.purge === true)
           } else if (req.op === 'chat.botApprove') {
             const q = req as { name?: string; approvalId?: string; allow?: boolean }
             resp = await chatHub.botApprove(q.name ?? '', srcPhone, q.approvalId ?? '', q.allow === true)
@@ -1707,7 +1765,21 @@ async function main(): Promise<void> {
             resp = chatHub.botComputers(q.botId ?? q.name ?? '', srcPhone)
           } else if (req.op === 'chat.botComputerAdd') {
             const q = req as { name?: string; botId?: string; computer?: unknown }
-            resp = chatHub.botComputerAdd(q.botId ?? q.name ?? '', srcPhone, q.computer)
+            resp = await chatHub.botComputerAdd(q.botId ?? q.name ?? '', srcPhone, q.computer)
+          } else if(req.op==='chat.machineIdentity') {
+            resp=chatHub.machineIdentity(srcPhone)
+          } else if(req.op==='chat.botCollaborationContext') {
+            const q=req as {botId?:string;name?:string;proposalId?:string;expectedRevision?:number}
+            resp=chatHub.botCollaborationContext(q.botId??q.name??'',srcPhone,q.proposalId??'',q.expectedRevision)
+          } else if(req.op==='chat.botCollaborationRegister') {
+            const q=req as unknown as {botId?:string;name?:string;ticket?:unknown;approval?:import('./bot-runtime/remote-approval').RemoteApproval}
+            resp=q.approval?await chatHub.botCollaborationRegister(q.botId??q.name??'',srcPhone,q.ticket,q.approval):{ok:false,error:'缺少根宿主真实批准挑战'}
+          } else if (req.op === 'chat.botCollaborationControl') {
+            const q = req as unknown as { name?: string; botId?: string; requestId?: string; expectedRevision?: number; action?: 'approve' | 'reject' | 'revoke'; control?: { requestId: string; expectedRevision: number; action: 'approve' | 'reject' | 'revoke' }; ticket?: unknown;conversationId?:string }
+            resp = await chatHub.botCollaborationControl(q.botId ?? q.name ?? '', srcPhone, q.control ?? { requestId: q.requestId ?? '', expectedRevision: q.expectedRevision ?? -1, action: q.action! }, q.ticket,q.conversationId)
+          } else if (req.op === 'chat.botSharingControl') {
+            const q = req as unknown as { name?: string; botId?: string; conversationId?: string; id?: string; expectedRevision?: number; action?: 'approve' | 'reject' | 'revoke'; control?: { id: string; expectedRevision: number; action: 'approve' | 'reject' | 'revoke' } }
+            resp = await chatHub.botSharingControl(q.botId ?? q.name ?? '', srcPhone, q.control ?? { id: q.id ?? '', expectedRevision: q.expectedRevision ?? -1, action: q.action! }, q.conversationId)
           } else if (req.op === 'chat.botComputerRemove') {
             const q = req as { name?: string; botId?: string; computerId?: unknown }
             resp = await chatHub.botComputerRemove(q.botId ?? q.name ?? '', srcPhone, q.computerId)
@@ -1754,6 +1826,7 @@ async function main(): Promise<void> {
         case FrameType.TermStdin: {
           const name = frame.sid
           if (!name) break
+          if (peerGrant(srcPhone) && (!grantUsable(currentPeerGrant(srcPhone)) || !grantTerminalAllowed(termRegistry.ownerOf(name), srcPhone, name, currentPeerGrant(srcPhone)))) break
           const text = dec.decode(plaintext)
           if (name.startsWith('cc-')) {
             // CC 对话 stdin → agent-runner InputQueue(首条触发 SDK query boot)。

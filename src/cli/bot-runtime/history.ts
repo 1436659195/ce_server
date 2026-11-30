@@ -16,18 +16,18 @@ export interface ChatHistoryOptions {
   maxChars?: number
 }
 export interface ChatHistoryMessage {
-  id: string; author: 'owner' | 'router'; text: string; createdAt: number
+  id: string; author: 'owner' | 'bot' | 'router'; text: string; createdAt: number
   textLength: number; truncated: boolean; nextOffset: number
   taskId?: string; caseId?: string
   attachments?: RuntimeAttachment[]; attachmentCount?: number; attachmentsTruncated?: boolean
 }
 export interface ChatHistoryPage { messages: ChatHistoryMessage[]; hasMore: boolean; nextCursor?: string }
-type HistoryRow = { id: string; author: 'owner' | 'router'; at: number; body: string }
+type HistoryRow = { id: string; author: 'owner' | 'bot' | 'router'; at: number; body: string }
 
 // Both sources use the same clock and deterministic tie breakers. Worker outbox
 // entries are internal, and only successfully delivered Router replies are history.
 const historySql = `WITH history AS (
-  SELECT id, 'owner' AS author, json_extract(body, '$.createdAt') AS at, body FROM inbox
+  SELECT id, CASE WHEN json_extract(body,'$.author')='bot' THEN 'bot' ELSE 'owner' END AS author, json_extract(body, '$.createdAt') AS at, body FROM inbox
   WHERE bot_id = ? AND json_extract(body, '$.revokedAt') IS NULL
   UNION ALL
   SELECT id, 'router' AS author, COALESCE(json_extract(body, '$.sentAt'), json_extract(body, '$.createdAt')) AS at, body FROM outbox
@@ -58,7 +58,7 @@ function sliceText(text: string, start: number, length: number): string {
   return text.slice(start, end)
 }
 function message(db: Database, botId: string, row: HistoryRow, textLimit: number): ChatHistoryMessage {
-  const body = JSON.parse(row.body) as RuntimeInbox & RuntimeReply
+  const body = JSON.parse(row.body) as Omit<RuntimeInbox,'author'> & RuntimeReply
   const fullText = body.text ?? ''
   const text = sliceText(fullText, 0, textLimit)
   const result: ChatHistoryMessage = { id: row.id, author: row.author, text, createdAt: row.at, textLength: fullText.length, truncated: text.length < fullText.length, nextOffset: text.length }

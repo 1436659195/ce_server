@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { afterEach, expect, spyOn, test } from 'bun:test'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChatHub } from '../src/cli/chat'
@@ -11,16 +11,17 @@ import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import type { GroupEnvelope } from '../src/shared/group'
 import type { RuntimeMemory } from '../src/cli/bot-runtime/types'
+import type { BotTurn, BotTurnResult } from '../src/cli/bot-runtime'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const f of cleanups.splice(0)) await f() })
-async function fixture() {
+async function fixture(overrides: Partial<ConstructorParameters<typeof BotRuntimeService>[0]> = {}, runLegacy?: (turn: BotTurn) => Promise<BotTurnResult>) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-runtime-rpc-'))
   const key = new Uint8Array(32).fill(7); let legacyRuns = 0
   const posted: any[] = []
   let chat: ChatHub
   const members = [{ memberId: 'owner-member', phoneId: 'owner', name: 'Owner', human: true }, { memberId: 'other-member', phoneId: 'other', name: 'Other', human: true }]
-  chat = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), statePath: join(dir, 'chat.json'), rootDir: dir, procLister: () => [], botCliAvailable: async () => true, rosterSessions: async () => ({ terminals: [{ name: 'term-source', cwd: dir }], agentSessions: [] }), runBot: async () => { legacyRuns++; return { text: 'legacy' } }, commandSandbox: () => true,
+  chat = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), statePath: join(dir, 'chat.json'), rootDir: dir, procLister: () => [], botCliAvailable: async () => true, rosterSessions: async () => ({ terminals: [{ name: 'term-source', cwd: dir }], agentSessions: [] }), runBot: runLegacy ?? (async () => { legacyRuns++; return { text: 'legacy' } }), commandSandbox: () => true,
     sendEnvelope: (env: GroupEnvelope) => queueMicrotask(() => {
       if (env.op === 'group-post') posted.push(JSON.parse(new TextDecoder().decode(open(key, Buffer.from((env.payload as any).ct, 'base64')))))
       const p = env.payload as Record<string, unknown>; const gid = String(env.groupId ?? p.inviteCode)
@@ -31,8 +32,8 @@ async function fixture() {
   await chat.addAgent({ code: 'dm', name: 'Test', groupId: 'dm', platform: 'codex', sourceSessionId: 'term-source', botProtocol: 1, botPolicyProtocol: 1, permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'allow', execute: 'allow', commanders: 'members', allowedPhoneIds: [] } }, 'owner')
   await chat.addAgent({ code: 'team', name: 'Test', groupId: 'team', platform: 'codex', sourceSessionId: 'term-source', botProtocol: 1 }, 'owner')
   const store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
-  const runtime = new BotRuntimeService({ routerQuietMs: 0, store, rootDir: dir, getBot: name => chat.runtimeBot(name), sendReply: reply => chat.sendRuntimeReply(reply), checkAccess: (bot, memberId, op) => chat.checkRuntimeAccess(bot.botId, memberId, op), openTools: () => { throw new Error('not used') }, createClient: role => role === 'memory' ? silentMemoryClient() : ({ initialize: async () => {}, startThread: async () => { throw new Error('model disabled in RPC test') }, resumeThread: async () => 'x', startTurn: async () => { throw new Error('not used') }, steer: async () => 'x', interrupt: async () => {}, close: async () => {} }) })
-  chat.attachBotRuntime(runtime)
+  const runtime = new BotRuntimeService({ routerQuietMs: 0, store, rootDir: dir, getBot: name => chat.runtimeBot(name), sendReply: reply => chat.sendRuntimeReply(reply), checkAccess: (bot, memberId, op) => chat.checkRuntimeAccess(bot.botId, memberId, op), openTools: () => { throw new Error('not used') }, createClient: role => role === 'memory' ? silentMemoryClient() : ({ initialize: async () => {}, startThread: async () => { throw new Error('model disabled in RPC test') }, resumeThread: async () => 'x', startTurn: async () => { throw new Error('not used') }, steer: async () => 'x', interrupt: async () => {}, close: async () => {} }), purgeSessions: () => {}, ...overrides })
+  await chat.attachBotRuntime(runtime)
   cleanups.push(async () => { await runtime.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
   const message = (seq: number, groupId = 'dm', memberId = 'owner-member', body: object = { text: '你好' }) => chat.onEnvelope({ op: 'group-msg', groupId, payload: { seq, ts: Date.now(), from: { memberId, name: 'Owner', human: true }, ct: Buffer.from(seal(key, new TextEncoder().encode(JSON.stringify({ kind: 'text', ...body })))).toString('base64') } })
   return { chat, runtime, store, message, dir, posted, legacyRuns: () => legacyRuns }
@@ -112,6 +113,243 @@ test('记忆管理只允许 owner；压下后不再进上下文，流水可见',
   expect((await f.chat.botRuntime('Test', 'owner')).data?.memory.active).toEqual([])
 })
 
+test('注销禁用后台巡检并停止任务、事件和待发回复，保留消息与记忆', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const bot = f.chat.runtimeBot('Test')
+  const input = f.store.receive({ botId: bot.botId, groupId: 'dm', seq: 100, senderId: 'owner', memberId: 'owner-member', text: '稍后检查', createdAt: Date.now() })
+  f.store.saveMemory(memory({ id: 'retained', botId: bot.botId, prompt: '回复简短', source: { inboxId: input.id, quote: '稍后检查' } }))
+  const task = f.store.acceptWork({ inputId: input.id, newCase: { title: '检查', object: '项目', goal: '检查' }, goal: '检查', acceptance: [], mandate: { ownerPhoneId: 'owner', policyRevision: bot.policyRevision, directory: bot.directory, allowedOps: ['read'], exclusions: [], mode: 'execute' }, replyText: '准备检查。' })
+  const job = f.store.automations.create({ botId: bot.botId, groupId: 'dm', ownerId: 'owner', memberId: 'owner-member', inputIds: [input.id], text: input.text, createdAt: Date.now(), depth: 0, mandate: task.mandate },
+    { name: '检查', payload: '检查项目', schedule: { kind: 'at', at: new Date(Date.now() + 60_000).toISOString() } }, 'retire-job', Date.now())
+  expect(await f.chat.botRetire('Test', 'owner')).toMatchObject({ ok: true })
+  expect(f.runtime.enabled(bot.botId)).toBe(false)
+  expect(f.store.enabledBots()).not.toContain(bot.botId)
+  expect(f.store.task(task.id)?.state).toBe('stopped')
+  expect(f.store.pendingReplies(bot.botId)).toEqual([])
+  expect(f.store.automations.get(bot.botId, job.id).status).toBe('paused')
+  expect(f.store.messages(bot.botId)).toHaveLength(1)
+  expect(f.store.memory('retained')?.status).toBe('active')
+  await expect(f.chat.botRuntimeUpdate('Test', 'owner', f.store.settings(bot.botId).revision, { mode: 'router-worker' })).resolves.toMatchObject({ ok: false })
+})
+
+test('注销等待后台停机完成，再确认退群和注销成功', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const botId = f.chat.runtimeBot('Test').botId
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const stop = f.runtime.stopBot.bind(f.runtime)
+  const stopped = spyOn(f.runtime, 'stopBot').mockImplementation(async id => { await gate; await stop(id) })
+  try {
+    let settled = false
+    const retiring = f.chat.botRetire('Test', 'owner').then(result => { settled = true; return result })
+    await Bun.sleep(10)
+    expect(f.runtime.enabled(botId)).toBe(false)
+    expect(settled).toBe(false)
+    const state = JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8'))
+    expect(state.agents.Test.bot.retirement.completedAt).toBeUndefined()
+    expect(Object.keys(state.agents.Test.groups)).toHaveLength(2)
+    release()
+    expect(await retiring).toMatchObject({ ok: true })
+  } finally { release(); stopped.mockRestore() }
+})
+
+test('后台停机失败仍禁用运行，注销保留待清理状态并可安全重试', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const botId = f.chat.runtimeBot('Test').botId
+  const stop = f.runtime.stopBot.bind(f.runtime)
+  const stopped = spyOn(f.runtime, 'stopBot').mockImplementationOnce(async () => { throw new Error('停机测试失败') }).mockImplementation(stop)
+  try {
+    expect(await f.chat.botRetire('Test', 'owner')).toMatchObject({ ok: false, error: expect.stringContaining('停机测试失败') })
+    expect(f.runtime.enabled(botId)).toBe(false)
+    const state = JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8'))
+    expect(state.agents.Test.bot.retirement.completedAt).toBeUndefined()
+    expect(Object.keys(state.agents.Test.groups)).toHaveLength(2)
+    expect(await f.chat.botRetire('Test', 'owner')).toMatchObject({ ok: true })
+    expect(f.store.enabledBots()).not.toContain(botId)
+  } finally { stopped.mockRestore() }
+})
+
+test('挂载 Runtime 时清理旧版本已注销却仍启用的后台配置，重复清理不改版本', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const botId = f.chat.runtimeBot('Test').botId
+  await f.chat.botRetire('Test', 'owner')
+  f.store.saveSettings({ ...f.store.settings(botId), mode: 'router-worker', revision: 10 })
+  const restored = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), rootDir: f.dir, statePath: join(f.dir, 'chat.json'), sendEnvelope: () => {} })
+  await restored.attachBotRuntime(f.runtime)
+  expect(f.store.enabledBots()).not.toContain(botId)
+  expect(f.store.settings(botId)).toMatchObject({ mode: 'legacy', revision: 11 })
+  await restored.attachBotRuntime(f.runtime)
+  expect(f.store.settings(botId).revision).toBe(11)
+})
+
+test('启动时单个已注销数字人清理失败，不阻断其他清理或 CE 启动', async () => {
+  const f = await fixture()
+  const botId = f.chat.runtimeBot('Test').botId
+  await f.chat.botRetire('Test', 'owner')
+  const state = JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8'))
+  state.agents.Second = structuredClone(state.agents.Test)
+  state.agents.Second.bot.id = 'second-retired'
+  writeFileSync(join(f.dir, 'chat.json'), JSON.stringify(state))
+  for (const id of [botId, 'second-retired']) f.store.saveSettings({ ...f.store.settings(id), mode: 'router-worker', revision: 10 })
+  const stop = f.runtime.stopBot.bind(f.runtime)
+  const stopped = spyOn(f.runtime, 'stopBot').mockImplementationOnce(async () => { throw new Error('单项清理失败') }).mockImplementation(stop)
+  const logged = spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const restored = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), rootDir: f.dir, statePath: join(f.dir, 'chat.json'), sendEnvelope: () => {} })
+    await restored.attachBotRuntime(f.runtime)
+    expect(f.store.enabledBots()).toEqual([])
+    expect(logged).toHaveBeenCalledTimes(1)
+  } finally { stopped.mockRestore(); logged.mockRestore() }
+})
+
+test('显式永久注销清除身份配置、记忆、任务、附件与目录，保留来源项目并可幂等重试', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const bot = f.chat.runtimeBot('Test')
+  const input = f.store.receive({ botId: bot.botId, groupId: 'dm', seq: 800, senderId: 'owner', memberId: 'owner-member', text: 'PURGE_PRIVATE_TEXT', createdAt: Date.now() })
+  const legacyDirectory = join(f.dir, 'bots', createHash('sha256').update('Test').digest('hex').slice(0, 24))
+  mkdirSync(legacyDirectory, { recursive: true }); writeFileSync(join(legacyDirectory, 'legacy-private'), 'old conversation')
+  f.store.saveMemory(memory({ id: 'purge-memory', botId: bot.botId, prompt: 'PURGE_PRIVATE_RULE', source: { inboxId: input.id, quote: input.text } }))
+  for (const namespace of ['bot-runtime', 'bot-uploads', 'bot-artifacts']) {
+    const directory = join(f.dir, namespace, bot.botId); mkdirSync(directory, { recursive: true }); writeFileSync(join(directory, 'secret'), 'private')
+    const other = join(f.dir, namespace, 'other'); mkdirSync(other, { recursive: true }); writeFileSync(join(other, 'keep'), 'other bot')
+  }
+  writeFileSync(join(f.dir, 'project-source'), 'project must survive')
+  for (const suffix of ['', '.1']) writeFileSync(join(f.dir, 'bot-runtime', `router-diagnostics.jsonl${suffix}`), JSON.stringify({ botId: bot.botId, inputIds: ['private-input'] }) + '\n' + JSON.stringify({ botId: 'other', inputIds: ['retained-input'] }) + '\n')
+  expect(await f.chat.botRetire('Test', 'other', true)).toMatchObject({ ok: false })
+  expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: true, data: { retired: true, purged: true, dmGroupId: 'dm', dmMemberId: 'bot' } })
+  expect(f.store.messages(bot.botId)).toEqual([])
+  expect(f.store.memories(bot.botId)).toEqual([])
+  expect(f.store.isPurged(bot.botId)).toBe(true)
+  expect(existsSync(legacyDirectory)).toBe(false)
+  for (const namespace of ['bot-runtime', 'bot-uploads', 'bot-artifacts']) {
+    expect(existsSync(join(f.dir, namespace, bot.botId))).toBe(false)
+    expect(readFileSync(join(f.dir, namespace, 'other', 'keep'), 'utf8')).toBe('other bot')
+  }
+  expect(readFileSync(join(f.dir, 'project-source'), 'utf8')).toBe('project must survive')
+  for (const suffix of ['', '.1']) expect(readFileSync(join(f.dir, 'bot-runtime', `router-diagnostics.jsonl${suffix}`), 'utf8')).toBe(JSON.stringify({ botId: 'other', inputIds: ['retained-input'] }) + '\n')
+  f.chat.setKey('dm', 'LATE_PRIVATE_GROUP_KEY')
+  const state = JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8'))
+  expect(state.agents.Test.cwd).toBeUndefined()
+  expect(state.agents.Test.bot.policy).toBeUndefined()
+  expect(state.agents.Test.bot.computers).toBeUndefined()
+  expect(state.keys).toEqual({})
+  expect(JSON.stringify(state)).not.toContain('PURGE_PRIVATE')
+  expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: true, data: { purged: true } })
+  expect(await f.chat.botPolicy('Test', 'owner')).toMatchObject({ ok: true, data: { canManage: true } })
+})
+
+test('专属目录父级软链接指向项目时拒绝删除，修复后重试永久注销', async () => {
+  const f = await fixture()
+  const bot = f.chat.runtimeBot('Test')
+  const outside = join(f.dir, 'source-project'); mkdirSync(join(outside, bot.botId), { recursive: true }); writeFileSync(join(outside, bot.botId, 'keep'), 'source')
+  symlinkSync(outside, join(f.dir, 'bot-uploads'))
+  expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: false })
+  expect(readFileSync(join(outside, bot.botId, 'keep'), 'utf8')).toBe('source')
+  expect(f.store.isPurged(bot.botId)).toBe(false)
+  rmSync(join(f.dir, 'bot-uploads'))
+  expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: true, data: { purged: true } })
+})
+
+test('重启后拒收已清理私聊的迟到密钥，仍有本机成员的共享房间可继续收钥', async () => {
+  const f = await fixture()
+  expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: true })
+  const options = { cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), rootDir: f.dir, statePath: join(f.dir, 'chat.json'), sendEnvelope: () => {} }
+  const restored = new ChatHub(options)
+  restored.setKey('dm', 'late-secret')
+  const state = JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8'))
+  expect(state.keys.dm).toBeUndefined()
+  state.agents.shared = { joinedAt: 1, groups: { dm: { memberId: 'shared-member', groupName: 'shared', lastReadSeq: 0 } } }
+  writeFileSync(join(f.dir, 'chat.json'), JSON.stringify(state))
+  const shared = new ChatHub(options)
+  shared.setKey('dm', 'shared-key')
+  expect(JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8')).keys.dm).toBe('shared-key')
+})
+
+test('永久清理失败后重启，只继续明确发起过的清理，并保留可重复领取的回执', async () => {
+  const f = await fixture()
+  const bot = f.chat.runtimeBot('Test')
+  f.store.saveMemory(memory({ id: 'restart-purge', botId: bot.botId, prompt: '待清理', source: { inboxId: 'source', quote: 'private' } }))
+  const purge = f.runtime.purgeBot.bind(f.runtime)
+  const paused = spyOn(f.runtime, 'purgeBot').mockImplementationOnce(async () => { throw new Error('临时清理失败') }).mockImplementation(purge)
+  try {
+    expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: false })
+    expect(f.store.memory('restart-purge')).toBeDefined()
+    const restored = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), rootDir: f.dir, statePath: join(f.dir, 'chat.json'), sendEnvelope: () => {} })
+    await restored.attachBotRuntime(f.runtime)
+    expect(f.store.memory('restart-purge')).toBeUndefined()
+    expect(await restored.botRetire('Test', 'owner', true)).toMatchObject({ ok: true, data: { purged: true, dmGroupId: 'dm', dmMemberId: 'bot' } })
+    expect(await restored.botRetire('Test', 'other', true)).toMatchObject({ ok: false })
+  } finally { paused.mockRestore() }
+})
+
+test('升级不会把旧的保留型注销静默变成永久删除', async () => {
+  const f = await fixture()
+  const bot = f.chat.runtimeBot('Test')
+  f.store.saveMemory(memory({ id: 'legacy-retained', botId: bot.botId, prompt: '旧版承诺保留的资料', source: { inboxId: 'old', quote: 'old' } }))
+  await f.chat.botRetire('Test', 'owner')
+  const restored = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), rootDir: f.dir, statePath: join(f.dir, 'chat.json'), sendEnvelope: () => {} })
+  await restored.attachBotRuntime(f.runtime)
+  expect(f.store.memory('legacy-retained')?.prompt).toBe('旧版承诺保留的资料')
+  expect(f.store.isPurged(bot.botId)).toBe(false)
+})
+
+test('永久注销等待旧 CLI 执行退出，并把执行中新建的专属会话交给清理器', async () => {
+  const id = '11111111-1111-4111-8111-111111111111'
+  let finish!: () => void; let signal: AbortSignal | undefined; let cleaned = false
+  const exited = new Promise<void>(resolve => { finish = resolve })
+  const f = await fixture({ purgeSessions: (sessions, options) => {
+    cleaned = true
+    expect(sessions).toContainEqual({ platform: 'codex', id })
+    expect(options?.protectedIds).toContain('term-source')
+  } }, async turn => { signal = turn.signal; turn.onSessionId?.(id); await exited; return { text: '旧回复', sessionId: id } })
+  f.message(1)
+  for (let i = 0; !signal && i < 100; i++) await Bun.sleep(5)
+  expect(signal).toBeDefined()
+  const pending = f.chat.botRetire('Test', 'owner', true)
+  try {
+    await Bun.sleep(20)
+    expect(signal?.aborted).toBe(true)
+    expect(cleaned).toBe(false)
+  } finally { finish() }
+  expect(await pending).toMatchObject({ ok: true, data: { purged: true } })
+  expect(cleaned).toBe(true)
+  expect(f.posted).toEqual([])
+  expect(JSON.stringify(JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8')))).not.toContain(id)
+})
+
+test('专属执行记录清理失败不返回成功，保留线程归属供重试且保护其他数字人', async () => {
+  const id = '22222222-2222-4222-8222-222222222222'
+  const otherId = '33333333-3333-4333-8333-333333333333'
+  const childId = '44444444-4444-4444-8444-444444444444'
+  let attempts = 0
+  const f = await fixture({ purgeSessions: (sessions, options) => {
+    expect(sessions).toContainEqual({ platform: 'codex', id })
+    expect(options?.protectedIds).toContain(otherId)
+    expect(options?.protectedIds).toContain('term-source')
+    if (++attempts === 1) {
+      options?.onSessionsExpanded?.([...sessions, { platform: 'codex', id: childId }])
+      throw new Error('共享日志正在变更')
+    }
+    expect(sessions).toContainEqual({ platform: 'codex', id: childId })
+  } })
+  const bot = f.chat.runtimeBot('Test')
+  f.store.saveRun({ id: 'purge-run', botId: bot.botId, taskId: 'task', threadId: id, state: 'exited', createdAt: 1, updatedAt: 1 })
+  f.store.saveCase({ id: 'other-case', botId: 'other-bot', threadId: otherId, title: 'other', object: '', goal: '', summary: '', createdAt: 1, updatedAt: 1 })
+  expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: false })
+  expect(f.store.isPurged(bot.botId)).toBe(false)
+  expect(f.store.run('purge-run')?.threadId).toBe(id)
+  expect(f.store.sessionCleanupLedger(bot.botId)).toContainEqual({ platform: 'codex', id: childId })
+  expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: true, data: { purged: true } })
+  expect(attempts).toBe(2)
+  expect(f.store.sessionCleanupLedger(bot.botId)).toEqual([])
+  expect(f.store.case('other-case')?.threadId).toBe(otherId)
+})
+
 test('撤回消息重播到本机：以它为原话的规矩作废，本地原文清空', async () => {
   const f = await fixture()
   await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
@@ -131,10 +369,10 @@ test('chat.botComputers 三个接口:只有创建者能管理,票据严格校验
   const name = 'Test' // fixture 里 addAgent({name:'Test', botProtocol:1}, 'owner') 注册的数字员工
   const actor = 'owner'
   const good = { grantId: 'grant_abc123def456', peerId: 'grant-abc123def456', key: Buffer.alloc(32, 3).toString('base64'), label: '运维@机器B', directory: '/proj', directoryAbs: '/srv/b', relayUrl: 'ws://relay.test', sid: 's1', cliPub: 'pub', token: 'tok' }
-  expect(f.chat.botComputerAdd(name!, 'stranger', good).error).toMatch(/创建者/)
-  expect(f.chat.botComputerAdd(name!, actor, { ...good, key: 'short' }).error).toMatch(/密钥/)
-  expect(f.chat.botComputerAdd(name!, actor, { ...good, grantId: 'nope' }).error).toMatch(/凭证编号/)
-  expect(f.chat.botComputerAdd(name!, actor, good)).toMatchObject({ ok: true })
+  expect((await f.chat.botComputerAdd(name!, 'stranger', good)).error).toMatch(/创建者/)
+  expect((await f.chat.botComputerAdd(name!, actor, { ...good, key: 'short' })).error).toMatch(/密钥/)
+  expect((await f.chat.botComputerAdd(name!, actor, { ...good, grantId: 'nope' })).error).toMatch(/凭证编号/)
+  expect(await f.chat.botComputerAdd(name!, actor, good)).toMatchObject({ ok: true })
   const listed = f.chat.botComputers(name!, actor)
   expect(listed.ok).toBe(true)
   expect(listed.data).toHaveLength(1)

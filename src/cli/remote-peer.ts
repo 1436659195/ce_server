@@ -10,7 +10,7 @@ import WebSocket from 'ws'
 import { generateKeyPair, open, seal, sharedSecret, type KeyPair } from '../shared/crypto'
 import { decodeFrame, encodeFrame, FrameType, type Frame } from '../shared/frame'
 import { Heartbeat } from './heartbeat'
-import { grantMac } from './remote-grants'
+import { grantMac, type RemoteCollaborationScope } from './remote-grants'
 
 /** 连到对端要用的票据(由对端开凭证时给出,本机只保存、不改)。 */
 export interface RemoteTicket {
@@ -22,10 +22,48 @@ export interface RemoteTicket {
   directory?: string
   directoryAbs?: string
   platform?: string
+  collaboration?: RemoteCollaborationScope
   relayUrl: string
   sid: string
   cliPub: string
   token: string
+}
+
+export interface RemoteGrantStatus {
+  grantId: string; peerId: string; directory: string; directoryAbs: string; collaboration: RemoteCollaborationScope
+}
+function validScope(scope: RemoteCollaborationScope | undefined): scope is RemoteCollaborationScope {
+  return !!scope && ['requestId', 'taskId', 'initiatorBotId', 'helperBotId', 'beneficiaryBotId'].every(key => {
+    const value = scope[key as keyof RemoteCollaborationScope]
+    return typeof value === 'string' && !!value && value.length <= 200 && !/[\r\n\0]/u.test(value)
+  }) && Number.isSafeInteger(scope.revision) && scope.revision > 0 && Number.isSafeInteger(scope.expiresAt) && scope.expiresAt > Date.now()
+    && Array.isArray(scope.operations) && scope.operations.length > 0 && new Set(scope.operations).size === scope.operations.length && scope.operations.every(op => ['read', 'write', 'execute'].includes(op))
+}
+export function sameCollaborationScope(a: RemoteCollaborationScope, b: RemoteCollaborationScope): boolean {
+  return ['requestId', 'taskId', 'initiatorBotId', 'helperBotId', 'beneficiaryBotId', 'revision', 'expiresAt'].every(key => a[key as keyof RemoteCollaborationScope] === b[key as keyof RemoteCollaborationScope])
+    && JSON.stringify([...a.operations].sort()) === JSON.stringify([...b.operations].sort())
+}
+function confirmedGrantStatus(ticket: RemoteTicket, data: unknown): RemoteGrantStatus {
+  const status = data as RemoteGrantStatus | undefined
+  if (!validScope(ticket.collaboration)) throw new RemotePeerError('协作票据无效或已到期', 'rejected')
+  if (!status || !validScope(status.collaboration) || status.grantId !== ticket.grantId || status.peerId !== ticket.peerId || status.directory !== ticket.directory || status.directoryAbs !== ticket.directoryAbs || !sameCollaborationScope(status.collaboration, ticket.collaboration)) throw new RemotePeerError('提供端当前协作范围与批准票据不符', 'rejected')
+  return status
+}
+/** Opens a real encrypted provider connection. No APP-supplied registered flag is accepted. Caller must still bind this to its trusted expected proposal/helper. */
+export async function verifyRemoteCollaborationTicket(ticket: RemoteTicket, expected?: { collaboration: RemoteCollaborationScope; directory: string; provider?: { sid: string; cliPub: string } }): Promise<RemoteGrantStatus> {
+  if (!validScope(ticket.collaboration)) throw new RemotePeerError('协作票据无效或已到期', 'rejected')
+  if (expected && (!sameCollaborationScope(ticket.collaboration, expected.collaboration) || ticket.directory !== expected.directory || expected.provider && (ticket.sid !== expected.provider.sid || ticket.cliPub !== expected.provider.cliPub))) throw new RemotePeerError('票据与原申请的身份、目录或范围不符', 'rejected')
+  const peer = await RemotePeer.connect(ticket)
+  try { return peer.confirmedCollaboration! } finally { peer.close() }
+}
+
+export async function revokeRemoteCollaborationTicket(ticket: RemoteTicket): Promise<void> {
+  if (!validScope(ticket.collaboration)) throw new RemotePeerError('协作票据无效或已到期，未收到提供端撤销确认', 'rejected')
+  const peer = await RemotePeer.connect(ticket)
+  try {
+    const result = await peer.rpc<{ ok: boolean; data?: { grantId?: string; revoked?: boolean }; error?: string }>({ op: 'remoteGrantSelfRevoke' })
+    if (!result.ok || result.data?.grantId !== ticket.grantId || result.data.revoked !== true) throw new RemotePeerError(result.error ?? '提供端尚未确认撤销', 'rejected')
+  } finally { peer.close() }
 }
 
 export type RemotePeerState = 'connected' | 'closed' | 'offline'
@@ -45,6 +83,8 @@ export class RemotePeer {
   private readonly kp: KeyPair
   private readonly sharedKey: Uint8Array
   private readonly pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>()
+  private confirmedStatus?: RemoteGrantStatus
+  get confirmedCollaboration(): RemoteGrantStatus | undefined { return this.confirmedStatus ? structuredClone(this.confirmedStatus) : undefined }
   private seq = 0
   private heartbeat: Heartbeat | null = null
   private closed = false
@@ -98,7 +138,9 @@ export class RemotePeer {
       payload: enc.encode(JSON.stringify({ k: peer.phonePubB64, g: { id: ticket.grantId, mac: grantMac(ticket.key, peer.phonePubB64) } })),
     })))
     try {
-      await peer.rpc({ op: 'listTerminals' }, timeoutMs)
+      const response = await peer.rpc<{ ok: boolean; data?: unknown; error?: string }>({ op: ticket.collaboration ? 'remoteGrantStatus' : 'listTerminals' }, timeoutMs)
+      if (!response.ok) throw new RemotePeerError(response.error ?? '提供端拒绝授权确认', 'rejected')
+      if (ticket.collaboration) peer.confirmedStatus = confirmedGrantStatus(ticket, response.data)
     } catch (error) {
       peer.close()
       throw error

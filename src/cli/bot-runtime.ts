@@ -28,6 +28,8 @@ export interface BotTurn {
   inheritedMcpServers?: string[]
   /** 员工注销等生命周期操作可以立即终止本轮及其工具进程。 */
   signal?: AbortSignal
+  /** 新会话一创建就交给宿主落盘，执行中注销也能找到专属日志。 */
+  onSessionId?: (sessionId: string) => void
 }
 export interface BotTurnResult { text: string; sessionId?: string; usage?: { inputTokens: number; outputTokens: number } }
 
@@ -101,33 +103,52 @@ export async function runBot(turn: BotTurn): Promise<BotTurnResult> {
   const env: NodeJS.ProcessEnv = { ...(turn.platform === 'claude' ? claudeAuthEnvironment() : {}), ...process.env, CE_BOT_TOOLS_ENDPOINT: turn.tools?.endpoint ?? '', CE_BOT_TOOLS_TOKEN: turn.tools?.token ?? '' }
   delete env.CLAUDECODE; delete env.CLAUDE_CODE_SESSION_ID; delete env.CLAUDE_CODE_CHILD_SESSION
   if (turn.signal?.aborted) throw new Error('数字员工运行已取消')
+  if (claudeSession) turn.onSessionId?.(claudeSession)
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, { cwd: turn.cwd, stdio: ['ignore', 'pipe', 'pipe'], env, detached: process.platform !== 'win32' })
-    let stdout = ''; let stderr = ''; let settled = false
+    let stdout = ''; let stderr = ''; let settled = false; let stopError: Error | undefined
+    let sessionLines = ''; let reportedSession = turn.sessionId
+    let force: ReturnType<typeof setTimeout> | undefined
     const stop = (signal: NodeJS.Signals) => {
       try { if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, signal); else child.kill(signal) } catch { /* 进程可能已经退出。 */ }
     }
     const finish = (error?: Error, result?: BotTurnResult): void => {
       if (settled) return
-      settled = true; clearTimeout(timer)
+      settled = true; clearTimeout(timer); clearTimeout(force)
       turn.signal?.removeEventListener('abort', abort)
       if (error) reject(error); else resolve(result!)
     }
-    const abort = () => {
+    const requestStop = (error: Error) => {
+      if (stopError || settled) return
+      stopError = error
       stop('SIGTERM')
-      const force = setTimeout(() => stop('SIGKILL'), 1000); force.unref?.()
-      finish(new Error('数字员工运行已取消'))
+      force = setTimeout(() => stop('SIGKILL'), 1000); force.unref?.()
     }
-    const timer = setTimeout(() => { stop('SIGTERM'); finish(new Error(`${command} BOT 响应超时，请发送消息重试`)) }, 300_000)
+    const abort = () => requestStop(new Error('数字员工运行已取消'))
+    const timer = setTimeout(() => requestStop(new Error(`${command} BOT 响应超时，请发送消息重试`)), 300_000)
     child.stdout.on('data', data => {
       stdout += data.toString()
       // CLI 调试输出不应无限占用内存。超过限制视为失败而不是截断并伪装完整回复。
-      if (stdout.length > 4_000_000) { stop('SIGTERM'); finish(new Error(`${command} BOT 输出过大，请缩小问题范围`)) }
+      if (stdout.length > 4_000_000) { stdout = ''; requestStop(new Error(`${command} BOT 输出过大，请缩小问题范围`)); return }
+      if (turn.platform === 'codex') {
+        sessionLines += data.toString()
+        let end: number
+        while ((end = sessionLines.indexOf('\n')) !== -1) {
+          const line = sessionLines.slice(0, end); sessionLines = sessionLines.slice(end + 1)
+          let event: { type?: string; thread_id?: string }
+          try { event = JSON.parse(line) } catch { continue }
+          if (event.type === 'thread.started' && typeof event.thread_id === 'string' && event.thread_id !== reportedSession) {
+            try { turn.onSessionId?.(event.thread_id); reportedSession = event.thread_id }
+            catch (error) { requestStop(error instanceof Error ? error : new Error('会话编号保存失败')) }
+          }
+        }
+      }
     })
     child.stderr.on('data', data => { stderr = (stderr + data.toString()).slice(-4000) })
     child.on('error', error => finish(new Error(`${command} BOT 启动失败：${error.message}`)))
     child.on('close', code => {
       if (settled) return
+      if (stopError) { finish(stopError); return }
       try {
         if (turn.platform === 'claude') {
           const result = JSON.parse(stdout) as { result?: string; is_error?: boolean; session_id?: string; usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } }

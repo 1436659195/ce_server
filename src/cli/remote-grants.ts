@@ -9,7 +9,7 @@
  *  - 「只开终端」是接口白名单,不是沙箱:终端里的命令拥有本机用户的全部权限。
  */
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 
@@ -21,7 +21,36 @@ export const GRANT_PEER_PREFIX = 'grant-'
 export const GRANT_LIMIT = 20
 const MAC_CONTEXT = 'ce-remote-grant:v1:'
 
-/** 一张凭证:哪个对端、能在哪个目录开终端。 */
+export type RemoteGrantOperation = 'read' | 'write' | 'execute'
+/** Provider-owned approval scope; never derive authority from a model's message. */
+export interface RemoteCollaborationScope {
+  requestId: string
+  taskId: string
+  initiatorBotId: string
+  helperBotId: string
+  beneficiaryBotId: string
+  operations: RemoteGrantOperation[]
+  expiresAt: number
+  revision: number
+}
+
+function collaborationScope(value: unknown): RemoteCollaborationScope | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const input = value as Record<string, unknown>
+  const names = ['requestId', 'taskId', 'initiatorBotId', 'helperBotId', 'beneficiaryBotId'] as const
+  if (names.some(name => typeof input[name] !== 'string' || !(input[name] as string).trim() || (input[name] as string).length > 200 || /[\r\n\0]/u.test(input[name] as string))) return undefined
+  if (!Array.isArray(input.operations) || !input.operations.length || input.operations.some(op => !['read', 'write', 'execute'].includes(op))) return undefined
+  if (typeof input.expiresAt !== 'number' || !Number.isSafeInteger(input.expiresAt) || typeof input.revision !== 'number' || !Number.isSafeInteger(input.revision) || input.revision < 1) return undefined
+  return { requestId: input.requestId as string, taskId: input.taskId as string, initiatorBotId: input.initiatorBotId as string, helperBotId: input.helperBotId as string, beneficiaryBotId: input.beneficiaryBotId as string,
+    operations: [...new Set(input.operations as RemoteGrantOperation[])].sort(), expiresAt: input.expiresAt, revision: input.revision }
+}
+
+/** A restricted capability is usable only while its provider-owned approval remains current. */
+export function grantUsable(grant: RemoteGrant | undefined, now = Date.now()): grant is RemoteGrant {
+  return !!grant && grant.revokedAt === undefined && (!grant.collaboration || !!collaborationScope(grant.collaboration) && grant.collaboration.expiresAt > now)
+}
+
+/** 一张凭证:旧票据允许普通终端，新协作票据只允许受控文件接口。 */
 export interface RemoteGrant {
   /** 凭证编号 grant_<hex12>。 */
   id: string
@@ -38,6 +67,7 @@ export interface RemoteGrant {
   createdAt: number
   lastUsedAt?: number
   revokedAt?: number
+  collaboration?: RemoteCollaborationScope
 }
 export type RemoteGrantPublic = Omit<RemoteGrant, 'key'>
 
@@ -54,6 +84,7 @@ export interface RemoteGrantTicket {
   cliPub: string
   token: string
   platform?: string
+  collaboration?: RemoteCollaborationScope
 }
 
 /** 读凭证表;不存在/损坏 → 空。path 注入便于测试。 */
@@ -70,6 +101,8 @@ export function loadRemoteGrants(path: string = PATH): RemoteGrant[] {
     if (!e || typeof e !== 'object') continue
     const g = e as Partial<RemoteGrant>
     if (typeof g.id !== 'string' || typeof g.peerId !== 'string' || typeof g.key !== 'string' || typeof g.directory !== 'string') continue
+    const collaboration = collaborationScope(g.collaboration)
+    if ('collaboration' in g && !collaboration) continue // Malformed restrictions must not downgrade to legacy shell access.
     out.push({
       id: g.id, peerId: g.peerId,
       label: typeof g.label === 'string' ? g.label : '',
@@ -80,6 +113,7 @@ export function loadRemoteGrants(path: string = PATH): RemoteGrant[] {
       createdAt: typeof g.createdAt === 'number' ? g.createdAt : 0,
       ...(typeof g.lastUsedAt === 'number' ? { lastUsedAt: g.lastUsedAt } : {}),
       ...(typeof g.revokedAt === 'number' ? { revokedAt: g.revokedAt } : {}),
+      ...(collaboration ? { collaboration } : {}),
     })
   }
   return out
@@ -97,15 +131,15 @@ export class RemoteGrants {
   list(): RemoteGrant[] {
     return [...this.map.values()]
   }
-  active(): RemoteGrant[] {
-    return this.list().filter(g => !g.revokedAt)
+  active(now = Date.now()): RemoteGrant[] {
+    return this.list().filter(g => grantUsable(g, now))
   }
   get(id: string): RemoteGrant | undefined {
     return this.map.get(id)
   }
   /** 该对端编号当前有效的凭证。 */
-  byPeer(peerId: string): RemoteGrant | undefined {
-    return this.active().find(g => g.peerId === peerId)
+  byPeer(peerId: string, now = Date.now()): RemoteGrant | undefined {
+    return this.active(now).find(g => g.peerId === peerId)
   }
   /** 该对端编号是否登记过凭证(含已撤销):登记过就只认凭证。 */
   everRegistered(peerId: string): boolean {
@@ -124,12 +158,35 @@ export class RemoteGrants {
     this.save()
     return grant
   }
+  /** Called only after the provider authenticated and approved this exact application. */
+  createCollaboration(p: { label: string; directory: string; directoryAbs: string; createdBy: string; collaboration: RemoteCollaborationScope }, approval: { actorPhoneId: string; ownerPhoneId: string; now?: number }): RemoteGrant {
+    if (!approval.actorPhoneId || approval.actorPhoneId !== approval.ownerPhoneId || p.createdBy !== approval.actorPhoneId) throw new Error('只有主人可以批准目录协作')
+    const now = approval.now ?? Date.now()
+    const collaboration = collaborationScope(p.collaboration)
+    if (collaboration?.operations.includes('execute')) throw new Error('当前提供端不支持受限命令执行，此模式阻塞，未签发授权')
+    if (!collaboration || collaboration.expiresAt <= now || collaboration.expiresAt - now > 24 * 60 * 60_000) throw new Error('协作申请范围或有效期无效')
+    if (typeof p.label !== 'string' || !p.label.trim() || p.label.length > 60 || !p.directory.startsWith('/') || /[\r\n\0\\]/u.test(p.directory) || p.directory.split('/').some(part => part === '.' || part === '..')) throw new Error('协作申请目录或标签无效')
+    const directoryAbs = realpathSync(p.directoryAbs)
+    if (!statSync(directoryAbs).isDirectory()) throw new Error('协作申请目录不存在')
+    const previous = this.list().find(grant => grant.createdBy === p.createdBy && grant.collaboration?.requestId === collaboration.requestId)
+    if (previous) {
+      if (previous.label !== p.label || previous.directory !== p.directory || previous.directoryAbs !== directoryAbs || JSON.stringify(previous.collaboration) !== JSON.stringify(collaboration)) throw new Error('协作申请已变化，请重新申请批准')
+      if (!grantUsable(previous, now)) throw new Error('协作申请已失效，请重新申请')
+      return previous
+    }
+    if (this.active(now).length >= GRANT_LIMIT) throw new Error(`远程授权最多 ${GRANT_LIMIT} 张,请先撤销不用的`)
+    const grant: RemoteGrant = { id: `grant_${randomBytes(6).toString('hex')}`, peerId: GRANT_PEER_PREFIX + randomBytes(6).toString('hex'), label: p.label, directory: p.directory, directoryAbs, key: randomBytes(32).toString('base64'), createdBy: p.createdBy, createdAt: now, collaboration }
+    this.map.set(grant.id, grant)
+    try { this.save(true) } catch (error) { this.map.delete(grant.id); throw error }
+    return grant
+  }
+
   /** 撤销:标记时间,不删记录(对端编号从此只认凭证,而凭证已失效)。 */
   revoke(id: string): RemoteGrant | undefined {
     const grant = this.map.get(id)
     if (!grant || grant.revokedAt) return undefined
     grant.revokedAt = Date.now()
-    this.save()
+    this.save(!!grant.collaboration)
     return grant
   }
   touch(id: string, at: number): void {
@@ -143,15 +200,16 @@ export class RemoteGrants {
     return this.list().map(({ key: _key, ...rest }) => rest)
   }
 
-  private save(): void {
+  private save(required = false): void {
     try {
       mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
       const tmp = `${this.path}.tmp`
       writeFileSync(tmp, JSON.stringify([...this.map.values()]))
       chmodSync(tmp, 0o600)
       renameSync(tmp, this.path)
-    } catch {
-      /* 写失败 → 仅内存有效 */
+    } catch (error) {
+      if (required) throw new Error(`协作授权落盘失败：${(error as Error).message}`)
+      /* Legacy grant persistence retains its previous behavior. */
     }
   }
 }
@@ -173,10 +231,10 @@ export type GrantHandshake = { kind: 'pass' } | { kind: 'reject' } | { kind: 'ad
  * 握手裁决(纯函数)。对端编号登记过凭证(含已撤销)→ 只认凭证,证明有效才放行;
  * 没登记过且没带凭证 → 交给原有配对门禁;带了凭证但编号或证明对不上 → 拒绝。
  */
-export function grantHandshake(input: { grants: RemoteGrant[]; phoneId: string; claim?: unknown; phonePubB64: string }): GrantHandshake {
-  const forced = input.grants.some(g => g.peerId === input.phoneId)
+export function grantHandshake(input: { grants: RemoteGrant[]; phoneId: string; claim?: unknown; phonePubB64: string; now?: number }): GrantHandshake {
+  const forced = input.phoneId.startsWith(GRANT_PEER_PREFIX) || input.grants.some(g => g.peerId === input.phoneId)
   if (!forced && input.claim === undefined) return { kind: 'pass' }
-  const grant = input.grants.find(g => g.peerId === input.phoneId && !g.revokedAt)
+  const grant = input.grants.find(g => g.peerId === input.phoneId && grantUsable(g, input.now))
   const claim = input.claim && typeof input.claim === 'object' ? input.claim as { id?: unknown; mac?: unknown } : undefined
   if (!grant || !claim || claim.id !== grant.id || typeof claim.mac !== 'string' || !macEqual(claim.mac, grantMac(grant.key, input.phonePubB64))) return { kind: 'reject' }
   return { kind: 'admit', grant }
@@ -225,13 +283,14 @@ export function cwdWithinGrant(directory: string, cwd: string): boolean {
 
 /** 对端能用的接口:只有终端四个。其余(exec、文件、内核、转发、chat.*、管家、上传)一律拒绝。 */
 export const GRANT_RPC_OPS: ReadonlySet<string> = new Set(['createTerminal', 'listTerminals', 'deleteTerminal', 'detachTerminal'])
-export function grantRpcAllowed(op: string): boolean {
-  return GRANT_RPC_OPS.has(op)
+export function grantRpcAllowed(op: string, grant?: RemoteGrant, now = Date.now()): boolean {
+  if (grant && !grantUsable(grant, now)) return false
+  return grant?.collaboration ? op === 'remoteGrantFile' || op === 'remoteGrantStatus' || op === 'remoteGrantSelfRevoke' : GRANT_RPC_OPS.has(op)
 }
 
 /** 对端只能动自己建的终端;cc 会话(agent-runner)一律不行。 */
-export function grantTerminalAllowed(owner: { id: string } | undefined, peerId: string, name: string): boolean {
-  return !name.startsWith('cc-') && owner?.id === peerId
+export function grantTerminalAllowed(owner: { id: string } | undefined, peerId: string, name: string, grant?: RemoteGrant, now = Date.now()): boolean {
+  return (!grant || grantUsable(grant, now) && !grant.collaboration) && !name.startsWith('cc-') && owner?.id === peerId
 }
 
 /** 交给对端的票据:凭证加本机的连接信息。 */
@@ -241,5 +300,6 @@ export function grantTicket(grant: RemoteGrant, conn: { relayUrl: string; sid: s
     directory: grant.directory, directoryAbs: grant.directoryAbs,
     relayUrl: conn.relayUrl, sid: conn.sid, cliPub: conn.cliPub, token: conn.token,
     ...(conn.platform ? { platform: conn.platform } : {}),
+    ...(grant.collaboration ? { collaboration: grant.collaboration } : {}),
   }
 }

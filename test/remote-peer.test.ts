@@ -5,7 +5,7 @@ import { WebSocketServer, type WebSocket as Sock } from 'ws'
 import { generateKeyPair, open, seal, sharedSecret } from '../src/shared/crypto'
 import { decodeFrame, encodeFrame, FrameType, type Frame } from '../src/shared/frame'
 import { grantMac } from '../src/cli/remote-grants'
-import { RemotePeer, type RemoteTicket } from '../src/cli/remote-peer'
+import { RemotePeer, verifyRemoteCollaborationTicket, revokeRemoteCollaborationTicket, type RemoteTicket } from '../src/cli/remote-peer'
 
 // RemotePeer:本机 ce 以「带凭证的设备」身份连到另一台机器。
 // 这里起一个假的「中继 + 对端 ce」:校验 token、按 hub 的规矩注入来源、按 ce 的规矩握手和回话,全程真加密。
@@ -22,7 +22,7 @@ async function waitFor(check: () => boolean): Promise<void> {
   expect(check()).toBe(true)
 }
 
-function fakeTarget(opts: { reject?: boolean; silent?: boolean; drop?: boolean } = {}) {
+function fakeTarget(opts: { reject?: boolean; silent?: boolean; drop?: boolean; status?: unknown } = {}) {
   const cli = generateKeyPair()
   const server = createServer()
   const wss = new WebSocketServer({ server })
@@ -79,7 +79,7 @@ function fakeTarget(opts: { reject?: boolean; silent?: boolean; drop?: boolean }
           ws.close()
           return
         }
-        if (!opts.silent && frame.reqId) send(ws, { type: FrameType.RPCResp, reqId: frame.reqId, targetPhoneId: PEER, payload: seal(state.shared, enc.encode(JSON.stringify({ ok: true, echo: plain.op }))) })
+        if (!opts.silent && frame.reqId) send(ws, { type: FrameType.RPCResp, reqId: frame.reqId, targetPhoneId: PEER, payload: seal(state.shared, enc.encode(JSON.stringify(plain.op === 'remoteGrantStatus' ? { ok: true, data: opts.status } : plain.op === 'remoteGrantSelfRevoke' ? { ok: true, data: { grantId: 'grant_abc', revoked: true } } : { ok: true, echo: plain.op }))) })
       } else {
         // stdin 是裸文本,resize 是 JSON
         state.received.push({ kind: frame.type === FrameType.Control ? 'control' : 'stdin', sid: frame.sid, plain: frame.type === FrameType.Control ? JSON.parse(text) : text })
@@ -197,4 +197,22 @@ test('关闭后再发请求:立即报错,不会一直挂着', async () => {
   const peer = await RemotePeer.connect(ticket)
   peer.close()
   await expect(peer.rpc({ op: 'listTerminals' })).rejects.toThrow(/断开|中断/)
+})
+
+const scoped = { requestId: 'r', taskId: 't', initiatorBotId: 'a', helperBotId: 'b', beneficiaryBotId: 'a', operations: ['read'] as Array<'read'>, expiresAt: Date.now() + 60_000, revision: 1 }
+test('受限票据以真实提供端scope确认握手，不借终端接口探测；不符或过期拒绝', async () => {
+  const status = { grantId: 'grant_abc', peerId: PEER, directory: '/work', directoryAbs: '/real/work', collaboration: scoped }
+  const { t, ticket } = await setup({ status })
+  const full = { ...ticket, directory: '/work', directoryAbs: '/real/work', collaboration: scoped }
+  expect(await verifyRemoteCollaborationTicket(full)).toEqual(status)
+  expect(t.state.received).toEqual([{ kind: 'rpc', op: 'remoteGrantStatus' }])
+  await expect(verifyRemoteCollaborationTicket({ ...full, collaboration: { ...scoped, helperBotId: 'spoof' } })).rejects.toThrow(/范围|不符/)
+  await expect(verifyRemoteCollaborationTicket({ ...full, collaboration: { ...scoped, expiresAt: 1 } })).rejects.toThrow(/到期/)
+})
+
+test('受限票据撤销请求在同一认证连接收到提供端确认才成功', async () => {
+  const status = { grantId: 'grant_abc', peerId: PEER, directory: '/work', directoryAbs: '/real/work', collaboration: scoped }
+  const { t, ticket } = await setup({ status })
+  await revokeRemoteCollaborationTicket({ ...ticket, directory: '/work', directoryAbs: '/real/work', collaboration: scoped })
+  expect(t.state.received).toEqual([{ kind: 'rpc', op: 'remoteGrantStatus' }, { kind: 'rpc', op: 'remoteGrantSelfRevoke' }])
 })

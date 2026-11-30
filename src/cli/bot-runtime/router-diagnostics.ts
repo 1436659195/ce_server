@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { appendFileSync, chmodSync, mkdirSync, renameSync, statSync } from 'node:fs'
+import { appendFileSync, chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CodexTurn } from './codex'
 import { runtimeFailure } from './compatibility'
@@ -28,6 +28,36 @@ function validationReason(error: unknown): string {
 
 /** A bounded, local trace. Text bodies, argument values, SDK errors and credentials are not stored. */
 export class RouterDiagnostics {
+  /** 同步过滤共享日志，避免覆盖其他数字人的记录；格式或目录异常时保留重试。 */
+  static purge(rootDir: string, botId: string): void {
+    const directory = join(rootDir, 'bot-runtime')
+    try {
+      if (lstatSync(directory).isSymbolicLink()) throw new Error('诊断日志目录是软链接，未清理')
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+    for (const name of ['router-diagnostics.jsonl', 'router-diagnostics.jsonl.1']) {
+      const path = join(directory, name)
+      try {
+        const stat = lstatSync(path)
+        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('诊断日志不是普通文件，未清理')
+      } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error }
+      let removed = false
+      const lines = readFileSync(path, 'utf8').split('\n').filter(line => {
+        if (!line.trim()) return true
+        let row: { botId?: unknown } | null
+        try { row = JSON.parse(line) } catch { throw new Error('诊断日志格式无法识别，未清理') }
+        if (!row || typeof row.botId !== 'string') throw new Error('诊断日志格式无法识别，未清理')
+        if (row.botId !== botId) return true
+        removed = true; return false
+      })
+      if (!removed) continue
+      const temporary = `${path}.${randomUUID()}.tmp`
+      try {
+        writeFileSync(temporary, lines.join('\n'), { flag: 'wx', mode: 0o600 })
+        renameSync(temporary, path)
+      } finally { rmSync(temporary, { force: true }) }
+    }
+  }
+
   readonly id = `router_${randomUUID()}`
   private readonly startedAt = Date.now()
   phase: Phase = 'initial'

@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test'
-import { handleRpc, listTerminalsRetry, toRemoteTerminals, type JupyterClient } from '../src/cli/bridge'
+import { deleteJupyterTerminal, handleRpc, listTerminalsRetry, toRemoteTerminals, type JupyterClient } from '../src/cli/bridge'
 
 // 用 fake JupyterClient 测 RPC 分派逻辑(不碰真实 Jupyter)。
 // noopClient 给全方法空默认:新增 JupyterClient 方法只在此补一处;各 test 用 spread + override 关注的方法。
@@ -24,6 +24,23 @@ const noopClient: JupyterClient = {
     return []
   },
 }
+
+test('删除终端须等待 Jupyter 确认；失败不可假报成功，不存在可幂等重试', async () => {
+  let status = 503; const paths: string[] = []
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: request => {
+    expect(request.method).toBe('DELETE')
+    expect(request.headers.get('authorization')).toBe('Token test-token')
+    paths.push(new URL(request.url).pathname)
+    return new Response(null, { status })
+  } })
+  try {
+    await expect(deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')).rejects.toThrow('503')
+    status = 204; await deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')
+    status = 404; await deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')
+    expect(paths).toEqual(Array(3).fill('/api/terminals/bot%20terminal'))
+  } finally { server.stop(true) }
+  await expect(deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')).rejects.toThrow()
+})
 
 test('listDir 路由到 client.listDir 且透传 path', async () => {
   let got = ''

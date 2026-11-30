@@ -1,0 +1,53 @@
+{
+  "state": [
+    {
+      "name": "threads_created_at_ms_after_insert",
+      "table": "threads",
+      "sql": "CREATE TRIGGER threads_created_at_ms_after_insert\nAFTER INSERT ON threads\nWHEN NEW.created_at_ms IS NULL\nBEGIN\n    UPDATE threads\n    SET created_at_ms = NEW.created_at * 1000\n    WHERE id = NEW.id;\nEND"
+    },
+    {
+      "name": "threads_created_at_ms_after_update",
+      "table": "threads",
+      "sql": "CREATE TRIGGER threads_created_at_ms_after_update\nAFTER UPDATE OF created_at ON threads\nWHEN NEW.created_at != OLD.created_at\n AND NEW.created_at_ms IS OLD.created_at_ms\nBEGIN\n    UPDATE threads\n    SET created_at_ms = NEW.created_at * 1000\n    WHERE id = NEW.id;\nEND"
+    },
+    {
+      "name": "threads_recency_at_after_insert",
+      "table": "threads",
+      "sql": "CREATE TRIGGER threads_recency_at_after_insert\nAFTER INSERT ON threads\nWHEN NEW.recency_at_ms = 0\nBEGIN\n    UPDATE threads\n    SET recency_at = NEW.updated_at,\n        recency_at_ms = COALESCE(NEW.updated_at_ms, NEW.updated_at * 1000)\n    WHERE id = NEW.id;\nEND"
+    },
+    {
+      "name": "threads_updated_at_ms_after_insert",
+      "table": "threads",
+      "sql": "CREATE TRIGGER threads_updated_at_ms_after_insert\nAFTER INSERT ON threads\nWHEN NEW.updated_at_ms IS NULL\nBEGIN\n    UPDATE threads\n    SET updated_at_ms = NEW.updated_at * 1000\n    WHERE id = NEW.id;\nEND"
+    },
+    {
+      "name": "threads_updated_at_ms_after_update",
+      "table": "threads",
+      "sql": "CREATE TRIGGER threads_updated_at_ms_after_update\nAFTER UPDATE OF updated_at ON threads\nWHEN NEW.updated_at != OLD.updated_at\n AND NEW.updated_at_ms IS OLD.updated_at_ms\nBEGIN\n    UPDATE threads\n    SET updated_at_ms = NEW.updated_at * 1000\n    WHERE id = NEW.id;\nEND"
+    }
+  ],
+  "queue": [
+    {
+      "name": "queued_items_revision_after_delete",
+      "table": "queued_items",
+      "sql": "CREATE TRIGGER queued_items_revision_after_delete\nAFTER DELETE ON queued_items\nBEGIN\n    INSERT INTO queued_thread_revisions (thread_id)\n    VALUES (OLD.thread_id)\n    ON CONFLICT(thread_id) DO UPDATE\n    SET revision = (SELECT COALESCE(MAX(revision), 0) + 1 FROM queued_thread_revisions);\nEND"
+    },
+    {
+      "name": "queued_items_revision_after_insert",
+      "table": "queued_items",
+      "sql": "CREATE TRIGGER queued_items_revision_after_insert\nAFTER INSERT ON queued_items\nBEGIN\n    INSERT INTO queued_thread_revisions (thread_id)\n    VALUES (NEW.thread_id)\n    ON CONFLICT(thread_id) DO UPDATE\n    SET revision = (SELECT COALESCE(MAX(revision), 0) + 1 FROM queued_thread_revisions);\nEND"
+    },
+    {
+      "name": "queued_items_revision_after_update",
+      "table": "queued_items",
+      "sql": "CREATE TRIGGER queued_items_revision_after_update\nAFTER UPDATE ON queued_items\nBEGIN\n    INSERT INTO queued_thread_revisions (thread_id)\n    VALUES (NEW.thread_id)\n    ON CONFLICT(thread_id) DO UPDATE\n    SET revision = (SELECT COALESCE(MAX(revision), 0) + 1 FROM queued_thread_revisions);\nEND"
+    }
+  ],
+  "thread_history": [
+    {
+      "name": "thread_realtime_items_projection_cleanup",
+      "table": "thread_history_projection_state",
+      "sql": "CREATE TRIGGER thread_realtime_items_projection_cleanup\n    AFTER DELETE ON thread_history_projection_state\nBEGIN\n    DELETE FROM thread_realtime_items WHERE thread_id = OLD.thread_id;\nEND"
+    }
+  ]
+}

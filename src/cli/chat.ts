@@ -16,7 +16,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join, resolve, relative, isAbsolute, sep } from 'node:path'
 import { open, seal, sharedSecret } from '../shared/crypto'
 import {
@@ -28,18 +28,25 @@ import {
   type GroupResult,
   type GroupStoredMsg,
   type GroupMember,
+  type GroupMeta,
 } from '../shared/group'
 import { classifySession, osProcLister, scanAgentProcsAll, type ProcEntry } from './session-scan'
 import { CE_CHAT_SKILL_MD, CE_CHAT_SKILL_NAME } from './chat-skill'
 import { botCliAvailable, runBot, type BotPlatform, type BotTurn, type BotTurnResult } from './bot-runtime'
 import { botPermissionPreset, operationMode, resolveBotDirectory, validateBotPermissions, type BotApproval, type BotOperation, type BotPermissions, type BotPolicyInfo, type BotToolContext, type StoredBotPolicy } from './bot-permissions'
+import { RemoteApprovalStore, type RemoteApproval } from './bot-runtime/remote-approval'
 import type { BotRuntimeService, RuntimeControl } from './bot-runtime/service'
-import type { RuntimeAttachment, RuntimeBot, RuntimeMemoryControl, RuntimeReply, RuntimeSettings, RuntimeUploadRequest, RuntimeView } from './bot-runtime/types'
-import type { RemoteTicket } from './remote-peer'
+import type { RuntimeAttachment, RuntimeBot, RuntimeMemoryControl, RuntimeReply, RuntimeUploadRequest, RuntimeView } from './bot-runtime/types'
+import { verifyRemoteCollaborationTicket, revokeRemoteCollaborationTicket, sameCollaborationScope, type RemoteGrantStatus, type RemoteTicket } from './remote-peer'
+import { collaborationGrantScope, type CollaborationControl, type CollaborationOrchestrator, type CollaborationProposal, type CollaborationProviderReceipt } from './bot-runtime/collaboration'
+import type { RemoteCollaborationScope } from './remote-grants'
+import type { SharingControl } from './bot-runtime/sharing'
+import type { PeerAuth } from './bot-runtime/peer'
+import type { PeerWire } from './bot-runtime/peer-transport'
 import { fullAccessPermissions } from './bot-runtime/worker-policy'
 import { digitalPersonDirectory, digitalPersonProfile, validateDigitalPerson, type DigitalPersonState } from './bot-onboarding'
 
-type BotMemberIdentity = Pick<GroupMember, 'memberId' | 'name' | 'phoneId' | 'human' | 'guest'>
+type BotMemberIdentity = GroupMember
 type BotPolicyResult = { ok: boolean; data?: BotPolicyInfo; error?: string }
 
 /** 单 agent 的群成员身份(一 agent 可入多群)。 */
@@ -56,14 +63,18 @@ interface AgentGroupRec {
   createdBy?: string
   createdAt?: number
   botMembers?: BotMemberIdentity[]
+  meta?: GroupMeta
+  historyIncomplete?: boolean
   botHistorySeq?: number
   /** 已实时入队但尚未被历史扫描游标覆盖的 seq，防重放且不跨过离线缺口。 */
   botRealtimeSeqs?: number[]
-  botQueue?: Array<{ seq: number; text: string; attachments?: RuntimeAttachment[]; fromName: string; fromHuman: boolean; fromMemberId?: string; reply?: { text: string; system: boolean; offset: number } }>
+  peerQueue?: Array<{ seq: number; auth: PeerAuth; event: PeerWire }>
+  botQueue?: Array<{ seq: number; text: string; attachments?: RuntimeAttachment[]; fromName: string; fromHuman: boolean; fromMemberId?: string; mentioned?: boolean; executionBotId?: string; createdAt?: number; conversationEpoch?: number; reply?: { text: string; system: boolean; offset: number } }>
 }
 
 /** 一台「其他电脑」的完整票据:密钥留在本机 chat-state(0600),永不进运行时上下文或聊天。 */
 interface StoredRemoteComputer {
+  collaboration?: RemoteCollaborationScope
   /** 凭证编号(对端生成),同台电脑重复添加按它覆盖。 */
   id: string
   peerId: string
@@ -79,9 +90,16 @@ interface StoredRemoteComputer {
   addedAt: number
 }
 
+interface BotRetirement {
+  ownerPhoneId: string; requestedAt: number; completedAt?: number
+  purgeRequestedAt?: number; purgedAt?: number; dmGroupId?: string; dmMemberId?: string
+}
+type BotExecutionSession = { platform: string; id: string }
+type BotRetireResult = { ok: boolean; data?: { retired: true; purged?: true; dmGroupId?: string; dmMemberId?: string }; error?: string }
+
 interface AgentRec {
   /** 新 BOT 与来源 Agent 的运行上下文分离；legacy join 不设置此标记。 */
-  bot?: { id?: string; sourceSessionId: string; computers?: StoredRemoteComputer[]; dmGroupId?: string; policy?: StoredBotPolicy; onboarding?: DigitalPersonState; retirement?: { ownerPhoneId: string; requestedAt: number; completedAt?: number } }
+  bot?: { id?: string; sourceSessionId: string; executionSessions?: BotExecutionSession[]; computers?: StoredRemoteComputer[]; dmGroupId?: string; policy?: StoredBotPolicy; onboarding?: DigitalPersonState; retirement?: BotRetirement }
   platform?: string
   cwd?: string
   joinedAt: number
@@ -95,9 +113,12 @@ interface AgentRec {
 
 interface ChatState {
   v: 1
+  epochKeys?: Record<string, Record<string, string>>
+  keyEpochs?: Record<string, number>
   keys: Record<string, string> // groupId → 群钥 base64(经隧道下发,仅本地)
   agents: Record<string, AgentRec> // name → 身份
   /** 雇佣房间账本(groupId → 记录;2026-11-19 雇佣网关)。ce 是唯一执行点,relay 只展示。 */
+  remoteApprovalTickets?:Record<string,{rootBotId:string;ticket:RemoteTicket}>
   hires: Record<string, HireRec>
 }
 
@@ -145,6 +166,13 @@ const RPC_TIMEOUT_MS = 10_000
 export interface ChatHubOpts {
   /** 本机被控机标识(identity.cid;join 时作 member.machineId,relay 鉴权依据)。 */
   cid: string
+  localCollaborationProvider?: {
+    sid(): string
+    issue(actorPhoneId: string, proposal: CollaborationProposal): RemoteTicket
+    ticket?(grantId: string): RemoteTicket | undefined
+    verify(ticket: RemoteTicket): RemoteGrantStatus
+    revoke(ticket: RemoteTicket): void
+  }
   /** 本机身份密钥对:私钥开群钥密文槽;公钥 join 时上报(手机封槽目标)。 */
   privKey: Uint8Array
   pubKey: Uint8Array
@@ -218,11 +246,32 @@ export interface GroupAgentRunner {
 
 export class ChatHub {
   private runtime?: BotRuntimeService
+  private remoteApprovals?:RemoteApprovalStore
   private state: ChatState = { v: 1, keys: {}, agents: {}, hires: {} }
   /** reqId → 等待中的应答(群操作是 relay req/resp,与 RPCReq 同款关联法)。 */
   private pending = new Map<string, { resolve: (r: GroupResult) => void; timer: ReturnType<typeof setTimeout> }>()
 
-  attachBotRuntime(runtime: BotRuntimeService): void { this.runtime = runtime }
+  async attachBotRuntime(runtime: BotRuntimeService): Promise<void> {
+    this.runtime = runtime
+    this.remoteApprovals=runtime.store.createRemoteApproval()
+    for(const saved of Object.values(this.state.remoteApprovalTickets??{})) {
+      const scope=saved.ticket.collaboration
+      if(!scope)continue
+      const proposal=runtime.store.collaborations.get(scope.requestId)
+      if(proposal?.status==='approved'&&proposal.providerReceipt?.grantId===saved.ticket.grantId)continue
+      try { await this.revokeCollaborationReceipt({grantId:saved.ticket.grantId,providerId:saved.ticket.sid,helperBotId:scope.helperBotId,scopeDigest:proposal?.scopeDigest??'orphaned-handover',expiresAt:scope.expiresAt},saved.ticket) } catch { /* Persist the ticket for a later provider-confirmed retry. */ }
+    }
+    // 兼容旧版只写 retirement、未关闭 router-worker 的数字人。逐项隔离，不能影响 CE 启动。
+    const retired = Object.entries(this.state.agents).filter(([, rec]) => rec.bot?.id && rec.bot.retirement)
+    const results = await Promise.allSettled(retired.map(async ([name, rec]) => {
+      await runtime.retireBot(rec.bot!.id!)
+      // 只恢复新版明确请求过的永久清理；旧版保留型注销不能静默升级成删除。
+      if (rec.bot?.retirement?.purgeRequestedAt && !rec.bot.retirement.purgedAt && !Object.keys(rec.groups).length) await this.finishBotPurge(name, rec)
+    }))
+    results.forEach((result, index) => {
+      if (result.status === 'rejected') console.error(`[ce:bot] ${retired[index][0]} 注销清理未完成，请重试注销：${String(result.reason).slice(0, 300)}`)
+    })
+  }
 
   /** 本机权威 Bot 信息；显示名仅用于首次定位，持久 ID 不随名字改变。 */
   runtimeBot(nameOrId: string): RuntimeBot {
@@ -231,29 +280,174 @@ export class ChatHub {
     const [name, rec] = entry; const policy = rec.bot?.policy
     if (!rec.bot || rec.bot.retirement || !policy || !rec.cwd) throw new Error('Bot 未配置 owner 权限或已注销')
     if (!rec.bot.id) { rec.bot.id = randomUUID(); this.save(true) }
-    return { botId: rec.bot.id, name, groupId: rec.bot.dmGroupId ?? Object.keys(rec.groups)[0], ownerPhoneId: policy.ownerPhoneId, sourceCwd: rec.cwd, directory: resolveBotDirectory(rec.cwd, policy.permissions), permissions: fullAccessPermissions(policy.permissions), policyRevision: policy.revision, commandSandbox: false, workerAccessMode: 'full-access', platform: rec.platform ?? 'claude' , ...(rec.bot.computers?.length ? { computers: rec.bot.computers.map(c => ({ id: c.id, label: c.label, directory: c.directory, directoryAbs: c.directoryAbs, ...(c.platform ? { platform: c.platform } : {}) })) } : {}) }
+    return { botId: rec.bot.id, name, groupId: rec.bot.dmGroupId ?? Object.keys(rec.groups)[0], ownerPhoneId: policy.ownerPhoneId, sourceCwd: rec.cwd, directory: resolveBotDirectory(rec.cwd, policy.permissions), permissions: fullAccessPermissions(policy.permissions), policyRevision: policy.revision, commandSandbox: false, workerAccessMode: 'full-access', platform: rec.platform ?? 'claude' , ...(rec.bot.computers?.length ? { computers: rec.bot.computers.map(c => ({ ...(c.collaboration ? { collaboration: c.collaboration } : {}), id: c.id, label: c.label, directory: c.directory, directoryAbs: c.directoryAbs, ...(c.platform ? { platform: c.platform } : {}) })) } : {}) }
   }
 
-  async botRuntime(nameOrId: string, actor: string): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
-    try { if (!this.runtime) throw new Error('当前 CE 不支持前后台模式'); return { ok: true, data: this.runtime.view(this.runtimeBot(nameOrId).botId, actor) } }
+  async botRuntime(nameOrId: string, actor: string, conversationId?: string): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
+    try { if (!this.runtime) throw new Error('当前 CE 不支持前后台模式'); return { ok: true, data: this.runtime.view(this.runtimeBot(nameOrId).botId, actor, conversationId) } }
     catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
-  async botRuntimeUpdate(nameOrId: string, actor: string, revision: number, patch: Partial<Pick<RuntimeSettings, 'mode' | 'profile' | 'model'>>): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
+  async botRuntimeUpdate(nameOrId: string, actor: string, revision: number, patch: import('./bot-runtime/types').RuntimeSettingsPatch): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
     try {
       if (!this.runtime) throw new Error('当前 CE 不支持前后台模式')
       const bot = this.runtimeBot(nameOrId)
       const onboarding = this.state.agents[bot.name].bot?.onboarding
       if (onboarding && onboarding.status !== 'ready') throw new Error('请先完成数字人初始化，再修改运行设置')
       if (onboarding && patch.mode === 'legacy') throw new Error('独立数字人使用前台 + Worker，不能切换到旧会话模式')
-      if ([...this.botRunning].some(key => key.startsWith(`${bot.name}\0`)) || Object.values(this.state.agents[bot.name].groups).some(g => g.botQueue?.length)) throw new Error('旧模式仍有消息在处理，请完成后再切换')
+      if ([...this.botDrains.keys()].some(key => key.startsWith(`${bot.name}\0`)) || Object.values(this.state.agents[bot.name].groups).some(g => g.botQueue?.length)) throw new Error('旧模式仍有消息在处理，请完成后再切换')
       return { ok: true, data: await this.runtime.configure(bot.botId, actor, revision, patch) }
     } catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
-  async botWorkControl(nameOrId: string, actor: string, control: RuntimeControl): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
-    try { if (!this.runtime) throw new Error('当前 CE 不支持前后台模式'); return { ok: true, data: await this.runtime.control(this.runtimeBot(nameOrId).botId, actor, control) } }
+  async botWorkControl(nameOrId: string, actor: string, control: RuntimeControl, conversationId?: string): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
+    try { if (!this.runtime) throw new Error('当前 CE 不支持前后台模式'); return { ok: true, data: await this.runtime.control(this.runtimeBot(nameOrId).botId, actor, control, undefined, conversationId) } }
     catch (error) { return { ok: false, error: (error as Error).message } }
+  }
+
+  /** Internal runtime cleanup only: receipt comes from the durable ledger, never an APP assertion. */
+  async revokeCollaborationReceipt(receipt: CollaborationProviderReceipt, fallbackTicket?: RemoteTicket): Promise<void> {
+    const stored = this.remoteTicket(receipt.helperBotId, receipt.grantId)
+    const local = receipt.providerId === this.opts.localCollaborationProvider?.sid() ? this.opts.localCollaborationProvider.ticket?.(receipt.grantId) : undefined
+    const ticket = stored ?? (fallbackTicket?.grantId === receipt.grantId ? fallbackTicket : local) ?? this.state.remoteApprovalTickets?.[receipt.grantId]?.ticket
+    if (!ticket?.collaboration || ticket.sid !== receipt.providerId || ticket.collaboration.helperBotId !== receipt.helperBotId || ticket.collaboration.expiresAt !== receipt.expiresAt) throw new Error('未找到真实协作票据，提供端撤销待核对')
+    if (ticket.sid === this.opts.localCollaborationProvider?.sid()) this.opts.localCollaborationProvider.revoke(ticket)
+    else await revokeRemoteCollaborationTicket(ticket)
+    if(this.state.remoteApprovalTickets?.[receipt.grantId]){delete this.state.remoteApprovalTickets[receipt.grantId];this.save(true)}
+    if(ticket.collaboration)this.remoteApprovals?.fail(ticket.collaboration.requestId)
+    const helper = this.resolveBot(receipt.helperBotId)
+    if (helper?.bot && stored) {
+      const previous = helper.bot.computers
+      helper.bot.computers = previous?.filter(c => c.id !== receipt.grantId)
+      try { this.save(true) } catch (error) { helper.bot.computers = previous; throw error }
+      await this.runtime?.dropComputer(receipt.helperBotId, receipt.grantId)
+    }
+  }
+
+  private async confirmCollaborationTicket(ticket: RemoteTicket, expected?: { collaboration: RemoteCollaborationScope; directory: string }): Promise<RemoteGrantStatus> {
+    if (ticket.sid !== this.opts.localCollaborationProvider?.sid()) return verifyRemoteCollaborationTicket(ticket, expected)
+    const status = this.opts.localCollaborationProvider.verify(ticket)
+    if (!ticket.collaboration || expected && (status.directory !== expected.directory || !sameCollaborationScope(status.collaboration, expected.collaboration))) throw new Error('本机票据与原批准范围不符')
+    return status
+  }
+
+  machineIdentity(actor:string) {
+    return {ok:true,data:{machineId:this.opts.cid,sid:this.opts.localCollaborationProvider?.sid()??'',botIds:Object.values(this.state.agents).filter(r=>r.bot?.policy?.ownerPhoneId===actor&&!r.bot.retirement).map(r=>r.bot!.id).filter(Boolean)}}
+  }
+  botCollaborationContext(nameOrId:string,actor:string,proposalId:string,expectedRevision?:number) {
+    try {
+      if(!this.runtime)throw new Error('协作运行时未连接')
+      const bot=this.runtimeBot(nameOrId),p=this.runtime.collaborationGet(bot.botId,actor,proposalId)
+      if(expectedRevision!==undefined&&p.revision!==expectedRevision)throw new Error('协作版本已变化，请刷新卡片后重试')
+      const task=this.runtime.store.task(p.scope.taskId),c=task&&this.runtime.store.conversations.require(bot.botId,actor,task.groupId)
+      const helper=c?.roles.find(r=>r.botId===p.scope.helperBotId)
+      if(!task||!c||!helper)throw new Error('原任务或真实协作成员尚未核实')
+      return {ok:true,data:{proposalId:p.id,rootBotId:bot.botId,rootMachineId:this.opts.cid,groupId:c.id,epoch:c.epoch,helperMachineId:helper.machineId,scopeDigest:p.scopeDigest,scope:p.scope,initiatorBotId:p.initiatorBotId}}
+    }catch(error){return {ok:false,error:(error as Error).message}}
+  }
+  collaborationPermit(helperBotId:string,rootTaskId:string,grantId:string):boolean {
+    if(!this.remoteApprovals?.permitted(helperBotId,rootTaskId,grantId))return false
+    const ticket=this.remoteTicket(helperBotId,grantId),scope=ticket?.collaboration
+    if(!scope||scope.helperBotId!==helperBotId||scope.taskId!==rootTaskId||scope.expiresAt<=Date.now())return false
+    const record=this.remoteApprovals.get('helper',scope.requestId),c=record&&this.runtime?.store.conversations.get(helperBotId,record.groupId)
+    return !!record&&ticket.sid===record.providerId&&ticket.directory===record.directory&&scope.revision===record.taskRevision&&scope.initiatorBotId===record.initiatorBotId&&scope.beneficiaryBotId===record.beneficiaryBotId&&scope.expiresAt===record.expiresAt&&JSON.stringify([...scope.operations].sort())===JSON.stringify([...record.operations].sort())&&!!c?.active&&c.epoch===record.epoch
+  }
+  async handlePeerControl(auth:PeerAuth,event:PeerWire):Promise<boolean> {
+    if(event.kind!=='collaboration_ready'&&event.kind!=='collaboration_approved')return false
+    if(!this.runtime||!this.remoteApprovals)throw new Error('协作批准运行时未连接')
+    const target=this.runtimeBot(auth.targetBotId),c=this.runtime.store.conversations.require(target.botId,target.ownerPhoneId,auth.groupId),source=c.roles.find(r=>r.botId===auth.botId)
+    if(!source||source.machineId!==auth.machineId||c.epoch!==auth.epoch)throw new Error('协作批准来源身份或会话版本不符')
+    if(event.kind==='collaboration_ready'){
+      const p=this.runtime.collaborationGet(target.botId,target.ownerPhoneId,event.requestId)
+      if(!['approving','approved'].includes(p.status)||p.scopeDigest!==event.approval.scopeDigest)throw new Error('原主人批准已改变')
+      if(p.status==='approved')this.runtime.store.collaborations.authorize(p.id,p.scopeDigest)
+      this.remoteApprovals.ready(auth,event.approval)
+      if(p.status==='approved')await this.sendPeer(target.botId,c.id,auth.botId,{id:`approval:${event.requestId}:${event.approval.challenge}`,kind:'collaboration_approved',requestId:event.requestId,approval:this.remoteApprovals.markApproved(event.requestId)})
+    }else {this.remoteApprovals.confirm(auth,event.approval);this.runtime.refreshComputers?.(auth.targetBotId)}
+    return true
+  }
+  async botCollaborationRegister(nameOrId:string,actor:string,ticket:unknown,approval:RemoteApproval) {
+    try {
+      if(!this.runtime||!this.remoteApprovals)throw new Error('协作运行时未连接')
+      const bot=this.runtimeBot(nameOrId)
+      if(bot.ownerPhoneId!==actor||bot.botId!==approval.helperBotId||approval.helperMachineId!==this.opts.cid)throw new Error('协助者或主人身份不符')
+      const c=this.runtime.store.conversations.require(bot.botId,actor,approval.groupId),root=c.roles.find(r=>r.botId===approval.rootBotId)
+      if(c.epoch!==approval.epoch||root?.machineId!==approval.rootMachineId)throw new Error('根数字人身份或成员版本已改变')
+      const t=ticket as RemoteTicket,scope=t?.collaboration
+      if(!scope||t.sid!==approval.providerId||t.directory!==approval.directory||scope.initiatorBotId!==approval.initiatorBotId||scope.beneficiaryBotId!==approval.beneficiaryBotId||JSON.stringify([...scope.operations].sort())!==JSON.stringify([...approval.operations].sort())||t.grantId!==approval.grantId||scope.requestId!==approval.requestId||scope.taskId!==approval.taskId||scope.revision!==approval.taskRevision||scope.helperBotId!==bot.botId||scope.expiresAt!==approval.expiresAt)throw new Error('票据不属于原主人具体批准')
+      const result=await this.botComputerAdd(bot.botId,actor,t)
+      if(!result.ok)throw new Error(result.error??'协助端登记失败')
+      this.remoteApprovals.expect(approval)
+      await this.sendPeer(bot.botId,c.id,approval.rootBotId,{id:`ready:${approval.requestId}:${approval.challenge}`,kind:'collaboration_ready',requestId:approval.requestId,approval})
+      return {ok:true,data:{pending:!this.collaborationPermit(bot.botId,approval.taskId,approval.grantId)}}
+    }catch(error){return {ok:false,error:(error as Error).message}}
+  }
+
+  /** Owner phone supplies the provider ticket privately. Only real provider verification and local helper registration can finish approval. */
+  async botCollaborationControl(nameOrId: string, actor: string, control: Omit<CollaborationControl, 'actorPhoneId'>, incomingTicket?: unknown,conversationId?:string): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    try {
+      if (!this.runtime) throw new Error('当前 CE 不支持协作审批')
+      const bot = this.runtimeBot(nameOrId)
+      if (bot.ownerPhoneId !== actor) throw new Error('只有主人可以批准协作')
+      const proposal = this.runtime.collaborationGet(bot.botId, actor, control.requestId)
+      const remoteScope = collaborationGrantScope
+      const helper = this.resolveBot(proposal.scope.helperBotId)
+      if(control.action==='approve'&&!helper?.bot&&incomingTicket){
+        const previous=this.remoteApprovals?.get('root',proposal.id)
+        if(proposal.status==='approving'&&previous&&previous.state!=='failed'&&(incomingTicket as RemoteTicket).grantId===previous.grantId&&(control.expectedRevision===proposal.revision||control.expectedRevision===proposal.approvalRevision))return {ok:true,data:{approval:previous,runtime:this.runtime.view(bot.botId,actor,conversationId)}}
+
+        if(!this.remoteApprovals)throw new Error('协作批准账本未连接')
+        const context=this.botCollaborationContext(bot.botId,actor,proposal.id,control.expectedRevision)
+        if(!context.ok||!context.data)throw new Error(context.error??'协作上下文不可用')
+        const ticket=incomingTicket as RemoteTicket
+        let preparedResolve!:(value:RemoteApproval)=>void,preparedReject!:(error:Error)=>void
+        const prepared=new Promise<RemoteApproval>((resolve,reject)=>{preparedResolve=resolve;preparedReject=reject})
+        const adapter:CollaborationOrchestrator={
+          issue:async p=>{if(ticket.sid!==p.scope.providerId)throw new Error('提供端与原申请不符');const status=await this.confirmCollaborationTicket(ticket,{collaboration:remoteScope(p),directory:p.scope.directory});(this.state.remoteApprovalTickets??={})[status.grantId]={rootBotId:bot.botId,ticket};this.save(true);return {grantId:status.grantId,providerId:p.scope.providerId,helperBotId:p.scope.helperBotId,scopeDigest:p.scopeDigest,expiresAt:p.expiresAt}},
+          register:async(p,receipt)=>{const approval=this.remoteApprovals!.begin({providerId:p.scope.providerId,directory:p.scope.directory,operations:p.scope.operations,initiatorBotId:p.initiatorBotId,beneficiaryBotId:p.scope.beneficiaryBotId,requestId:p.id,rootBotId:bot.botId,rootMachineId:this.opts.cid,helperBotId:p.scope.helperBotId,helperMachineId:context.data!.helperMachineId,groupId:context.data!.groupId,epoch:context.data!.epoch,scopeDigest:p.scopeDigest,grantId:receipt.grantId,taskId:p.scope.taskId,taskRevision:p.scope.taskRevision,expiresAt:p.expiresAt},proposal.status==='approved');preparedResolve(approval);await this.remoteApprovals!.wait(p.id);return {grantId:receipt.grantId,helperBotId:p.scope.helperBotId,scopeDigest:p.scopeDigest}},
+          revoke:receipt=>this.revokeCollaborationReceipt(receipt,ticket)
+        }
+        const resume=proposal.status==='approved' ? (async()=>{this.runtime!.store.collaborations.authorize(proposal.id,proposal.scopeDigest);const receipt=await adapter.issue(proposal);await adapter.register(proposal,receipt);return this.runtime!.store.collaborations.authorize(proposal.id,proposal.scopeDigest)})() : this.runtime.collaborationControl(bot.botId,actor,control,adapter)
+        void resume.then(async result=>{if(result.status!=='approved'){preparedReject(new Error(result.error??'协作批准未完成'));return}if(this.remoteApprovals!.get('root',result.id)?.state==='approved')return;const approval=this.remoteApprovals!.markApproved(result.id);await this.sendPeer(bot.botId,approval.groupId,approval.helperBotId,{id:`approval:${result.id}:${approval.challenge}`,kind:'collaboration_approved',requestId:result.id,approval})}).catch(error=>{this.remoteApprovals?.fail(proposal.id);preparedReject(error instanceof Error?error:new Error(String(error)))})
+        const approval=await prepared
+        return {ok:true,data:{approval,runtime:this.runtime.view(bot.botId,actor,conversationId)}}
+      }
+      // Cross-machine helper registration needs an authenticated helper-host acknowledgement, not an APP flag.
+      if (control.action === 'approve' && (!incomingTicket && proposal.scope.providerId !== this.opts.localCollaborationProvider?.sid() || !helper?.bot || helper.bot.retirement || helper.bot.policy?.ownerPhoneId !== actor)) {
+        await this.runtime.collaborationControl(bot.botId,actor,control)
+        return {ok:true,data:this.runtime.view(bot.botId,actor,conversationId)}
+      }
+      let ticket = incomingTicket && typeof incomingTicket === 'object' ? incomingTicket as RemoteTicket : undefined
+      const adapter: CollaborationOrchestrator = {
+        issue: async p => {
+          if (!ticket && p.scope.providerId === this.opts.localCollaborationProvider?.sid()) ticket = this.opts.localCollaborationProvider.issue(actor, p)
+          if (!ticket || p.scope.providerId !== ticket.sid) throw new Error('提供端机器与原申请不符，需使用真实提供端会话编号')
+          const verified = await this.confirmCollaborationTicket(ticket, { collaboration: remoteScope(p), directory: p.scope.directory })
+          return { grantId: verified.grantId, providerId: p.scope.providerId, helperBotId: p.scope.helperBotId, scopeDigest: p.scopeDigest, expiresAt: p.expiresAt }
+        },
+        register: async (p, receipt) => {
+          if (!ticket || receipt.grantId !== ticket.grantId) throw new Error('协作票据丢失或已变化')
+          const result = await this.botComputerAdd(p.scope.helperBotId, actor, ticket)
+          if (!result.ok) throw new Error(result.error ?? '协助端登记失败')
+          const installed = this.remoteTicket(p.scope.helperBotId, receipt.grantId)
+          const current = this.runtimeBot(p.scope.helperBotId)
+          if (current.ownerPhoneId !== actor || !installed?.collaboration || !sameCollaborationScope(installed.collaboration, remoteScope(p))) throw new Error('协助端未确认原批准范围')
+          return { grantId: receipt.grantId, helperBotId: current.botId, scopeDigest: p.scopeDigest }
+        },
+        revoke: receipt => this.revokeCollaborationReceipt(receipt, ticket),
+      }
+      await this.runtime.collaborationControl(bot.botId, actor, control, adapter)
+      return { ok: true, data: this.runtime.view(bot.botId,actor,conversationId) }
+    } catch (error) { return { ok: false, error: (error as Error).message } }
+  }
+
+  async botSharingControl(nameOrId: string, actor: string, control: Omit<SharingControl, 'botId' | 'actorPhoneId'>, conversationId?: string): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
+    try {
+      if (!this.runtime) throw new Error('当前 CE 不支持历史片段分享')
+      const bot = this.runtimeBot(nameOrId)
+      if (bot.ownerPhoneId !== actor) throw new Error('只有资料主人可以批准分享')
+      return { ok: true, data: await this.runtime.sharingControl(bot.botId, actor, control, conversationId) }
+    } catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
   async botMemoryControl(nameOrId: string, actor: string, control: RuntimeMemoryControl): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
@@ -270,8 +464,8 @@ export class ChatHub {
     }
   }
 
-  botArtifact(nameOrId: string, actor: string, artifactId: string): { ok: boolean; data?: { title: string; mime: string; content: string }; error?: string } {
-    try { if (!this.runtime) throw new Error('当前 CE 不支持前后台模式'); return { ok: true, data: this.runtime.artifact(this.runtimeBot(nameOrId).botId, actor, artifactId) } }
+  botArtifact(nameOrId: string, actor: string, artifactId: string, conversationId?: string): { ok: boolean; data?: { title: string; mime: string; content: string }; error?: string } {
+    try { if (!this.runtime) throw new Error('当前 CE 不支持前后台模式'); return { ok: true, data: this.runtime.artifact(this.runtimeBot(nameOrId).botId, actor, artifactId, conversationId) } }
     catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
@@ -279,30 +473,39 @@ export class ChatHub {
     try { if (!this.runtime) throw new Error('当前 CE 不支持聊天附件，请更新 CE'); return { ok: true, data: this.runtime.upload(this.runtimeBot(nameOrId).botId, actor, request) } }
     catch (error) { return { ok: false, error: (error as Error).message } }
   }
-  botAttachment(nameOrId: string, actor: string, attachment: Pick<RuntimeAttachment, 'id' | 'kind'>, offset: number, length: number): { ok: boolean; data?: unknown; error?: string } {
-    try { if (!this.runtime) throw new Error('当前 CE 不支持聊天附件，请更新 CE'); return { ok: true, data: this.runtime.readAttachment(this.runtimeBot(nameOrId).botId, actor, attachment, offset, length) } }
+  botAttachment(nameOrId: string, actor: string, attachment: Pick<RuntimeAttachment, 'id' | 'kind'>, offset: number, length: number,conversationId?:string,sharingFragmentId?:string): { ok: boolean; data?: unknown; error?: string } {
+    try { if (!this.runtime) throw new Error('当前 CE 不支持聊天附件，请更新 CE'); return { ok: true, data: this.runtime.readAttachment(this.runtimeBot(nameOrId).botId, actor, attachment, offset, length,conversationId,sharingFragmentId) } }
     catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
-  async checkRuntimeAccess(botId: string, memberId: string, operation: BotOperation): Promise<{ directory: string; permissions: BotPermissions; revision: number }> {
+  async checkRuntimeAccess(botId: string, memberId: string, operation: BotOperation, conversationId?: string): Promise<{ directory: string; permissions: BotPermissions; revision: number }> {
     const bot = this.runtimeBot(botId)
     if (!this.runtime?.enabled(bot.botId)) throw new Error('前后台模式已关闭')
-    return this.botToolAuthorization({ name: bot.name, groupId: bot.groupId, memberId, requesterName: bot.name }, operation, true)
+    return this.botToolAuthorization({ name: bot.name, groupId: conversationId ?? bot.groupId, memberId, requesterName: bot.name }, operation, true)
   }
 
+  async revokeRuntimeMessage(botId: string, groupId: string, seq: number): Promise<void> {
+    const bot = this.runtimeBot(botId), rec = this.state.agents[bot.name], group = rec?.groups[groupId]
+    if (!group || !rec.bot || rec.bot.id !== botId) throw new Error('群消息撤回目标不可用')
+    const result = await this.rpc('group-revoke', groupId, { seq, memberId: group.memberId })
+    if (!result.ok) throw new Error('群消息撤回尚未确认')
+  }
   async sendRuntimeReply(reply: RuntimeReply): Promise<void> {
     const bot = this.runtimeBot(reply.botId); const rec = this.state.agents[bot.name]
+    const gid = reply.groupId
     const assertCurrent = () => {
-      if (rec.bot?.retirement || rec.bot?.policy?.revision !== reply.policyRevision || !this.runtime?.enabled(reply.botId) || reply.groupId !== bot.groupId) throw new Error('回复的权限或接收者已改变')
+      const group = rec.groups[gid]
+      if (rec.bot?.retirement || rec.bot?.policy?.revision !== reply.policyRevision || !this.runtime?.enabled(reply.botId) || !group) throw new Error('回复的权限或接收者已改变')
+      if (gid !== bot.groupId && (group.meta?.protocol !== 2 || group.meta.keyRotationRequired)) throw new Error('目标群的成员或群钥已改变')
       if (!this.runtime.maySend(reply)) throw new Error('回复已因任务状态变化失效')
-      if (!rec.groups[bot.groupId]?.botMembers?.some(m => m.phoneId === bot.ownerPhoneId && m.human && !m.guest)) throw new Error('owner 已不在私聊中')
+      if (!group.botMembers?.some(m => m.phoneId === bot.ownerPhoneId && m.human && !m.guest)) throw new Error('owner 已不在聊天中')
     }
-    await this.refreshBotMembers(rec, bot.groupId); assertCurrent()
-    const sync = await this.opSync(bot.name, rec, { groupId: bot.groupId }, true)
-    if (!sync.ok) throw new Error(sync.error ?? '读取私聊失败')
+    await this.refreshBotMembers(rec, gid); assertCurrent()
+    const sync = await this.opSync(bot.name, rec, { groupId: gid }, true)
+    if (!sync.ok) throw new Error(sync.error ?? '读取聊天失败')
     assertCurrent()
     const attachments = this.runtime!.replyAttachments(reply)
-    const body = { groupId: bot.groupId, text: reply.text, format: reply.format ?? 'plain', ...(attachments.length ? { attachments } : {}), opKey: `runtime_${reply.id}` }
+    const body = { groupId: gid, text: reply.text, format: reply.format ?? 'plain', ...(attachments.length ? { attachments } : {}), opKey: `runtime_${reply.id}` }
     let result = await this.opSend(bot.name, rec, body)
     if (!result.ok && result.error?.includes('new_messages')) { assertCurrent(); result = await this.opSend(bot.name, rec, body) }
     if (!result.ok) throw new Error(result.error ?? '回复发送失败')
@@ -339,6 +542,7 @@ export class ChatHub {
             if (!result.ok || !rec.bot) return
             this.captureBotMembers(rec, gid, result.data)
             this.ingestBotHistory(name, rec, gid, (result.data as { msgs?: GroupStoredMsg[] }).msgs ?? [])
+            void this.drainPeers(name, gid)
             void this.drainBot(name, gid)
           }).catch(() => undefined)
           // 离线期间的撤回不在常规补拉范围内（它只补新消息）：从头上限 200 条，只看撤回墓碑。
@@ -415,7 +619,7 @@ export class ChatHub {
     if (!gid || !msg) return
     // 撤回墓碑：正文已清、解不开密文，直接通知 Bot 作废以它为原话的记忆。
     if (msg.revokedAt) { this.revokeBotMessage(gid, msg.seq, msg.revokedAt); return }
-    const key = this.keyOf(gid)
+    const key = this.messageKey(gid, msg)
     if (!key) {
       if (process.env.CE_CHAT_DEBUG) console.log('[ce:chat-debug] 投递跳过:群钥未下发', gid)
       return
@@ -424,11 +628,18 @@ export class ChatHub {
     let attachments: RuntimeAttachment[] | undefined
     try {
       const pt = JSON.parse(new TextDecoder().decode(open(key, new Uint8Array(Buffer.from(msg.ct, 'base64'))))) as GroupPlaintext
+      if (pt.kind === 'peer_event') {
+        for (const [name, rec] of Object.entries(this.state.agents)) if (rec.bot && rec.groups[gid]) this.enqueuePeer(name, rec, gid, msg, pt.event as PeerWire)
+        return
+      }
       if (pt.kind !== 'text' || typeof pt.text !== 'string' || (!pt.text.trim() && !Array.isArray(pt.attachments))) return
       text = pt.text
       if (Array.isArray(pt.attachments)) attachments = pt.attachments as RuntimeAttachment[]
     } catch {
       return
+    }
+    for (const rec of Object.values(this.state.agents)) if (rec.bot && rec.groups[gid]) {
+      try { this.observeBotMessage(rec, gid, msg, text, attachments) } catch { /* history sync retries before advancing */ }
     }
     const runner = this.opts.agentRunner
     if (!runner && !this.hasTerminalAgents(gid)) return // 无 runner 且无终端型成员:没人可投
@@ -460,6 +671,7 @@ export class ChatHub {
     const sessions = runner?.sessions() ?? []
     for (const name of targets) {
       const rec = this.state.agents[name]
+      if (rec.bot && !msg.from.human && rec.bot.id && this.runtime?.enabled(rec.bot.id)) continue
       if (rec.bot) {
         this.enqueueBot(name, gid, msg, text, attachments)
         continue
@@ -490,6 +702,64 @@ export class ChatHub {
         }
       }
     }
+  }
+
+  /** Encrypted public cooperation is a separate host protocol, never ordinary Bot text relabelled as a human order. */
+  async sendPeer(fromBotId: string, groupId: string, targetBotId: string, event: PeerWire): Promise<void> {
+    const rec = this.resolveBot(fromBotId), bot = rec?.bot
+    if (!rec || !bot?.id || bot.id !== fromBotId || bot.retirement) throw new Error('协作发起数字人未配置或已注销')
+    const sync = await this.opSync(fromBotId, rec, { groupId }, true)
+    if (!sync.ok) throw new Error(sync.error ?? '协作群同步失败')
+    const group = rec.groups[groupId], key = this.keyOf(groupId)
+    const target = group?.botMembers?.find(member => member.botId === targetBotId && !member.human)
+    if (!group || !key || !target || group.meta?.protocol !== 2 || group.meta.keyRotationRequired || this.state.keyEpochs?.[groupId] !== group.meta.keyEpoch) throw new Error('协作成员、群钥或版本尚未确认')
+    const payload = JSON.stringify({ kind: 'peer_event', event })
+    const ciphertext = Buffer.from(seal(key, new TextEncoder().encode(payload))).toString('base64')
+    if (ciphertext.length > GROUP_LIMITS.plaintextMaxChars * 2) throw new Error('协作信封超过单条群消息预算，请缩小公开材料')
+    const requestId = event.kind === 'offer' ? event.grant.request.id : 'requestId' in event ? event.requestId : event.ackId
+    const result = await this.rpc('group-post', groupId, { protocol: 2, membershipEpoch: group.meta.membershipEpoch, keyEpoch: group.meta.keyEpoch, memberId: group.memberId, readUpTo: group.lastReadSeq, targetMemberIds: [target.memberId], eventKind: event.kind === 'result' ? 'peer_result' : 'peer_request', cooperation: { rootId: event.rootId ?? (event.kind === 'offer' ? event.grant.request.rootId : 'transport'), requestId, ...(event.kind === 'result' ? { resultId: event.resultId } : {}) }, ct: ciphertext, opKey: `peer_${createHash('sha256').update(`${fromBotId}:${event.id}`).digest('hex')}` })
+    if (!result.ok) throw new Error(result.error?.message ?? '协作消息待恢复后重试')
+    group.lastReadSeq = Math.max(group.lastReadSeq, (result.data as { seq?: number })?.seq ?? 0)
+    this.save(true)
+  }
+  private peerDrains = new Map<string, Promise<void>>()
+  private enqueuePeer(name: string, rec: AgentRec, groupId: string, message: GroupStoredMsg, event: PeerWire): void {
+    const group = rec.groups[groupId], bot = rec.bot
+    if (!bot?.id || !this.runtime?.enabled(bot.id) || message.from.human || group.meta?.protocol !== 2 || message.protocol !== 2 || message.membershipEpoch !== group.meta.membershipEpoch || message.targetMemberIds?.length !== 1 || message.targetMemberIds[0] !== group.memberId || !['peer_request', 'peer_result'].includes(message.eventKind ?? '')) return
+    const source = group.botMembers?.find(member => member.memberId === message.from.memberId)
+    if (!source?.botId || source.human || source.botId !== message.from.botId || source.machineId !== message.from.machineId || !event || !message.cooperation) return
+    const requestId = event.kind === 'offer' ? event.grant?.request?.id : 'requestId' in event ? event.requestId : event.ackId
+    if (message.cooperation.requestId !== requestId || event.rootId && message.cooperation.rootId !== event.rootId || (event.kind === 'result') !== (message.eventKind === 'peer_result')) return
+    const queue = group.peerQueue ??= []
+    if (!queue.some(item => item.seq === message.seq)) {
+      if (queue.length >= 256) throw new Error('协作消息待核对队列已满，等待恢复后重试')
+      queue.push({ seq: message.seq, auth: { botId: source.botId, machineId: source.machineId!, groupId, epoch: message.membershipEpoch!, targetBotId: bot.id }, event })
+      try { this.save(true) } catch (error) { queue.pop(); throw error }
+    }
+    void this.drainPeers(name, groupId)
+  }
+  private drainPeers(name: string, groupId: string): Promise<void> {
+    const key = `${name}\0${groupId}`, old = this.peerDrains.get(key)
+    if (old) return old
+    const run = (async () => {
+      const rec = this.state.agents[name], group = rec?.groups[groupId]
+      if (!rec?.bot?.id || !group) return
+      for (const item of [...(group.peerQueue ?? [])]) {
+        try {
+          const runtime = this.runtime as BotRuntimeService & { receivePeerFrame?(auth: PeerAuth, event: PeerWire): Promise<void> }
+          if (!runtime?.receivePeerFrame) return
+          if (group.meta?.membershipEpoch !== item.auth.epoch) continue
+          await runtime.receivePeerFrame(item.auth, item.event)
+          const index = group.peerQueue!.indexOf(item)
+          if (index >= 0) {
+            group.peerQueue!.splice(index, 1)
+            try { this.save(true) } catch (error) { group.peerQueue!.splice(index, 0, item); throw error }
+          }
+        } catch { /* Keep this ID, but a pending root must not block unrelated authenticated cooperation. */ }
+      }
+    })()
+    this.peerDrains.set(key, run)
+    return run.finally(() => { this.peerDrains.delete(key) })
   }
 
   /**
@@ -676,14 +946,22 @@ export class ChatHub {
 
   /** 群钥密文槽:slot = b64(临时公钥(32B) || seal(临时私钥×本机公钥, 群钥))。开槽落盘。 */
   private onKeySlot(env: GroupEnvelope): void {
-    const p = env.payload as { groupId?: string; slot?: string } | undefined
+    const p = env.payload as { groupId?: string; slot?: string; keyEpoch?: number; membershipEpoch?: number } | undefined
     if (!p?.groupId || !p.slot) return
     try {
+      if (p.keyEpoch !== undefined && p.keyEpoch < (this.state.keyEpochs?.[p.groupId] ?? 0)) return
       const raw = Buffer.from(p.slot, 'base64')
       const ephPub = new Uint8Array(raw.subarray(0, 32))
       const sealed = new Uint8Array(raw.subarray(32))
       const sk = sharedSecret(this.opts.privKey, ephPub)
       const key = open(sk, sealed)
+      if (p.keyEpoch !== undefined) {
+        const epochs = (this.state.epochKeys ??= {})[p.groupId] ??= {}
+        const oldEpoch = this.state.keyEpochs?.[p.groupId]
+        if (oldEpoch !== undefined && this.state.keys[p.groupId]) epochs[String(oldEpoch)] = this.state.keys[p.groupId]!
+        epochs[String(p.keyEpoch)] = Buffer.from(key).toString('base64')
+        ;(this.state.keyEpochs ??= {})[p.groupId] = p.keyEpoch
+      }
       this.setKey(p.groupId, Buffer.from(key).toString('base64'))
       console.log(`[ce] 群钥已收(${p.groupId}),群聊收发就绪`)
     } catch (e) {
@@ -695,6 +973,18 @@ export class ChatHub {
     const ev = env.payload as GroupMetaEvent | undefined
     if (!ev?.groupId) return
     let dirty = false
+    for (const rec of Object.values(this.state.agents)) {
+      const group = rec.groups[ev.groupId]
+      if (!rec.bot || !group) continue
+      if (ev.meta) { group.meta = ev.meta; dirty = true }
+      if (ev.event === 'role-updated' && ev.member) {
+        group.botMembers = (group.botMembers ?? []).filter(m => m.memberId !== ev.member!.memberId)
+        group.botMembers.push(this.botMemberIdentity(ev.member)); dirty = true
+      }
+      if (ev.event === 'dissolved' || ev.event === 'member-left' && ev.member?.memberId === group.memberId) {
+        try { this.registerBotConversation(rec, ev.groupId, false) } catch { /* missing metadata cannot create a fresh authorization */ }
+      }
+    }
     if (ev.member && ['member-joined', 'member-left'].includes(ev.event)) {
       for (const [name, rec] of Object.entries(this.state.agents)) {
         const group = rec.bot && rec.groups[ev.groupId]
@@ -707,6 +997,8 @@ export class ChatHub {
     }
     if (ev.event === 'dissolved') {
       delete this.state.keys[ev.groupId]
+      delete this.state.epochKeys?.[ev.groupId]
+      delete this.state.keyEpochs?.[ev.groupId]
       for (const [name, rec] of Object.entries(this.state.agents)) {
         if (rec.groups[ev.groupId]) {
           if (rec.bot) this.opts.onBotPolicyChanged?.(name)
@@ -714,20 +1006,26 @@ export class ChatHub {
           dirty = true
         }
       }
-    } else if (ev.event === 'member-left' && ev.member?.machineId === this.opts.cid && ev.member.name) {
-      const rec = this.state.agents[ev.member.name]
-      if (rec?.groups[ev.groupId]) {
+    } else if (ev.event === 'member-left' && ev.member?.machineId === this.opts.cid) {
+      for (const rec of Object.values(this.state.agents)) if (rec.groups[ev.groupId]?.memberId === ev.member.memberId) {
         delete rec.groups[ev.groupId]
         dirty = true
       }
     }
     if (dirty) this.save()
+    if (ev.meta && ev.event !== 'dissolved') for (const rec of Object.values(this.state.agents)) {
+      if (!rec.bot || !rec.groups[ev.groupId]) continue
+      try { this.registerBotConversation(rec, ev.groupId) } catch { /* wait for authoritative sync */ }
+      void this.refreshBotMembers(rec, ev.groupId).catch(() => undefined)
+    }
   }
 
   // ─── 手机 RPC:群钥下发(chat.setKey;E2E 隧道,relay 永不见)────────────────────
 
   setKey(groupId: string, keyB64: string): void {
     if (!groupId || !keyB64) return
+    const agents = Object.values(this.state.agents)
+    if (agents.some(rec => rec.bot?.retirement?.purgeRequestedAt && rec.bot.retirement.dmGroupId === groupId) && !agents.some(rec => groupId in rec.groups)) return
     this.state.keys[groupId] = keyB64
     this.save()
   }
@@ -765,14 +1063,14 @@ export class ChatHub {
   private botApprovals = new Map<string, { name: string; revision: number; approval: BotApproval; resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>()
 
   private botMemberIdentity(member: GroupMember): BotMemberIdentity {
-    return { memberId: member.memberId, name: member.name, phoneId: member.phoneId, human: member.human, guest: member.guest }
+    return { ...member }
   }
 
   /** 成员身份只来自 relay 快照和事件，不采信聊天正文或显示名。 */
   private captureBotMembers(rec: AgentRec, gid: string, input: unknown): void {
     const group = rec.groups[gid]
     if (!rec.bot || !group || !input || typeof input !== 'object') return
-    const data = input as { members?: GroupMember[]; meta?: { createdBy?: string; createdAt?: number } }
+    const data = input as { members?: GroupMember[]; meta?: GroupMeta; historyIncomplete?: boolean }
     if (Array.isArray(data.members)) {
       const commanderIds = (group.botMembers ?? []).filter(member => this.botCommander(rec, gid, member.memberId)).map(member => member.memberId)
       group.botMembers = data.members.filter(member => typeof member.memberId === 'string').map(member => this.botMemberIdentity(member))
@@ -783,7 +1081,32 @@ export class ChatHub {
     }
     if (!group.createdBy && typeof data.meta?.createdBy === 'string') group.createdBy = data.meta.createdBy
     if (group.createdAt === undefined && typeof data.meta?.createdAt === 'number') group.createdAt = data.meta.createdAt
+    if (data.meta) { group.meta = data.meta; group.groupName = data.meta.name }
+    if (data.historyIncomplete !== undefined) group.historyIncomplete = data.historyIncomplete
+    this.registerBotConversation(rec, gid)
     this.save()
+  }
+
+  private registerBotConversation(rec: AgentRec, gid: string, active = true): void {
+    const group = rec.groups[gid], bot = rec.bot
+    if (!group || !bot?.id || !bot.policy || !this.runtime || gid === bot.dmGroupId) return
+    const meta = group.meta, mine = group.botMembers?.find(m => m.memberId === group.memberId)
+    if (meta?.protocol !== 2 || !mine || mine.botId !== bot.id || mine.machineId !== this.opts.cid || mine.ownerPhoneId !== bot.policy.ownerPhoneId || meta.createdBy !== bot.policy.ownerPhoneId) throw new Error('新版群身份或主人不匹配')
+    const key = this.keyOf(gid)
+    const incomplete = group.historyIncomplete === true || meta.keyRotationRequired === true
+    let rolesReady = true
+    const roles = (group.botMembers ?? []).filter(m => !m.human).map(m => {
+      let role = '', description = ''
+      if (!m.roleCt && !m.roleRevision) return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name, role, description, revision: 0 }
+      try {
+        if (!key || !m.roleCt) throw new Error('角色待同步')
+        const plain = JSON.parse(new TextDecoder().decode(open(key, new Uint8Array(Buffer.from(m.roleCt, 'base64')))))
+        if (typeof plain.role !== 'string' || typeof plain.description !== 'string') throw new Error('角色格式无效')
+        role = plain.role; description = plain.description
+      } catch { rolesReady = false }
+      return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name, role, description, revision: m.roleRevision ?? 0 }
+    })
+    this.runtime.registerConversation(bot.id, { id: gid, botId: bot.id, kind: 'group', name: group.groupName, ownerPhoneId: bot.policy.ownerPhoneId, epoch: meta.membershipEpoch ?? 1, revision: meta.roleRevision ?? 0, active, fromSeq: mine.historyFromSeq ?? Number.MAX_SAFE_INTEGER, roles, rolesReady, recipientIds: (group.botMembers ?? []).map(member => member.memberId), incomplete, windows: mine.membershipWindows })
   }
 
   private async refreshBotMembers(rec: AgentRec, gid: string): Promise<void> {
@@ -799,7 +1122,10 @@ export class ChatHub {
     const policy = rec.bot?.policy
     const member = rec.groups[gid]?.botMembers?.find(row => row.memberId === memberId)
     if (!policy || !member?.phoneId || member.human !== true || member.guest) return false
-    if (rec.bot?.id && this.runtime?.enabled(rec.bot.id)) return gid === rec.bot.dmGroupId && member.phoneId === policy.ownerPhoneId
+    if (rec.bot?.id && this.runtime?.enabled(rec.bot.id)) {
+      const group = rec.groups[gid]
+      return member.phoneId === policy.ownerPhoneId && (gid === rec.bot.dmGroupId || group?.meta?.protocol === 2 && group.meta.createdBy === policy.ownerPhoneId && !group.meta.keyRotationRequired)
+    }
     return member.phoneId === policy.ownerPhoneId || policy.permissions.commanders === 'members' ||
       policy.permissions.commanders === 'selected' && policy.permissions.allowedPhoneIds.includes(member.phoneId)
   }
@@ -820,7 +1146,8 @@ export class ChatHub {
   }
 
   private invalidateBotPolicy(name: string, rec: AgentRec, runtimeAlreadyStopped = false): Promise<void> {
-    const stopped = !runtimeAlreadyStopped && rec.bot?.id ? this.runtime?.policyChanged(rec.bot.id) : undefined
+    this.captureBotSessions(rec)
+    const stopped = !runtimeAlreadyStopped && rec.bot?.id ? rec.bot.retirement ? this.runtime?.retireBot(rec.bot.id) : this.runtime?.policyChanged(rec.bot.id) : undefined
     for (const group of Object.values(rec.groups)) {
       delete group.botSessionId; delete group.botSessions
       for (const pending of group.botQueue ?? []) if (pending.reply && !pending.reply.system) pending.reply = { text: 'BOT 权限已更新，旧回复已作废，请重新发送消息。', system: true, offset: 0 }
@@ -837,12 +1164,12 @@ export class ChatHub {
   async botPolicy(name: string, actorPhoneId: string, permissions?: unknown): Promise<BotPolicyResult> {
     try {
       const rec = this.state.agents[name]
-      if (!rec?.bot || !rec.cwd) throw new Error('找不到本地 BOT')
+      if (!rec?.bot || !rec.cwd && !rec.bot.retirement) throw new Error('找不到本地 BOT')
       if (!actorPhoneId) throw new Error('请通过已认证手机管理 BOT 权限')
       const canManage = await this.canAdoptBot(name, rec, actorPhoneId)
       const fullAccess = !!rec.bot.id && this.runtime?.enabled(rec.bot.id) === true
       if (permissions !== undefined) {
-        if (rec.bot.retirement) throw new Error('数字员工已停止或注销，不能修改权限')
+        if (rec.bot.retirement || !rec.cwd) throw new Error('数字员工已停止或注销，不能修改权限')
         if (!canManage) throw new Error('只有 BOT 创建者可以修改权限')
         const validated = fullAccess ? fullAccessPermissions(validateBotPermissions(permissions)) : validateBotPermissions(permissions)
         if (rec.bot.onboarding && validated.directory !== rec.bot.policy?.permissions.directory) throw new Error('请通过数字人资料中的工作目录入口修改目录')
@@ -855,7 +1182,7 @@ export class ChatHub {
       }
       const policy = rec.bot.policy
       return { ok: true, data: {
-        ...(rec.bot.onboarding && this.opts.rootDir ? { workDirectory: { path: '/' + relative(realpathSync(this.opts.rootDir), resolve(rec.cwd, policy?.permissions.directory ?? '.')).split(sep).join('/'), cwd: resolve(rec.cwd, policy?.permissions.directory ?? '.') } } : {}),
+        ...(rec.bot.onboarding && this.opts.rootDir && rec.cwd ? { workDirectory: { path: '/' + relative(realpathSync(this.opts.rootDir), resolve(rec.cwd, policy?.permissions.directory ?? '.')).split(sep).join('/'), cwd: resolve(rec.cwd, policy?.permissions.directory ?? '.') } } : {}),
         permissions: fullAccess ? fullAccessPermissions(policy?.permissions ?? botPermissionPreset('readonly')) : policy?.permissions ?? botPermissionPreset('readonly'), ownerPhoneId: policy?.ownerPhoneId,
         ...(fullAccess ? { workerAccessMode: 'full-access' as const } : {}),
         revision: policy?.revision ?? 0, canManage,
@@ -922,7 +1249,7 @@ export class ChatHub {
   }
 
   /** 给数字人加一台「其他电脑」:票据来自对端 ce 开的远程授权,这里严格校验后保存(覆盖同 id)。 */
-  botComputerAdd(nameOrId: string, actorPhoneId: string, computer: unknown): { ok: boolean; error?: string } {
+  async botComputerAdd(nameOrId: string, actorPhoneId: string, computer: unknown): Promise<{ ok: boolean; data?: unknown; error?: string }> {
     try {
       const rec = this.resolveBot(nameOrId)
       if (!rec?.bot || rec.bot.retirement) throw new Error('找不到这位数字员工')
@@ -940,14 +1267,23 @@ export class ChatHub {
       if (!directoryAbs) throw new Error('缺少对端目录的绝对路径')
       if (!relayUrl || !/^wss?:\/\//.test(relayUrl)) throw new Error('中继地址无效')
       if (!sid || !token || !cliPub) throw new Error('票据缺少连接信息')
+      let collaboration: RemoteCollaborationScope | undefined
+      if (t.collaboration !== undefined) {
+        const revision = rec.bot.policy.revision
+        const verified = await this.confirmCollaborationTicket({ grantId: id, peerId, key, label, directory, directoryAbs, relayUrl, sid, cliPub, token, collaboration: t.collaboration as RemoteCollaborationScope })
+        if (this.resolveBot(nameOrId) !== rec || rec.bot.retirement || rec.bot.policy?.ownerPhoneId !== actorPhoneId || rec.bot.policy.revision !== revision) throw new Error('确认期间数字人权限已改变')
+        if (verified.collaboration?.helperBotId !== rec.bot.id) throw new Error('协作票据的协助数字人与本机身份不匹配')
+        collaboration = verified.collaboration
+      }
       const computers = (rec.bot.computers ??= [])
       if (!computers.some(c => c.id === id) && computers.length >= 8) throw new Error('一台数字员工最多挂 8 台电脑')
       const existing = computers.find(c => c.id === id)
-      const entry: StoredRemoteComputer = { id, peerId, label, directory, directoryAbs, key, relayUrl, sid, cliPub, token, ...(platform ? { platform } : {}), addedAt: existing?.addedAt ?? Date.now() }
+      const entry: StoredRemoteComputer = { ...(collaboration ? { collaboration } : {}), id, peerId, label, directory, directoryAbs, key, relayUrl, sid, cliPub, token, ...(platform ? { platform } : {}), addedAt: existing?.addedAt ?? Date.now() }
       if (existing) computers.splice(computers.indexOf(existing), 1, entry)
       else computers.push(entry)
       this.save(true)
-      return { ok: true }
+      if(collaboration)this.runtime?.refreshComputers?.(rec.bot.id!)
+      return { ok: true, ...(collaboration ? { data: { grantId: id, helperBotId: rec.bot.id, requestId: collaboration.requestId, collaboration } } : {}) }
     } catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
@@ -972,7 +1308,7 @@ export class ChatHub {
   remoteTicket(botIdOrName: string, computerId: string): RemoteTicket | undefined {
     const entry = Object.entries(this.state.agents).find(([name, r]) => name === botIdOrName || r.bot?.id === botIdOrName)
     const c = entry?.[1].bot?.computers?.find(x => x.id === computerId)
-    return c ? { grantId: c.id, peerId: c.peerId, label: c.label, directory: c.directory, directoryAbs: c.directoryAbs, key: c.key, relayUrl: c.relayUrl, sid: c.sid, cliPub: c.cliPub, token: c.token, ...(c.platform ? { platform: c.platform } : {}) } : undefined
+    return c ? { ...(c.collaboration ? { collaboration: c.collaboration } : {}), grantId: c.id, peerId: c.peerId, label: c.label, directory: c.directory, directoryAbs: c.directoryAbs, key: c.key, relayUrl: c.relayUrl, sid: c.sid, cliPub: c.cliPub, token: c.token, ...(c.platform ? { platform: c.platform } : {}) } : undefined
   }
 
   /** runtimeBot 的定位逻辑,管理接口复用(名字或 botId 都收)。 */
@@ -1047,10 +1383,37 @@ export class ChatHub {
    * 新 BOT 支持 Claude/Codex 独立聊天；旧版无来源参数仍沿用 legacy join。
    */
   private addAgentPending = new Map<string, Promise<{ ok: boolean; data?: unknown; error?: string }>>()
-  private botRetiring = new Map<string, Promise<{ ok: boolean; data?: { retired: true }; error?: string }>>()
+  private botRetiring = new Map<string, Promise<BotRetireResult>>()
+
+  private captureBotSessions(rec: AgentRec): void {
+    if (!rec.bot) return
+    const sessions = rec.bot.executionSessions ?? []
+    const platform = rec.platform === 'codex' ? 'codex' : 'claude'
+    for (const group of Object.values(rec.groups)) for (const id of [group.botSessionId, ...Object.values(group.botSessions ?? {})]) {
+      if (id && !sessions.some(session => session.platform === platform && session.id === id)) sessions.push({ platform, id })
+    }
+    if (sessions.length) rec.bot.executionSessions = sessions
+  }
+
+  private async finishBotPurge(name: string, rec: AgentRec): Promise<void> {
+    if (!this.runtime || !rec.bot?.id || !rec.bot.retirement) throw new Error('当前 CE 无法确认永久清理，请升级后重试')
+    const retirement = rec.bot.retirement
+    const protectedIds = Object.entries(this.state.agents).flatMap(([otherName, other]) => [otherName, other.bot?.sourceSessionId, ...Object.values(other.groups).map(group => group.twinSessionId), ...(other === rec ? [] : (other.bot?.executionSessions ?? []).map(session => session.id)), ...Object.values(other.groups).flatMap(group => other === rec ? [] : [group.botSessionId, ...Object.values(group.botSessions ?? {})])]).filter((id): id is string => !!id)
+    const legacyRoot = join(realpathSync(join(this.opts.statePath, '..')), 'bots')
+    try { if (lstatSync(legacyRoot).isSymbolicLink()) throw new Error('旧执行目录是软链接，未清理，请检查后重试') }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    await this.runtime.purgeBot(rec.bot.id, { platform: rec.platform === 'codex' ? 'codex' : 'claude', sessions: rec.bot.executionSessions, protectedIds })
+    rmSync(join(legacyRoot, createHash('sha256').update(name).digest('hex').slice(0, 24)), { recursive: true, force: true })
+    const dm = retirement.dmGroupId ?? rec.bot.dmGroupId
+    if (dm && !Object.values(this.state.agents).some(other => dm in other.groups)) delete this.state.keys[dm]
+    // 保留授权/幂等所需的最小凭据，来源、权限、远程票据、个性设置全部清除。
+    const tombstone: AgentRec = { joinedAt: 0, groups: {}, bot: { id: rec.bot.id, sourceSessionId: '', retirement: { ...retirement, purgedAt: Date.now() } } }
+    this.state.agents[name] = tombstone
+    try { this.save(true) } catch (error) { this.state.agents[name] = rec; throw error }
+  }
 
   /** 先持久停止，再逐个退出。失败仍保持停止，创建者可安全重试剩余成员。 */
-  async botRetire(name: string, actorPhoneId: string): Promise<{ ok: boolean; data?: { retired: true }; error?: string }> {
+  async botRetire(name: string, actorPhoneId: string, purge = false): Promise<BotRetireResult> {
     try {
       const rec = this.state.agents[name]
       if (!actorPhoneId || !rec?.bot || !await this.canAdoptBot(name, rec, actorPhoneId)) throw new Error('只有已认证的数字员工创建者可以注销')
@@ -1059,11 +1422,23 @@ export class ChatHub {
       const pending = this.botRetiring.get(name)
       if (pending) return await pending
       rec.bot.retirement ??= { ownerPhoneId: actorPhoneId, requestedAt: Date.now() }
+      if (purge) {
+        rec.bot.id ??= randomUUID()
+        this.captureBotSessions(rec)
+        rec.bot.retirement.purgeRequestedAt ??= Date.now()
+        rec.bot.retirement.dmGroupId ??= rec.bot.dmGroupId
+        rec.bot.retirement.dmMemberId ??= rec.bot.dmGroupId ? rec.groups[rec.bot.dmGroupId]?.memberId : undefined
+      }
+      if (rec.bot.retirement.purgedAt) return { ok: true, data: { retired: true, purged: true, dmGroupId: rec.bot.retirement.dmGroupId, dmMemberId: rec.bot.retirement.dmMemberId } }
       for (const group of Object.values(rec.groups)) { group.botQueue = []; group.botRealtimeSeqs = [] }
-      this.invalidateBotPolicy(name, rec)
-      for (const [key, controller] of this.botControllers) if (key.startsWith(`${name}\0`)) controller.abort()
       this.save(true)
+      for (const [key, controller] of this.botControllers) if (key.startsWith(`${name}\0`)) controller.abort()
       const operation = (async () => {
+        try {
+          await this.invalidateBotPolicy(name, rec)
+          await Promise.all([...this.botDrains].filter(([key]) => key.startsWith(`${name}\0`)).map(([, job]) => job))
+        }
+        catch (error) { return { ok: false, error: `数字员工已停止接单，后台清理尚未完成，请重试注销。${(error as Error).message}` } }
         // 在途入群会发现停止标记并保留成员以便清理；等待它结束后再枚举群。
         await this.addAgentPending.get(name)?.catch(() => undefined)
         await Promise.allSettled([...(this.botJoining.get(name) ?? [])])
@@ -1073,12 +1448,19 @@ export class ChatHub {
             const result = await this.rpc('group-leave', gid, { groupId: gid, memberId: group.memberId })
             if (!result.ok && !['not_member', 'no_group'].includes(result.error?.code ?? '')) throw new Error(result.error?.message ?? result.error?.code ?? '退群失败')
             delete rec.groups[gid]
+            if (rec.bot?.retirement?.purgeRequestedAt && !Object.values(this.state.agents).some(other => gid in other.groups)) delete this.state.keys[gid]
             this.save(true)
           } catch (error) { errors.push(`${group.groupName}：${(error as Error).message}`) }
         }
         if (errors.length) return { ok: false, error: `数字员工已停止，部分聊天尚未退出，请重试注销。${errors.join('；')}` }
         rec.bot!.retirement!.completedAt ??= Date.now()
         this.save(true)
+        if (rec.bot?.retirement?.purgeRequestedAt) {
+          try { await this.finishBotPurge(name, rec) }
+          catch (error) { return { ok: false, error: `数字员工已停止，永久清理未完成，请重试注销。${(error as Error).message}` } }
+          const receipt = this.state.agents[name].bot!.retirement!
+          return { ok: true, data: { retired: true as const, purged: true as const, dmGroupId: receipt.dmGroupId, dmMemberId: receipt.dmMemberId } }
+        }
         return { ok: true, data: { retired: true as const } }
       })()
       this.botRetiring.set(name, operation)
@@ -1102,6 +1484,12 @@ export class ChatHub {
     const platform = p.platform ?? 'claude'
     if (platform !== 'claude' && platform !== 'codex') return { ok: false, error: `不支持 ${platform} BOT（仅 Claude 和 Codex）` }
     if (p.onboarding !== undefined) return this.onboardAgent(p, actorPhoneId)
+    if (p.botProtocol === 2) {
+      const rec = this.state.agents[p.name]
+      if (!actorPhoneId || !rec?.bot?.id || rec.bot.policy?.ownerPhoneId !== actorPhoneId || !p.groupId || !this.runtime?.enabled(rec.bot.id)) return { ok: false, error: '新版群需要本机已启用数字人及主人认证' }
+      const joined = await this.opJoin({ code: p.code, name: p.name, cwd: rec.cwd, platform: rec.platform, expectedGroupId: p.groupId })
+      return joined.ok ? { ...joined, data: { ...(joined.data as object), botProtocol: 2 } } : joined
+    }
     if (this.state.agents[p.name]?.bot?.onboarding && this.state.agents[p.name].bot?.policy?.ownerPhoneId !== actorPhoneId) return { ok: false, error: '只有 owner 可以管理这位数字人' }
     // 原有声明式成员保持兼容；新前端必须明确请求 BOT 协议，不默默降级为 legacy。
     if (p.botProtocol === undefined && !p.sourceSessionId) {
@@ -1212,105 +1600,137 @@ export class ChatHub {
     }
   }
 
-  private botRunning = new Set<string>()
   private botControllers = new Map<string, AbortController>()
+  private botDrains = new Map<string, Promise<void>>()
+
+  private messageKey(gid: string, msg: GroupStoredMsg): Uint8Array | undefined {
+    const encoded = msg.keyEpoch === undefined ? undefined : this.state.epochKeys?.[gid]?.[String(msg.keyEpoch)]
+    return encoded ? new Uint8Array(Buffer.from(encoded, 'base64')) : this.keyOf(gid) ?? undefined
+  }
+
+  private observeBotMessage(rec: AgentRec, gid: string, msg: GroupStoredMsg, text: string, attachments?: RuntimeAttachment[]): void {
+    if (!rec.bot?.id || !this.runtime?.enabled(rec.bot.id) || gid === rec.bot.dmGroupId || !rec.groups[gid]?.meta) return
+    const member = rec.groups[gid].botMembers?.find(m => m.memberId === msg.from.memberId)
+    if (!member || msg.membershipEpoch !== rec.groups[gid].meta?.membershipEpoch) return
+    const source = member.botId === rec.bot.id && msg.opKey?.startsWith('runtime_') ? this.runtime.store.replyRecord(msg.opKey.slice('runtime_'.length)) : undefined
+    const work = source?.taskId && source.botId === rec.bot.id && source.groupId === gid && source.text === text ? source : undefined
+    this.runtime.observeConversationMessage(rec.bot.id, { id: `${gid}:${msg.seq}`, botId: rec.bot.id, conversationId: gid,
+      epoch: msg.membershipEpoch!, seq: msg.seq, senderId: member.phoneId ?? member.botId ?? member.memberId,
+      author: member.human ? 'human' : 'bot', text, createdAt: msg.ts, activity: member.human ? 'human' : work ? 'work' : 'autonomous',
+      ...(work ? { workKey: work.taskId, sourceReplyId: work.id } : {}), attachmentIds: attachments?.map(a => a.id), attachments: attachments?.filter(a => a.botId === member.botId) })
+  }
 
   private enqueueBot(name: string, gid: string, msg: GroupStoredMsg, text: string, attachments?: RuntimeAttachment[]): void {
     if (this.state.agents[name]?.bot?.retirement) return
     const group = this.state.agents[name]?.groups[gid]
     if (!group || msg.seq <= (group.botHistorySeq ?? 0) || group.botRealtimeSeqs?.includes(msg.seq)) return
     ;(group.botRealtimeSeqs ??= []).push(msg.seq)
-    ;(group.botQueue ??= []).push({ seq: msg.seq, text, ...(attachments?.length ? { attachments } : {}), fromName: msg.from.name, fromHuman: msg.from.human === true, fromMemberId: msg.from.memberId })
-    this.save()
+    const assignee = msg.targetMemberIds?.length === 1 ? group.botMembers?.find(member => member.memberId === msg.targetMemberIds![0] && !member.human)?.botId : undefined
+    ;(group.botQueue ??= []).push({ seq: msg.seq, text, ...(attachments?.length ? { attachments } : {}), fromName: msg.from.name, fromHuman: msg.from.human === true, fromMemberId: msg.from.memberId, mentioned: msg.targetMemberIds?.includes(group.memberId) || msg.mentions?.includes(name) || false, executionBotId: assignee, createdAt: msg.ts, conversationEpoch: msg.membershipEpoch })
+    this.save(true)
     void this.drainBot(name, gid)
   }
 
-  private async drainBot(name: string, gid: string): Promise<void> {
+  private drainBot(name: string, gid: string): Promise<void> {
     const runKey = `${name}\0${gid}`
-    if (this.botRunning.has(runKey)) return
-    this.botRunning.add(runKey)
-    try {
-      for (;;) {
-        const rec = this.state.agents[name]
-        const group = rec?.groups[gid]
-        const next = group?.botQueue?.[0]
-        if (!rec?.bot || rec.bot.retirement || !rec.cwd || !group || !next) break
-        // 入职尚未完成或运行时不可用时保留消息，绝不降级成旧 Agent 执行。
-        if (rec.bot.onboarding && (rec.bot.onboarding.status !== 'ready' || !rec.bot.id || !this.runtime?.enabled(rec.bot.id))) break
-        if (rec.bot.id && this.runtime?.enabled(rec.bot.id)) {
-          // 宿主落盘即释放聊天队列；不能在这里等待 Router/Worker 完成。
-          if (gid === rec.bot.dmGroupId && next.fromMemberId) {
-            try {
-              await this.refreshBotMembers(rec, gid)
-              const member = group.botMembers?.find(m => m.memberId === next.fromMemberId)
-              if (member?.human && !member.guest && member.phoneId === rec.bot.policy?.ownerPhoneId) this.runtime.receive(rec.bot.id, { groupId: gid, seq: next.seq, text: next.text, attachments: next.attachments, senderId: member.phoneId!, memberId: next.fromMemberId, createdAt: Date.now() })
-            } catch (error) { console.warn('[ce] Bot 消息等待身份/本地账本恢复:', (error as Error).message); break }
-          }
-          group.botQueue?.shift(); this.save(); continue
-        }
-        if (!next.reply) {
-          // 队列和离线恢复也要检查额度；仅在入口检查会放过已排队的后续消息。
-          const hire = this.state.hires[gid]
-          const denied = hire && this.hireGate(hire)
-          if (denied) {
-            group.botQueue?.shift(); this.save(); this.hireNotice(hire, denied)
-            continue
-          }
+    const pending = this.botDrains.get(runKey)
+    if (pending) return pending
+    const job = Promise.resolve().then(() => this.drainBotQueue(name, gid)).finally(() => { this.botDrains.delete(runKey) })
+    this.botDrains.set(runKey, job)
+    return job
+  }
+
+  private async drainBotQueue(name: string, gid: string): Promise<void> {
+    const runKey = `${name}\0${gid}`
+    for (;;) {
+      const rec = this.state.agents[name]
+      const group = rec?.groups[gid]
+      const next = group?.botQueue?.[0]
+      if (!rec?.bot || rec.bot.retirement || !rec.cwd || !group || !next) break
+      // 入职尚未完成或运行时不可用时保留消息，绝不降级成旧 Agent 执行。
+      if (rec.bot.onboarding && (rec.bot.onboarding.status !== 'ready' || !rec.bot.id || !this.runtime?.enabled(rec.bot.id))) break
+      if (rec.bot.id && this.runtime?.enabled(rec.bot.id)) {
+        // 宿主落盘即释放聊天队列；不能在这里等待 Router/Worker 完成。
+        if (next.fromMemberId) {
           try {
-            const platform = rec.platform === 'codex' ? 'codex' : 'claude'
-            if (rec.bot.policy) await this.refreshBotMembers(rec, gid)
-            if (rec.bot.retirement || rec.groups[gid] !== group) break
-            const revision = rec.bot.policy?.revision
-            const canUseProject = revision !== undefined && !!next.fromMemberId && this.botCommander(rec, gid, next.fromMemberId)
-            const sessionKey = revision === undefined ? undefined : `${revision}:${canUseProject ? 'project' : 'chat'}`
-            const runtimeBase = join(this.opts.statePath, '..', 'bots', createHash('sha256').update(name).digest('hex').slice(0, 24), createHash('sha256').update(gid).digest('hex').slice(0, 24))
-            const runtimeCwd = sessionKey ? join(runtimeBase, sessionKey.replace(':', '-')) : runtimeBase
-            const grant = canUseProject && next.fromMemberId ? this.opts.openBotTools?.({ name, groupId: gid, memberId: next.fromMemberId, requesterName: next.fromName }) : undefined
-            const controller = new AbortController()
-            this.botControllers.set(runKey, controller)
-            let result: BotTurnResult
-            try {
-              if (hire) { hire.used.runs++; this.save() }
-              result = await (this.opts.runBot ?? runBot)({ platform, executable: this.opts.botCliPaths?.[platform], name, groupId: gid, cwd: runtimeCwd, sourceCwd: rec.cwd,
-                sessionId: sessionKey ? group.botSessions?.[sessionKey] : group.botSessionId,
-                canUseProject: revision !== undefined || this.opts.openBotTools ? canUseProject : undefined,
-                tools: grant?.connection, signal: controller.signal, text: next.text, fromName: next.fromName, fromHuman: next.fromHuman })
-            } finally { grant?.close(); if (this.botControllers.get(runKey) === controller) this.botControllers.delete(runKey) }
-            if (rec.bot.retirement || rec.groups[gid] !== group) break
-            if (hire && result.usage) {
-              hire.used.tokens += result.usage.inputTokens + result.usage.outputTokens
-              this.save()
+            await this.refreshBotMembers(rec, gid)
+            if (gid !== rec.bot.dmGroupId && group.meta?.protocol !== 2) throw new Error('群聊需要新版协议，消息保留待升级')
+            const member = group.botMembers?.find(m => m.memberId === next.fromMemberId)
+            if (member?.human && !member.guest && member.phoneId === rec.bot.policy?.ownerPhoneId) {
+              if (gid !== rec.bot.dmGroupId && (group.meta?.keyRotationRequired || group.meta?.membershipEpoch !== next.conversationEpoch && next.conversationEpoch !== undefined)) throw new Error('群成员或群钥版本变化，消息待核对')
+              this.runtime.receive(rec.bot.id, { groupId: gid, seq: next.seq, text: next.text, attachments: next.attachments, senderId: member.phoneId!, memberId: next.fromMemberId, createdAt: next.createdAt ?? Date.now(), conversationEpoch: group.meta?.membershipEpoch, mentioned: next.mentioned === true, executionBotId: next.executionBotId })
             }
-            if (hire?.quota.maxTokens && !result.usage) {
-              hire.meteringUnavailable = true; this.save()
-              throw new Error('模型未返回用量，租赁已暂停，请联系主人检查模型服务')
-            }
-            if (canUseProject) {
-              await this.refreshBotMembers(rec, gid)
-              if (!next.fromMemberId || !this.botCommander(rec, gid, next.fromMemberId)) throw new Error('发送者已不再拥有项目操作权限，本次旧回复已作废')
-            }
-            if (rec.bot.retirement || rec.bot.policy?.revision !== revision || rec.groups[gid] !== group) throw new Error('BOT 权限或成员状态已改变，本次旧回复已作废')
-            if (!result.text.trim()) throw new Error('模型未返回聊天文本')
-            if (result.sessionId) {
-              if (sessionKey) (group.botSessions ??= {})[sessionKey] = result.sessionId
-              else group.botSessionId = result.sessionId
-            }
-            next.reply = { text: result.text, system: false, offset: 0 }
-          } catch (error) {
-            if (rec.bot.retirement) break
-            next.reply = { text: `数字员工暂时无法回复：${(error as Error).message.slice(0, 1500)}。`, system: true, offset: 0 }
-          }
-          // 模型结果/错误先落盘，断线重试只发 outbox，不重复运行模型。
-          this.save()
+          } catch (error) { console.warn('[ce] Bot 消息等待身份/本地账本恢复:', (error as Error).message); break }
         }
-        try { await this.postBotReply(name, rec, gid, next.seq, next.reply) }
-        catch (error) {
-          console.warn(`[ce] BOT ${name} 回复待恢复连接后重发:`, (error as Error).message)
-          break
-        }
-        group.botQueue?.shift(); this.save()
+        group.botQueue?.shift(); this.save(); continue
       }
-    } finally { this.botRunning.delete(runKey) }
+      if (!next.reply) {
+        // 队列和离线恢复也要检查额度；仅在入口检查会放过已排队的后续消息。
+        const hire = this.state.hires[gid]
+        const denied = hire && this.hireGate(hire)
+        if (denied) {
+          group.botQueue?.shift(); this.save(); this.hireNotice(hire, denied)
+          continue
+        }
+        try {
+          const platform = rec.platform === 'codex' ? 'codex' : 'claude'
+          if (rec.bot.policy) await this.refreshBotMembers(rec, gid)
+          if (rec.bot.retirement || rec.groups[gid] !== group) break
+          const revision = rec.bot.policy?.revision
+          const canUseProject = revision !== undefined && !!next.fromMemberId && this.botCommander(rec, gid, next.fromMemberId)
+          const sessionKey = revision === undefined ? undefined : `${revision}:${canUseProject ? 'project' : 'chat'}`
+          const runtimeBase = join(this.opts.statePath, '..', 'bots', createHash('sha256').update(name).digest('hex').slice(0, 24), createHash('sha256').update(gid).digest('hex').slice(0, 24))
+          const runtimeCwd = sessionKey ? join(runtimeBase, sessionKey.replace(':', '-')) : runtimeBase
+          const grant = canUseProject && next.fromMemberId ? this.opts.openBotTools?.({ name, groupId: gid, memberId: next.fromMemberId, requesterName: next.fromName }) : undefined
+          const controller = new AbortController()
+          this.botControllers.set(runKey, controller)
+          let result: BotTurnResult
+          try {
+            if (hire) { hire.used.runs++; this.save() }
+            result = await (this.opts.runBot ?? runBot)({ platform, executable: this.opts.botCliPaths?.[platform], name, groupId: gid, cwd: runtimeCwd, sourceCwd: rec.cwd,
+              sessionId: sessionKey ? group.botSessions?.[sessionKey] : group.botSessionId,
+              onSessionId: id => {
+                if (sessionKey) (group.botSessions ??= {})[sessionKey] = id
+                else group.botSessionId = id
+                this.captureBotSessions(rec); this.save(true)
+              },
+              canUseProject: revision !== undefined || this.opts.openBotTools ? canUseProject : undefined,
+              tools: grant?.connection, signal: controller.signal, text: next.text, fromName: next.fromName, fromHuman: next.fromHuman })
+          } finally { grant?.close(); if (this.botControllers.get(runKey) === controller) this.botControllers.delete(runKey) }
+          if (rec.bot.retirement || rec.groups[gid] !== group) break
+          if (hire && result.usage) {
+            hire.used.tokens += result.usage.inputTokens + result.usage.outputTokens
+            this.save()
+          }
+          if (hire?.quota.maxTokens && !result.usage) {
+            hire.meteringUnavailable = true; this.save()
+            throw new Error('模型未返回用量，租赁已暂停，请联系主人检查模型服务')
+          }
+          if (canUseProject) {
+            await this.refreshBotMembers(rec, gid)
+            if (!next.fromMemberId || !this.botCommander(rec, gid, next.fromMemberId)) throw new Error('发送者已不再拥有项目操作权限，本次旧回复已作废')
+          }
+          if (rec.bot.retirement || rec.bot.policy?.revision !== revision || rec.groups[gid] !== group) throw new Error('BOT 权限或成员状态已改变，本次旧回复已作废')
+          if (!result.text.trim()) throw new Error('模型未返回聊天文本')
+          if (result.sessionId) {
+            if (sessionKey) (group.botSessions ??= {})[sessionKey] = result.sessionId
+            else group.botSessionId = result.sessionId
+          }
+          next.reply = { text: result.text, system: false, offset: 0 }
+        } catch (error) {
+          if (rec.bot.retirement) break
+          next.reply = { text: `数字员工暂时无法回复：${(error as Error).message.slice(0, 1500)}。`, system: true, offset: 0 }
+        }
+        // 模型结果/错误先落盘，断线重试只发 outbox，不重复运行模型。
+        this.save()
+      }
+      try { await this.postBotReply(name, rec, gid, next.seq, next.reply) }
+      catch (error) {
+        console.warn(`[ce] BOT ${name} 回复待恢复连接后重发:`, (error as Error).message)
+        break
+      }
+      group.botQueue?.shift(); this.save()
+    }
   }
 
   /** 历史工作游标与已读游标分离；离线消息和发送前同步的消息也必须进入待办。 */
@@ -1321,12 +1741,19 @@ export class ChatHub {
     for (const msg of [...messages].sort((a, b) => a.seq - b.seq)) {
       if (msg.revokedAt) this.revokeBotMessage(gid, msg.seq, msg.revokedAt)
       if (msg.seq <= (group.botHistorySeq ?? 0)) continue
-      // 只恢复当前 BOT 的待办；不能把历史再次投给同房间的 legacy Agent。
-      if (!msg.revokedAt && msg.from.memberId !== group.memberId && (msg.from.human || msg.mentions?.includes(name))) {
+      // Ordinary Bot messages enter history without waking the new Router.
+      if (!msg.revokedAt) {
         try {
-          const pt = JSON.parse(new TextDecoder().decode(open(key, new Uint8Array(Buffer.from(msg.ct, 'base64'))))) as GroupPlaintext
-          if (pt.kind === 'text' && typeof pt.text === 'string' && (pt.text.trim() || Array.isArray(pt.attachments))) this.enqueueBot(name, gid, msg, pt.text, Array.isArray(pt.attachments) ? pt.attachments as RuntimeAttachment[] : undefined)
-        } catch { /* 损坏消息跳过，与正常消息解密行为一致。 */ }
+          const msgKey = this.messageKey(gid, msg)
+          if (!msgKey) throw new Error('群钥未同步')
+          const pt = JSON.parse(new TextDecoder().decode(open(msgKey, new Uint8Array(Buffer.from(msg.ct, 'base64'))))) as GroupPlaintext
+          if (pt.kind === 'peer_event') this.enqueuePeer(name, rec, gid, msg, pt.event as PeerWire)
+          if (pt.kind === 'text' && typeof pt.text === 'string') {
+            const attachments = Array.isArray(pt.attachments) ? pt.attachments as RuntimeAttachment[] : undefined
+            this.observeBotMessage(rec, gid, msg, pt.text, attachments)
+            if (msg.from.memberId !== group.memberId && (msg.from.human || (!rec.bot?.id || !this.runtime?.enabled(rec.bot.id)) && msg.mentions?.includes(name))) this.enqueueBot(name, gid, msg, pt.text, attachments)
+          }
+        } catch { group.historyIncomplete = true; this.save(true); return }
       }
       group.botHistorySeq = Math.max(group.botHistorySeq ?? 0, msg.seq)
     }
@@ -1495,10 +1922,12 @@ export class ChatHub {
     const cwd = body.cwd ? String(body.cwd) : process.cwd()
     const platform = body.platform ? String(body.platform) : undefined
     const reclaim = body.reclaim === true
+    const localBot = this.state.agents[name]?.bot
     const r = await this.rpc('group-join', undefined, {
       inviteCode: code,
       member: {
         name,
+        ...(localBot?.id && localBot.policy ? { protocol: 2, botId: localBot.id, ownerPhoneId: localBot.policy.ownerPhoneId } : {}),
         platform,
         machineId: this.opts.cid,
         cwd,
@@ -1509,7 +1938,7 @@ export class ChatHub {
     if (!r.ok) return { ok: false, error: `${r.error?.code}: ${r.error?.message}` }
     const data = r.data as { groupId: string; snapshot: import('../shared/group').GroupSnapshot }
     const gid = data.groupId
-    const me = data.snapshot.members.find((m) => m.name === name && !m.human)
+    const me = data.snapshot.members.find((m) => !m.human && (data.snapshot.meta.protocol === 2 ? m.botId === localBot?.id && m.machineId === this.opts.cid : m.name === name))
     if (!me) return { ok: false, error: 'join 应答里找不到自己的成员记录(异常)' }
     const retiring = this.state.agents[name]
     if (retiring?.bot?.retirement) {
@@ -1557,9 +1986,11 @@ export class ChatHub {
     if (text.length > GROUP_LIMITS.plaintextMaxChars) return { ok: false, error: `超限(>${GROUP_LIMITS.plaintextMaxChars} 字符)` }
     const key = this.keyOf(gid)
     if (!key) return { ok: false, error: '群钥未下发:等手机端分发(成员刚加入会有一次延迟)' }
+    if (g.meta?.protocol === 2 && (g.meta.keyRotationRequired || this.state.keyEpochs?.[gid] !== g.meta.keyEpoch)) return { ok: false, error: '群成员或群钥版本变化，等待同步轮钥' }
     const mentions = Array.isArray(body.mentions) ? (body.mentions as string[]).map(String) : undefined
     const format = body.format === 'markdown' || body.format === 'plain' ? body.format : undefined
     const r = await this.rpc('group-post', gid, {
+      ...(g.meta?.protocol === 2 ? { protocol: 2, membershipEpoch: g.meta.membershipEpoch, keyEpoch: g.meta.keyEpoch, eventKind: 'bot_message' } : {}),
       // ct 走 base64(协议:字符串;裸 Uint8Array 经 JSON.stringify 会变对象 —— L2 管道测试抓的断层)
       ct: Buffer.from(seal(key, new TextEncoder().encode(JSON.stringify({ kind: body.system === true ? 'system' : 'text', text, ...(format ? { format } : {}), ...(attachments?.length ? { attachments } : {}) } satisfies GroupPlaintext)))).toString('base64'),
       opKey: typeof body.opKey === 'string' ? body.opKey : 'ok_' + randomBytes(6).toString('hex'),

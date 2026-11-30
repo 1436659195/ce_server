@@ -80,7 +80,7 @@ function scopeMatch(required: ExperienceScope = {}, actual: ExperienceScope = {}
 
 /** Shared SQLite transaction boundary; identities and sources are supplied by the host, never inferred from model text. */
 export class ExperienceLibrary {
-  constructor(private readonly db: Database) {
+  constructor(private readonly db: Database, private readonly isPurged: (botId: string) => boolean) {
     db.exec(`CREATE TABLE IF NOT EXISTS experience_versions (experience_id TEXT NOT NULL, version INTEGER NOT NULL, bot_id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)), PRIMARY KEY(experience_id,version));
       CREATE INDEX IF NOT EXISTS experience_versions_bot ON experience_versions(bot_id,experience_id);
       CREATE TABLE IF NOT EXISTS experience_receipts (bot_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(bot_id,request_id));
@@ -100,8 +100,9 @@ export class ExperienceLibrary {
   private atomic<T>(fn: () => T): T { return this.db.transaction(fn)() }
   private rows<T>(sql: string, ...args: (string | number)[]): T[] { return (this.db.query(sql).all(...args) as { body: string }[]).map(r => JSON.parse(r.body)) }
   private row<T>(table: 'inbox' | 'tasks' | 'outbox' | 'artifacts', id: string): T | undefined { return this.rows<T>(`SELECT body FROM ${table} WHERE id=?`, id)[0] }
-  private put(item: RuntimeExperience, index = true): void { this.db.query('INSERT INTO experiences(id,bot_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(item.id, item.botId, JSON.stringify(item)); if (index) this.index(item) }
+  private put(item: RuntimeExperience, index = true): void { if (this.isPurged(item.botId)) return; this.db.query('INSERT INTO experiences(id,bot_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(item.id, item.botId, JSON.stringify(item)); if (index) this.index(item) }
   private index(item: RuntimeExperience): void {
+    if (this.isPurged(item.botId)) return
     this.db.query('DELETE FROM experience_fts WHERE id=?').run(item.id)
     if (item.kind !== 'lesson') return
     const tokens = (s: string) => experienceTokens(s).join(' ')
@@ -130,6 +131,7 @@ export class ExperienceLibrary {
     return { task, reply, verified: !!reply?.checks?.some(value => typeof value === 'string' && value.trim()) }
   }
   private receipt<T>(botId: string, requestId: string, command: unknown, run: () => T): T {
+    if (this.isPurged(botId)) throw new Error('数字人已永久注销，不能写入经验')
     const digest = hash(command); const prior = this.db.query('SELECT digest,body FROM experience_receipts WHERE bot_id=? AND request_id=?').get(botId, requestId) as { digest: string; body: string } | null
     if (prior) { if (prior.digest !== digest) throw new Error('重复请求编号对应不同内容'); return JSON.parse(prior.body) }
     const result = run(); this.db.query('INSERT INTO experience_receipts(bot_id,request_id,digest,body) VALUES(?,?,?,?)').run(botId, requestId, digest, JSON.stringify(result)); return result
@@ -223,6 +225,7 @@ export class ExperienceLibrary {
     }))
   }
   recordExposure(botId: string, refs: ExperienceRef[], kind: 'display' | 'read', eventId: string): void {
+    if (this.isPurged(botId)) return
     if (!eventId || !['display', 'read'].includes(kind)) throw new Error('经验展示事件无效')
     this.atomic(() => { for (const ref of refs) {
       const item = this.get(botId, ref.experienceId), pinned = this.get(botId, ref.experienceId, ref.version); if (!item || !pinned) throw new Error('经验展示来源不存在或归属不匹配')
@@ -232,6 +235,7 @@ export class ExperienceLibrary {
     } })
   }
   recordUsage(botId: string, taskId: string, reports: ExperienceUsageReport[], selectedRefs: ExperienceRef[]): void {
+    if (this.isPurged(botId)) return
     const parsed = EXPERIENCE_USAGE_SCHEMA.safeParse(reports); if (!parsed.success) throw new Error('经验采用反馈格式无效；同一经验编号每次只能报告一次')
     const task = this.row<RuntimeTask>('tasks', taskId); if (!task || task.botId !== botId) throw new Error('经验采用工单归属不匹配')
     this.atomic(() => { for (const report of parsed.data) {
@@ -252,6 +256,7 @@ export class ExperienceLibrary {
     } })
   }
   acceptUsage(botId: string, taskId: string, replyId: string): void {
+    if (this.isPurged(botId)) return
     this.atomic(() => {
       const source = this.source(botId, { taskId, replyId }); if (!source.verified) return
       const actual = EXPERIENCE_USAGE_SCHEMA.safeParse(source.reply?.experienceUsage ?? [])

@@ -22,7 +22,7 @@ function fixture() {
         meta: { name: '私聊' }, seq: 0, members: [{ ...(env.payload as { member: object }).member, memberId: 'bot' }, { memberId: 'owner', name: 'Owner', human: true, phoneId: 'owner' }],
       } } : env.op === 'group-sync' ? { members: [{ memberId: 'owner', name: 'Owner', human: true, phoneId: 'owner' }] } : {} } })) },
   })
-  chat.attachBotRuntime({ initializeBot: async (_id: string, _actor: string, profile: string) => {
+  chat.attachBotRuntime({ store: { createRemoteApproval: () => undefined }, initializeBot: async (_id: string, _actor: string, profile: string) => {
     probes.push(profile)
     if (hold) await new Promise<void>(resolve => { release = resolve })
     if (fail) throw new Error('模型账号不可用')

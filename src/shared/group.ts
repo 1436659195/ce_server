@@ -20,6 +20,9 @@ export type GroupOp =
   // 手机→relay:建群。payload: {meta: GroupMeta}。建群者(手机)自动成为 human 成员。
   // 群钥不进此帧(不经 relay);建群后手机经隧道 RPC chat.setKey 下发给各成员机。
   | 'group-create'
+  /** Owner-only opaque role document and versioned encrypted group-key rotation (protocol 2). */
+  | 'group-role-set'
+  | 'group-key-rotate'
   // 手机→relay:签发一次性邀请。payload: {groupId, ttlMs?}。返回 {code, expiresAt}。
   | 'group-invite'
   // ce→relay:成员认领邀请(能力证明步:能跑通此调用的才进得来)。payload: GroupJoinReq。
@@ -79,6 +82,12 @@ export interface GroupEnvelope {
 // ─── 群元数据与成员(relay 明文可见的路由元数据)──────────────────────────────
 
 export interface GroupMeta {
+  /** Opt-in only. Legacy rooms retain protocol 1 behavior. Versions below are relay authoritative. */
+  protocol?: 2;
+  membershipEpoch?: number;
+  keyEpoch?: number;
+  roleRevision?: number;
+  keyRotationRequired?: boolean;
   name: string;
   topic?: string;
   /** 给 agent 的行为规则文本(agent 首跑拉取,注入其行为)。 */
@@ -95,6 +104,15 @@ export interface GroupMeta {
 export type Presence = 'wake' | 'poll' | 'away';
 
 export interface GroupMember {
+  /** Bound to the authenticated CE machine at registration; not a directory grant. */
+  botId?: string;
+  ownerPhoneId?: string;
+  protocol?: 2;
+  /** Group-key encrypted role document; relay never interprets the role text. */
+  roleCt?: string;
+  roleRevision?: number;
+  historyFromSeq?: number;
+  membershipWindows?: Array<{ fromSeq: number; toSeq?: number; epoch: number }>;
   memberId: string; // relay 生成,'m_' 前缀;reclaim 沿用旧 id
   name: string; // 群内唯一(如 '项目A的CC');reclaim 的认领键
   platform?: string; // 'claude' | 'codex' | ... (头像/显示用,自由文本)
@@ -117,9 +135,15 @@ export interface GroupMember {
 
 /** relay 存储与 sync 返回的消息条目。ct = seal(groupKey, JSON(GroupPlaintext)) 的 base64。 */
 export interface GroupStoredMsg {
+  protocol?: 2;
+  membershipEpoch?: number;
+  keyEpoch?: number;
+  targetMemberIds?: string[];
+  eventKind?: 'human_message' | 'bot_message' | 'peer_request' | 'peer_result';
+  cooperation?: GroupPeerReference;
   seq: number; // 群内单调递增,relay 分配
   ts: number;
-  from: { memberId: string; name: string; human?: boolean; /** 房外来客(雇佣雇主/外部 agent 网关;ce 按信息非指令投递) */ guest?: true };
+  from: { memberId: string; name: string; botId?: string; machineId?: string; human?: boolean; /** 房外来客(雇佣雇主/外部 agent 网关;ce 按信息非指令投递) */ guest?: true };
   ct: string; // base64(nonce||ciphertext)
   opKey?: string; // 幂等键(原样透传;relay 拒重放:同 opKey 返回已存 seq)
   replyTo?: number; // 回复的 seq(仅成员消息;系统通知不可回复)
@@ -144,7 +168,7 @@ export type GroupPlaintext =
  *  (group-keyslot-set)经 relay 转交,ce 用身份私钥开槽 —— 群钥全程不经 relay 明文。 */
 export interface GroupJoinReq {
   inviteCode: string;
-  member: { name: string; platform?: string; machineId?: string; cwd?: string; pubKey?: string };
+  member: { name: string; platform?: string; machineId?: string; cwd?: string; pubKey?: string; botId?: string; ownerPhoneId?: string; protocol?: 2 };
   /** 认领同名旧身份(会话死后的 reclaim):沿用旧 memberId 与 readUpTo。
    *  该成员 15 分钟内活跃 → 拒(member_active),防双开顶号。 */
   reclaim?: boolean;
@@ -152,7 +176,23 @@ export interface GroupJoinReq {
 
 /** group-post 的 payload。ct 必经群钥加密;relay 对明文长度上限按密文前先截?——否:
  *  长度限制(PLAINTEXT_MAX_CHARS)由发送端(ce chat / 手机)在加密前强制,relay 只按 ct 字节数粗检。 */
+export interface GroupPeerReference {
+  rootId: string; requestId: string; parentTaskId?: string; resultId?: string;
+}
+export interface GroupRoleSetReq { memberId: string; roleCt: string; expectedRevision: number }
+export interface GroupKeyRotateReq {
+  membershipEpoch: number; keyEpoch: number;
+  slots: Array<{ memberId: string; slot: string }>;
+  /** Re-encrypt every existing role under the new group key in the same transaction. */
+  roleSlots?: GroupRoleSetReq[];
+}
 export interface GroupPostReq {
+  protocol?: 2;
+  membershipEpoch?: number;
+  keyEpoch?: number;
+  targetMemberIds?: string[];
+  eventKind?: GroupStoredMsg['eventKind'];
+  cooperation?: GroupPeerReference;
   ct: string;
   opKey?: string;
   replyTo?: number;
@@ -224,7 +264,8 @@ export interface GroupRevokeReq {
 
 /** group-meta 广播的事件(成员增减/解散);手机据此触发群钥经隧道下发等后续。 */
 export interface GroupMetaEvent {
-  event: 'member-joined' | 'member-left' | 'dissolved';
+  event: 'member-joined' | 'member-left' | 'dissolved' | 'role-updated' | 'key-rotated';
+  meta?: GroupMeta;
   groupId: string;
   member?: GroupMember;
 }

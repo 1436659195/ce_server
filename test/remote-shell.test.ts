@@ -157,6 +157,71 @@ describe('执行命令', () => {
 })
 
 describe('连接出状况', () => {
+  test('远端重启后中继仍连着：并发重试重建一个会话，不重放结果未知的命令', async () => {
+    const channels = [fake(), fake(), fake()]
+    let connections = 0
+    const pool = new RemoteShellPool({ connect: async () => channels[connections++].channel, settleMs: 0 })
+    const previous = await pool.open('bot-1', COMPUTER, TICKET)
+    channels[0].hold('deploy')
+    const pending = await previous.run('deploy', 0)
+    // cliLeft 不会关闭到中继的 WebSocket，但旧 E2E 密钥已不能继续使用。
+    channels[0].channel.onState('offline')
+    expect(await previous.poll(pending.opId)).toMatchObject({ state: 'failed', error: expect.stringContaining('结果未知') })
+    const [session, concurrent] = await Promise.all([pool.open('bot-1', COMPUTER, TICKET), pool.open('bot-1', COMPUTER, TICKET)])
+    expect(session).not.toBe(previous)
+    expect(concurrent).toBe(session)
+    channels[2].respond('echo recovered', 'recovered')
+    const recovered = await session.run('echo recovered')
+    expect(recovered).toMatchObject({ state: 'done', exitCode: 0, output: 'recovered\n' })
+    expect(recovered.opId).not.toBe(pending.opId)
+    await expect(session.poll(pending.opId)).rejects.toThrow(/没有这条命令/)
+    expect(channels.flatMap(f => f.calls).filter(c => c.kind === 'stdin' && c.text === 'deploy\r')).toHaveLength(1)
+    expect(channels[1].calls).toEqual([{ kind: 'rpc', op: 'deleteTerminal', name: '3' }, { kind: 'close' }])
+    await pool.close('bot-1')
+  })
+
+  test('关闭失败后重新打开先重试清理，清理未确认时不建新终端', async () => {
+    const first = fake(), fresh = fake()
+    const rpc = first.channel.rpc.bind(first.channel)
+    let unavailable = false
+    first.channel.rpc = async req => {
+      if (req.op === 'deleteTerminal' && unavailable) throw new Error('请求超时:deleteTerminal')
+      return rpc(req)
+    }
+    let connections = 0
+    const pool = new RemoteShellPool({ connect: async () => ++connections === 1 ? first.channel : fresh.channel, settleMs: 0 })
+    const previous = await pool.open('bot-1', COMPUTER, TICKET)
+    unavailable = true
+    await expect(pool.close('bot-1')).rejects.toThrow(/超时/)
+    await expect(pool.open('bot-1', COMPUTER, TICKET)).rejects.toThrow(/超时/)
+    expect(fresh.calls).toHaveLength(0)
+    expect(pool.get('bot-1', COMPUTER.id)).toBe(previous)
+    unavailable = false
+    const session = await pool.open('bot-1', COMPUTER, TICKET)
+    expect(session).not.toBe(previous)
+    fresh.respond('echo recovered', 'recovered')
+    expect(await session.run('echo recovered')).toMatchObject({ state: 'done', output: 'recovered\n' })
+    await pool.close('bot-1')
+  })
+
+  test('重连清理期间远端再次掉线，恢复后下次重试使用新连接', async () => {
+    const channels = [fake(), fake(), fake(), fake()]
+    let connections = 0
+    const cleanup = channels[1].channel
+    cleanup.rpc = async () => {
+      cleanup.onState('offline')
+      throw new Error('请求超时:deleteTerminal')
+    }
+    const pool = new RemoteShellPool({ connect: async () => channels[connections++].channel, settleMs: 0 })
+    await pool.open('bot-1', COMPUTER, TICKET)
+    channels[0].channel.onState('offline')
+    await expect(pool.open('bot-1', COMPUTER, TICKET)).rejects.toThrow(/超时/)
+    const session = await pool.open('bot-1', COMPUTER, TICKET)
+    channels[3].respond('echo recovered', 'recovered')
+    expect(await session.run('echo recovered')).toMatchObject({ state: 'done', output: 'recovered\n' })
+    await pool.close('bot-1')
+  })
+
   test('连接断了:进行中的命令结果未知,之后的命令发不出去', async () => {
     const { f, session } = await open()
     f.hold('sleep 9')

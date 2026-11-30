@@ -184,6 +184,12 @@ async function fetchTimeout(url: string, init: RequestInit = {}, ms = 15000): Pr
   }
 }
 
+/** 硬删终端必须得到确认，失败时调用方保留归属和重试线索。 */
+export async function deleteJupyterTerminal(baseUrl: string, token: string, name: string): Promise<void> {
+  const response = await fetchTimeout(`${baseUrl}/api/terminals/${encodeURIComponent(name)}`, { method: 'DELETE', headers: { Authorization: `Token ${token}` } })
+  if (!response.ok && response.status !== 404) throw new Error(`Jupyter 删除终端未获确认（HTTP ${response.status}），请重试`)
+}
+
 /** 真实 JupyterClient:用 fetchTimeout 打本地 Jupyter 的 Contents / terminals REST(带超时)。 */
 export function makeJupyterClient(baseUrl: string, token: string, root: string): JupyterClient {
   const headers = { Authorization: `Token ${token}` }

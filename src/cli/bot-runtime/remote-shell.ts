@@ -122,15 +122,18 @@ interface RemoteOp {
 export class RemoteShellSession {
   private ops = new Map<string, RemoteOp>()
   private current: RemoteOp | undefined
-  private seq = 0
+  private static seq = 0 // 重连后不复用旧命令 ID，避免把旧 poll 误认成新命令。
   private broken: string | undefined
   private closed = false
+  private deleted = false
+  private closing: Promise<void> | undefined
 
   private constructor(
-    private readonly peer: RemoteChannel,
+    private peer: RemoteChannel,
     private readonly computer: RemoteComputerTarget,
     readonly name: string,
     private readonly limits: { keepChars: number; pageChars: number },
+    private readonly reconnect?: () => Promise<RemoteChannel>,
   ) {
     peer.onOutput = (sid, text) => {
       const op = this.current
@@ -142,24 +145,34 @@ export class RemoteShellSession {
       if (msg.op === 'grantRevoked') this.breakOff('对端已撤销授权')
       else if (msg.op === 'termGone' && msg.name === name) this.breakOff('对端上的终端已不在')
     }
-    peer.onState = () => this.breakOff('连接中断')
+    peer.onState = () => { this.breakOff('连接中断'); peer.close() }
   }
 
   /**
    * 开会话:清掉自己上回留下的终端(A 异常退出会留孤儿)→ 在授权目录里新建 → 接上 → 核对当前目录。
    * 对端建终端时目录不存在会在别处静默启动,所以最后一步必须对得上。
    */
-  static async open(peer: RemoteChannel, computer: RemoteComputerTarget, opts: { settleMs?: number; limits?: Partial<{ keepChars: number; pageChars: number }> } = {}): Promise<RemoteShellSession> {
+  static async open(peer: RemoteChannel, computer: RemoteComputerTarget, opts: { settleMs?: number; limits?: Partial<{ keepChars: number; pageChars: number }>; signal?: AbortSignal; reconnect?: () => Promise<RemoteChannel>; onCreated?: (session: RemoteShellSession) => void } = {}): Promise<RemoteShellSession> {
     const limits = { keepChars: opts.limits?.keepChars ?? REMOTE_LIMITS.keepChars, pageChars: opts.limits?.pageChars ?? REMOTE_LIMITS.pageChars }
+    const assertOpen = () => { if (opts.signal?.aborted) throw new Error('远程会话已取消') }
+    assertOpen()
     const own = await peer.rpc<{ ok: boolean; data?: { terminals?: Array<{ name: string }> }; error?: string }>({ op: 'listTerminals' })
-    for (const t of own.data?.terminals ?? []) await peer.rpc({ op: 'deleteTerminal', name: t.name }).catch(() => undefined)
+    assertOpen()
+    for (const t of own.data?.terminals ?? []) {
+      await peer.rpc({ op: 'deleteTerminal', name: t.name }).catch(() => undefined)
+      assertOpen()
+    }
     const created = await peer.rpc<{ ok: boolean; data?: { name: string; finger?: string }; error?: string }>({ op: 'createTerminal', cwd: computer.directory })
     if (!created.ok || !created.data?.name) throw new Error(`对端开不了终端:${created.error ?? '未知原因'}`)
-    const session = new RemoteShellSession(peer, computer, created.data.name, limits)
-    peer.attach(created.data.name, created.data.finger, 24, 200)
-    if (opts.settleMs) await Bun.sleep(opts.settleMs) // 等 shell 起来、吐完横幅,再发第一条命令
+    const session = new RemoteShellSession(peer, computer, created.data.name, limits, opts.reconnect)
     try {
+      opts.onCreated?.(session)
+      assertOpen()
+      peer.attach(created.data.name, created.data.finger, 24, 200)
+      if (opts.settleMs) await Bun.sleep(opts.settleMs) // 等 shell 起来、吐完横幅,再发第一条命令
+      assertOpen()
       const check = await session.run(`cd ${shellQuote(computer.directoryAbs, computer.platform)} && pwd`)
+      assertOpen()
       const pwd = check.output.trim().split('\n').at(-1) ?? ''
       if (check.state !== 'done' || check.exitCode !== 0 || pwd.replace(/\/+$/, '') !== computer.directoryAbs.replace(/\/+$/, '')) {
         throw new Error(`对端当前目录对不上:要在 ${computer.directoryAbs},实际在「${pwd}」(state=${check.state} exit=${check.exitCode} output=${JSON.stringify(check.output)})`)
@@ -173,11 +186,12 @@ export class RemoteShellSession {
 
   /** 执行一条命令,最多等 waitMs;没结束就返回 running,之后用 poll 接着取。 */
   async run(command: string, waitMs: number = REMOTE_LIMITS.waitMs): Promise<RemoteRunResult> {
+    if (this.closed) throw new Error('远程会话已关闭')
     if (this.broken) throw new Error(this.broken)
     if (this.current && !this.current.done) throw new Error('上一条命令还没结束:先用 remote_poll 取后续输出;交互式命令用 remote_input 发送 "\\u0003" 中断')
     if (command.length > REMOTE_LIMITS.commandChars) throw new Error(`命令太长(最多 ${REMOTE_LIMITS.commandChars} 字符)`)
     if (command.includes('\r')) throw new Error('命令里不能带回车:多条命令用换行或 && 分开')
-    const op: RemoteOp = { opId: `op${++this.seq}`, command, startAt: Date.now(), cleaner: new OutputCleaner(command), consumed: 0, dropped: 0, text: '', raw: '', done: false, waiters: [] }
+    const op: RemoteOp = { opId: `op${++RemoteShellSession.seq}`, command, startAt: Date.now(), cleaner: new OutputCleaner(command), consumed: 0, dropped: 0, text: '', raw: '', done: false, waiters: [] }
     this.ops.set(op.opId, op)
     this.current = op
     this.peer.stdin(this.name, `${command}\r`)
@@ -194,18 +208,34 @@ export class RemoteShellSession {
 
   /** 直接往终端里敲字:应答提示、密码、Ctrl-C 中断。 */
   input(text: string): void {
+    if (this.closed) throw new Error('远程会话已关闭')
     if (this.broken) throw new Error(this.broken)
     this.peer.stdin(this.name, text)
   }
 
   /** 关会话:关掉对端上的终端,再断开连接。 */
-  async close(): Promise<void> {
-    if (this.closed) return
+  close(): Promise<void> {
     this.closed = true
-    await this.peer.rpc({ op: 'deleteTerminal', name: this.name }).catch(() => undefined)
     this.breakOff('会话已关闭')
-    this.peer.close()
+    if (this.deleted) return Promise.resolve()
+    if (this.closing) return this.closing
+    const pending = (async () => {
+      if (!this.peer.isOpen && this.reconnect) {
+        const peer = await this.reconnect()
+        peer.onState = () => peer.close()
+        this.peer = peer
+      }
+      const result = await this.peer.rpc<{ ok: boolean; error?: string }>({ op: 'deleteTerminal', name: this.name })
+      if (result?.ok !== true) throw new Error(`远程终端停止未确认：${result?.error ?? '缺少删除确认，请重试'}`)
+      this.deleted = true
+      this.peer.close()
+    })()
+    this.closing = pending
+    void pending.then(() => { if (this.closing === pending) this.closing = undefined }, () => { if (this.closing === pending) this.closing = undefined })
+    return pending
   }
+  get cleanupComplete(): boolean { return this.deleted }
+  get isOpen(): boolean { return !this.closed && !this.broken && this.peer.isOpen }
 
   private settle(op: RemoteOp, waitMs: number, offset = 0): Promise<RemoteRunResult> {
     const limit = Math.min(waitMs, REMOTE_LIMITS.maxWaitMs)
@@ -275,21 +305,55 @@ export class RemoteShellSession {
 /** 每个数字人、每台电脑一个会话。 */
 export class RemoteShellPool {
   private sessions = new Map<string, Map<string, RemoteShellSession>>()
+  private opening = new Map<string, Map<string, { controller: AbortController; promise: Promise<RemoteShellSession> }>>()
 
   constructor(private readonly opts: { connect?: (ticket: RemoteTicket) => Promise<RemoteChannel>; settleMs?: number } = {}) {}
 
   async open(botId: string, computer: RemoteComputerTarget, ticket: RemoteTicket): Promise<RemoteShellSession> {
+    let openings = this.opening.get(botId)
+    const pending = openings?.get(computer.id)
+    if (pending) return pending.promise
     const existing = this.sessions.get(botId)?.get(computer.id)
-    if (existing) return existing
-    const peer = this.opts.connect ? await this.opts.connect(ticket) : ((await RemotePeer.connect(ticket)) as RemoteChannel)
+    if (existing?.isOpen) return existing
+    const controller = new AbortController()
+    const promise = (async () => {
+      if (existing) {
+        await existing.close()
+        if (controller.signal.aborted) throw new Error('远程会话已取消')
+      }
+      return this.openSession(botId, computer, ticket, controller.signal)
+    })()
+    if (!openings) this.opening.set(botId, (openings = new Map()))
+    openings.set(computer.id, { controller, promise })
+    try { return await promise }
+    finally {
+      if (openings.get(computer.id)?.promise === promise) openings.delete(computer.id)
+      if (!openings.size && this.opening.get(botId) === openings) this.opening.delete(botId)
+    }
+  }
+
+  private async openSession(botId: string, computer: RemoteComputerTarget, ticket: RemoteTicket, signal: AbortSignal): Promise<RemoteShellSession> {
+    const connect = async (): Promise<RemoteChannel> => this.opts.connect ? this.opts.connect(ticket) : await RemotePeer.connect(ticket) as RemoteChannel
+    const peer = await connect()
+    let session: RemoteShellSession | undefined
     try {
-      const session = await RemoteShellSession.open(peer, computer, { settleMs: this.opts.settleMs ?? 400 })
-      let byComputer = this.sessions.get(botId)
-      if (!byComputer) this.sessions.set(botId, (byComputer = new Map()))
-      byComputer.set(computer.id, session)
+      if (signal.aborted) throw new Error('远程会话已取消')
+      session = await RemoteShellSession.open(peer, computer, { settleMs: this.opts.settleMs ?? 400, signal, reconnect: connect,
+        onCreated: created => {
+          session = created
+          let byComputer = this.sessions.get(botId)
+          if (!byComputer) this.sessions.set(botId, (byComputer = new Map()))
+          byComputer.set(computer.id, created)
+        } })
+      if (signal.aborted) { await session.close(); throw new Error('远程会话已取消') }
       return session
     } catch (error) {
-      peer.close()
+      if (session?.cleanupComplete) {
+        const byComputer = this.sessions.get(botId)
+        if (byComputer?.get(computer.id) === session) byComputer.delete(computer.id)
+        if (byComputer && !byComputer.size) this.sessions.delete(botId)
+      }
+      if (!session && peer.isOpen) peer.close()
       throw error
     }
   }
@@ -300,13 +364,25 @@ export class RemoteShellPool {
 
   /** 关掉某个数字人在某台(或全部)电脑上的会话。 */
   async close(botId: string, computerId?: string): Promise<void> {
+    const pending = [...(this.opening.get(botId) ?? [])].filter(([id]) => !computerId || id === computerId).map(([, entry]) => entry)
+    for (const entry of pending) entry.controller.abort()
     const byComputer = this.sessions.get(botId)
-    if (!byComputer) return
-    for (const [id, session] of byComputer) {
+    const errors: unknown[] = []
+    for (const [id, session] of byComputer ?? []) {
       if (computerId && id !== computerId) continue
-      byComputer.delete(id)
-      await session.close()
+      try {
+        await session.close()
+        if (byComputer!.get(id) === session) byComputer!.delete(id)
+      } catch (error) { errors.push(error) }
     }
-    if (!byComputer.size) this.sessions.delete(botId)
+    if (byComputer && !byComputer.size && this.sessions.get(botId) === byComputer) this.sessions.delete(botId)
+    // A late-created terminal is registered before cleanup, so its failed deletion stays retryable.
+    const results = await Promise.allSettled(pending.map(entry => entry.promise))
+    const remaining = [...(this.sessions.get(botId) ?? [])].some(([id, session]) => (!computerId || id === computerId) && !session.cleanupComplete)
+    if (remaining) {
+      const failed = results.find(result => result.status === 'rejected')
+      throw errors[0] ?? (failed?.status === 'rejected' ? failed.reason : new Error('远程终端尚未停止，请重试'))
+    }
+    if (errors.length) throw errors[0]
   }
 }

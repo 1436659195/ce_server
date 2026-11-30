@@ -56,7 +56,7 @@ test('数据库分页、旧活动任务、关联隔离及全历史搜索保持�
     expect(reopened.viewMemories('b').active).toHaveLength(50)
     expect(reopened.viewMemories('b').review.map(m => m.id)).toEqual(['m10'])
     reopened.close()
-    const bot = { botId: 'b', ownerPhoneId: 'owner', platform: 'codex' } as any
+    const bot = { botId: 'b', name:'助理', groupId:'dm', ownerPhoneId: 'owner', platform: 'codex' } as any
     const service = new BotRuntimeService({ store, rootDir: root, getBot: () => bot, sendReply: async () => {} } as any)
     const original = new Map<string, any>()
     for (const name of ['tasks', 'cases', 'artifacts', 'runs', 'operations', 'memories', 'experiences'] as const) {

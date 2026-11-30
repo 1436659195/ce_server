@@ -7,12 +7,31 @@ import type { MemoryLogAction, MemoryScope, RuntimeInbox, RuntimeMemory, Runtime
 export const memoryHash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export interface MemoryAuthority extends MemoryAudience { actor: 'router' | 'memory'; batch: RuntimeInbox[] }
 export interface MemoryReceipt { items: Array<{ id: string; version: number; action: string }>; revision: string }
+export interface MemoryReviewCandidate { memory: RuntimeMemory; source: RuntimeInbox }
+export interface MemoryCorrection extends Pick<MemoryAudience, 'botId' | 'channel' | 'senderId'> {
+  id: string; expectedVersion: number; expectedMemoryHash: string; expectedSourceHash: string; action: 'keep' | 'retire'; reason: string
+}
+/** A correction manifest names exact audited records; it cannot infer targets from keywords. */
+export function inspectMemoryCorrection(db: Database, c: MemoryCorrection): RuntimeMemory {
+  if (db.query('SELECT 1 FROM bot_deletions WHERE bot_id=?').get(c.botId)) throw new Error('数字人已永久注销')
+  const row = db.query('SELECT body FROM memories WHERE id=? AND bot_id=?').get(c.id, c.botId) as { body: string } | null
+  const memory: RuntimeMemory | undefined = row ? JSON.parse(row.body) : undefined
+  if (!memory || memory.channel !== c.channel || memory.senderId !== c.senderId || memory.format === 2 || memory.status !== 'active') throw new Error('待纠偏旧记忆已变化或归属不匹配')
+  if (memoryVersion(memory) !== c.expectedVersion || memoryHash(memory) !== c.expectedMemoryHash) throw new Error('待纠偏记忆内容或版本已变化')
+  const sourceRow = db.query('SELECT body FROM inbox WHERE id=?').get(memory.source.inboxId) as { body: string } | null
+  const source: RuntimeInbox | undefined = sourceRow ? JSON.parse(sourceRow.body) : undefined
+  if (!source || source.revokedAt || source.botId !== c.botId || source.groupId !== c.channel || source.senderId !== c.senderId || !memory.source.quote || !source.text.includes(memory.source.quote)
+    || memoryHash([source.id, source.botId, source.groupId, source.senderId, source.text, source.revokedAt ?? null]) !== c.expectedSourceHash) throw new Error('纠偏原话已变化、撤回或不可核实')
+  return memory
+}
+const REVIEW_DAY = 86_400_000
+const REVIEW_BUDGET_ID = '__automatic_review_budget__'
 const tokens = (text: string) => experienceTokens(text).join(' ')
 const scopesOverlap = (a: MemoryScope = {}, b: MemoryScope = {}) => (['project', 'caseId', 'taskId'] as const).every(k => a[k] === undefined || b[k] === undefined || a[k] === b[k])
 
 /** One transaction boundary for Router, background extraction and owner controls. */
 export class MemoryLibrary {
-  constructor(private readonly db: Database) {
+  constructor(private readonly db: Database, private readonly isPurged: (botId: string) => boolean, migrate = true) {
     db.exec(`CREATE TABLE IF NOT EXISTS memory_receipts (bot_id TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(bot_id,request_id));
       CREATE TABLE IF NOT EXISTS memory_phase_ends (bot_id TEXT NOT NULL, channel TEXT NOT NULL, sender_id TEXT NOT NULL, kind TEXT NOT NULL, phase_id TEXT NOT NULL, through_seq INTEGER NOT NULL, PRIMARY KEY(bot_id,channel,sender_id,kind,phase_id));
       CREATE TABLE IF NOT EXISTS memory_events (bot_id TEXT NOT NULL, event_key TEXT NOT NULL, PRIMARY KEY(bot_id,event_key));
@@ -23,7 +42,7 @@ export class MemoryLibrary {
       // Conservative migration: old records are searchable, never guessed to be global core rules.
       for (const m of this.rows<RuntimeMemory>('SELECT body FROM memories')) {
         if (!m.prompt || !m.source) continue
-        if (!m.version) this.db.query('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify({ ...m, version: 1, needsReview: true }), m.id)
+        if (migrate && !m.version) this.db.query('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify({ ...m, version: 1, needsReview: true }), m.id)
         this.index(m)
       }
       const version = (this.db.query('PRAGMA user_version').get() as { user_version: number }).user_version
@@ -57,31 +76,46 @@ export class MemoryLibrary {
     return candidates.filter(m => !hidden.has(m.id))
   }
   private index(m: RuntimeMemory): void {
+    if (this.isPurged(m.botId)) return
     this.db.query('DELETE FROM memory_fts WHERE id=?').run(m.id)
     if (m.prompt) this.db.query('INSERT INTO memory_fts(id,bot_id,content) VALUES(?,?,?)').run(m.id, m.botId, tokens(memoryText(m)))
   }
   /** Also used by legacy store helpers; all indexing follows the authoritative record. */
   indexRecord(m: RuntimeMemory): void { this.index(m); this.db.query('DELETE FROM memory_embeddings WHERE memory_id=?').run(m.id) }
-  private persist(next: RuntimeMemory, action: MemoryLogAction, actor: RuntimeMemoryLog['actor'], now: number, before?: RuntimeMemory): void {
+  private persist(next: RuntimeMemory, action: MemoryLogAction, actor: RuntimeMemoryLog['actor'], now: number, before?: RuntimeMemory, note?: string): void {
+    if (this.isPurged(next.botId)) return
     const m = { ...next, version: before ? memoryVersion(before) + 1 : memoryVersion(next), updatedAt: now }
     this.db.query('INSERT INTO memories(id,bot_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body').run(m.id, m.botId, JSON.stringify(m))
     this.indexRecord(m)
-    const entry: RuntimeMemoryLog = { id: `mlog_${randomUUID()}`, botId: m.botId, memoryId: m.id, action, actor, before, after: m, at: now }
+    const entry: RuntimeMemoryLog = { id: `mlog_${randomUUID()}`, botId: m.botId, memoryId: m.id, action, actor, before, after: m, note, at: now }
     this.db.query('INSERT INTO memory_log(id,bot_id,body) VALUES(?,?,?)').run(entry.id, m.botId, JSON.stringify(entry))
+  }
+  private authorizedSource(source: RuntimeInbox, a: Pick<MemoryAudience,'botId'|'channel'|'senderId'>): boolean {
+    if (source.botId !== a.botId || source.senderId !== a.senderId || source.revokedAt) return false
+    if (source.groupId === a.channel) return true
+    const row = this.db.query('SELECT body FROM bot_conversations WHERE bot_id=? AND id=?').get(a.botId,source.groupId) as {body:string}|null
+    if (!row) return false
+    const c = JSON.parse(row.body)
+    return c.active && c.ownerPhoneId === a.senderId && source.conversationEpoch === c.epoch && source.seq >= c.fromSeq
   }
   private source(change: MemoryChange, a: MemoryAuthority): RuntimeInbox {
     const candidate = a.batch.find(m => m.id === change.sourceInboxId)
     const current = candidate && this.rows<RuntimeInbox>('SELECT body FROM inbox WHERE id=?', candidate.id)[0]
-    if (!current || current.revokedAt || current.botId !== a.botId || current.groupId !== a.channel || current.senderId !== a.senderId || !current.text.includes(change.quote)) throw new Error('记忆来源必须是本批身份一致且未撤回的用户原话')
+    if (!current || !this.authorizedSource(current,a) || !current.text.includes(change.quote)) throw new Error('记忆来源必须是本批身份一致且未撤回的用户原话')
     return current
   }
   private sourceKey(m: Pick<RuntimeMemory, 'channel' | 'senderId' | 'topic' | 'source'>): string { return memoryHash([m.channel, m.senderId, m.source.inboxId, m.topic]) }
   private latestSourceSeq(m: RuntimeMemory): number | undefined {
     const sources = [m.source, ...(m.extraSources ?? [])].map(s => this.rows<RuntimeInbox>('SELECT body FROM inbox WHERE id=?', s.inboxId)[0])
-    if (sources.some(s => !s || s.botId !== m.botId || s.groupId !== m.channel || s.senderId !== m.senderId)) return undefined
+    if (sources.some(s => !s || !this.authorizedSource(s,{botId:m.botId,channel:m.channel,senderId:m.senderId}))) return undefined
     return Math.max(...sources.map(s => s!.seq))
   }
   private checkSourceOrder(m: RuntimeMemory, source: RuntimeInbox): void {
+    const previous = [m.source,...(m.extraSources??[])].map(s=>this.rows<RuntimeInbox>('SELECT body FROM inbox WHERE id=?',s.inboxId)[0])
+    if (previous.some(p=>p && p.groupId!==source.groupId)) {
+      if (previous.some(p=>!p || !p.receivedAt || !source.receivedAt || p.receivedAt>source.receivedAt)) throw new Error('跨会话来源顺序无法核实，请重新确认')
+      return
+    }
     const seq = this.latestSourceSeq(m)
     if (m.prompt && (seq === undefined || source.seq < seq)) throw new Error('来源先后未核实或已有较新用户要求，旧消息不能覆盖或遗忘新要求')
   }
@@ -101,6 +135,7 @@ export class MemoryLibrary {
     if (c.core && (c.tier !== 'long' || c.appliesTo || Object.keys(c.scope ?? {}).length)) throw new Error('核心规则必须是整个Bot适用的长期规则')
   }
   write(raw: unknown, a: MemoryAuthority, now = Date.now()): MemoryReceipt {
+    if (this.isPurged(a.botId)) throw new Error('数字人已永久注销，不能写入记忆')
     const command = MEMORY_WRITE_SCHEMA.parse(raw)
     const request = memoryHash([a.channel, a.senderId, command.requestId])
     const digest = memoryHash(command.changes)
@@ -111,6 +146,15 @@ export class MemoryLibrary {
       const items: MemoryReceipt['items'] = []; const touched = new Set<string>(); const created = new Set<string>()
       for (const change of command.changes) {
         const source = this.source(change, a)
+        if (change.action === 'review') {
+          const old = this.require(a, change.id, change.expectedVersion)
+          if (a.actor !== 'memory' || !old.needsReview || !this.alive(old, now)) throw new Error('仅后台可复核仍有效的待审核记忆')
+          if (old.source.inboxId !== source.id || old.source.quote !== change.quote) throw new Error('复核必须引用这条记忆的原始证据')
+          if (touched.has(old.id)) throw new Error('同次提交不能重复修改同一记忆')
+          touched.add(old.id)
+          this.persist({ ...old, needsReview: change.verdict === 'defer', ...(change.verdict === 'keep' ? { lastReviewedAt: now } : {}), nextReviewAt: now + (change.verdict === 'keep' ? 30 : 1) * REVIEW_DAY }, 'review', 'memory', now, old, change.reason)
+          items.push({ id: old.id, version: memoryVersion(old) + 1, action: `review:${change.verdict}` }); continue
+        }
         if (change.action === 'end') {
           const table = change.kind === 'task' ? 'tasks' : 'cases'
           if (!this.rows(`SELECT body FROM ${table} WHERE id=? AND bot_id=?`, change.id, a.botId).length) throw new Error('阶段编号不存在')
@@ -188,7 +232,7 @@ export class MemoryLibrary {
       return receipt
     })()
   }
-  private retire(old: RuntimeMemory, action: 'revoke' | 'purge', actor: RuntimeMemoryLog['actor'], now: number): void {
+  private retire(old: RuntimeMemory, action: 'revoke' | 'purge', actor: RuntimeMemoryLog['actor'], now: number, note?: string): void {
     for (const source of [old.source, ...(old.extraSources ?? [])]) this.db.query('INSERT OR IGNORE INTO memory_tombstones(bot_id,source_key) VALUES(?,?)').run(old.botId, this.sourceKey({ ...old, source: { ...old.source, ...source } }))
     if (action === 'purge') {
       const ids = new Set([old.source.inboxId, ...(old.extraSources ?? []).map(s => s.inboxId)])
@@ -201,8 +245,9 @@ export class MemoryLibrary {
       }
     }
     const next: RuntimeMemory = action === 'purge' ? { id: old.id, botId: old.botId, channel: old.channel, senderId: old.senderId, tier: old.tier, format: 2, version: memoryVersion(old) + 1, status: 'revoked', prompt: '', source: { inboxId: '', quote: '', context: '', sentAt: 0 }, triggers: { count: 0 }, createdAt: old.createdAt, updatedAt: now } : { ...old, status: 'revoked' }
-    if (action === 'purge') this.db.query('DELETE FROM memory_log WHERE bot_id=? AND (json_extract(body,\'$.memoryId\')=? OR instr(body,?)>0)').run(old.botId, old.id, old.id)
-    this.persist(next, action, actor, now, action === 'purge' ? undefined : old)
+    if (action === 'purge') this.db.query(`DELETE FROM memory_log WHERE bot_id=? AND (json_extract(body,'$.memoryId')=? OR instr(body,?)>0)
+      AND NOT (json_extract(body,'$.actor')='host' AND json_extract(body,'$.memoryId')=?)`).run(old.botId, old.id, old.id, REVIEW_BUDGET_ID)
+    this.persist(next, action, actor, now, action === 'purge' ? undefined : old, note)
   }
   control(a: MemoryAudience, id: string, action: 'suppress' | 'unsuppress' | 'revoke' | 'purge', now = Date.now()): void {
     if (!['suppress','unsuppress','revoke','purge'].includes(action)) throw new Error('记忆管理动作无效')
@@ -223,6 +268,20 @@ export class MemoryLibrary {
     versions.set(memoryVersion(current), current)
     return [...versions.values()].sort((a, b) => memoryVersion(b) - memoryVersion(a))
   }
+  correctLegacy(c: MemoryCorrection, planId: string, now = Date.now()): MemoryReceipt {
+    return this.db.transaction(() => {
+      const request = memoryHash(['legacy-correction', planId, c.id]), digest = memoryHash(c)
+      const prior = this.db.query('SELECT digest,body FROM memory_receipts WHERE bot_id=? AND request_id=?').get(c.botId, request) as { digest: string; body: string } | null
+      if (prior) { if (prior.digest !== digest) throw new Error('纠偏请求编号已用于不同内容'); return JSON.parse(prior.body) as MemoryReceipt }
+      const old = inspectMemoryCorrection(this.db, c)
+      if (c.action === 'retire') this.retire(old, 'revoke', 'host', now, c.reason)
+      else this.persist({ ...old, needsReview: false, lastReviewedAt: now, nextReviewAt: now + 30 * REVIEW_DAY }, 'review', 'host', now, old, c.reason)
+      const current = this.get(old.id)!
+      const receipt: MemoryReceipt = { items: [{ id: old.id, version: memoryVersion(current), action: `correct:${c.action}` }], revision: this.revision(c) }
+      this.db.query('INSERT INTO memory_receipts(bot_id,request_id,digest,body) VALUES(?,?,?,?)').run(c.botId, request, digest, JSON.stringify(receipt))
+      return receipt
+    }).immediate()
+  }
   read(a: MemoryAudience, id: string) { return this.require(a, id) }
   keyword(a: MemoryAudience, query: string, candidateIds: string[]): Map<string, number> {
     const words = experienceTokens(query).slice(0, 60)
@@ -232,6 +291,7 @@ export class MemoryLibrary {
     return new Map(rows.map((r, i) => [r.id, 1 / (1 + i / 10)]))
   }
   record(a: MemoryAudience, ids: string[], kind: 'recall' | 'used', event: string, now = Date.now()): void {
+    if (this.isPurged(a.botId)) return
     this.db.transaction(() => {
       if (!this.db.query('INSERT OR IGNORE INTO memory_events(bot_id,event_key) VALUES(?,?) RETURNING event_key').get(a.botId, memoryHash([a.channel, a.senderId, kind, event]))) return
       for (const id of new Set(ids)) {
@@ -258,9 +318,44 @@ export class MemoryLibrary {
       for (const m of this.rows<RuntimeMemory>('SELECT body FROM memories WHERE bot_id=?', botId)) {
         if (!['active','suppressed'].includes(m.status)) continue
         if ((m.expiresAt ?? Infinity) <= now || this.ended(m)) this.persist({ ...m, status: 'expired' }, 'expire', 'host', now, m)
-        else if (m.tier === 'long' && !m.needsReview && now - (m.lastUsedAt ?? m.createdAt) > 30 * 86400000) this.persist({ ...m, needsReview: true }, 'review', 'host', now, m)
+        else if (m.tier === 'long' && !m.needsReview && now - Math.max(m.lastUsedAt ?? m.createdAt, m.lastReviewedAt ?? 0) > 30 * REVIEW_DAY) this.persist({ ...m, needsReview: true }, 'review', 'host', now, m)
       }
     })()
+  }
+  private reviewRows(a: MemoryAudience, now: number, limit: number): RuntimeMemory[] {
+    if (this.isPurged(a.botId)) return []
+    return this.rows<RuntimeMemory>(`SELECT body FROM memories WHERE bot_id=? AND json_extract(body,'$.channel')=? AND json_extract(body,'$.senderId')=?
+      AND json_extract(body,'$.status')='active' AND json_extract(body,'$.needsReview')=1
+      AND COALESCE(json_extract(body,'$.startsAt'),0)<=? AND COALESCE(json_extract(body,'$.expiresAt'),9e15)>?
+      AND COALESCE(json_extract(body,'$.nextReviewAt'),0)<=? ORDER BY COALESCE(json_extract(body,'$.nextReviewAt'),0),rowid LIMIT ?`, a.botId, a.channel, a.senderId, now, now, now, limit)
+  }
+  private reviewSource(a: MemoryAudience, memory: RuntimeMemory): RuntimeInbox | undefined {
+    const source = this.rows<RuntimeInbox>('SELECT body FROM inbox WHERE id=?', memory.source.inboxId)[0]
+    return source && this.authorizedSource(source,a) && memory.source.quote && source.text.includes(memory.source.quote) ? source : undefined
+  }
+  private reviewBudget(a: MemoryAudience, now: number): { note: string; remaining: number } {
+    const today = Math.floor(now / REVIEW_DAY) * REVIEW_DAY, note = `automatic-review:${memoryHash([a.channel, a.senderId])}`
+    const row = this.db.query("SELECT COUNT(*) AS count FROM memory_log WHERE bot_id=? AND json_extract(body,'$.actor')='host' AND json_extract(body,'$.note')=? AND json_extract(body,'$.at')>=?").get(a.botId, note, today) as { count: number }
+    return { note, remaining: 4 - row.count }
+  }
+  /** Reserve before inference: failure/restart cannot create a two-second model loop. */
+  claimReview(a: MemoryAudience, now = Date.now()): MemoryReviewCandidate[] {
+    if (this.isPurged(a.botId)) return []
+    return this.db.transaction(() => {
+      const budget = this.reviewBudget(a, now)
+      if (budget.remaining <= 0) return []
+      const batch: MemoryReviewCandidate[] = []
+      for (const memory of this.reviewRows(a, now, 3)) {
+        const source = this.reviewSource(a, memory)
+        this.db.query('UPDATE memories SET body=? WHERE id=?').run(JSON.stringify({ ...memory, nextReviewAt: now + REVIEW_DAY }), memory.id)
+        if (source && this.alive(memory, now)) batch.push({ memory, source })
+      }
+      if (batch.length) {
+        const entry: RuntimeMemoryLog = { id: `mlog_${randomUUID()}`, botId: a.botId, memoryId: REVIEW_BUDGET_ID, action: 'review', actor: 'host', note: budget.note, at: now }
+        this.db.query('INSERT INTO memory_log(id,bot_id,body) VALUES(?,?,?)').run(entry.id, a.botId, JSON.stringify(entry))
+      }
+      return batch
+    }).immediate()
   }
   cached(id: string, provider: string, digest: string): number[] | undefined {
     const row = this.db.query('SELECT vector FROM memory_embeddings WHERE memory_id=? AND provider=? AND digest=?').get(id, provider, digest) as { vector: string } | null

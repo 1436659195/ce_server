@@ -115,6 +115,7 @@ test('onboarding checks both roles with actual model turns before enabling CC',a
  cleanups.push(async()=>{await service.close();store.close();rmSync(dir,{recursive:true,force:true})})
  await expect(service.initializeBot('b','owner','写报告')).rejects.toThrow(/Worker|worker/)
  expect(store.settings('b').mode).toBe('legacy');expect(checked).toEqual(['router','worker'])
+ expect(store.sessionCleanupLedger('b')).toEqual([{platform:'claude',id:'router'},{platform:'claude',id:'worker'}])
  failWorker=false;proveTool=false;await expect(service.initializeBot('b','owner','写报告')).rejects.toThrow(/宿主工具/);expect(store.settings('b').mode).toBe('legacy');proveTool=true;const initialized=await service.initializeBot('b','owner','写报告')
  expect(initialized.settings).toMatchObject({mode:'router-worker',profile:'写报告'});expect(initialized.capabilities.activeInput).toBe(true)
  await expect(service.initializeBot('b','stranger','other')).rejects.toThrow(/owner/)

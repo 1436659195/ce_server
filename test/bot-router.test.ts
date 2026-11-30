@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { parseRouterDecision, routerContext, ROUTER_TOOLS } from '../src/cli/bot-runtime/router'
+import { parseRouterDecision, routerContext, ROUTER_TOOLS, ROUTER_INSTRUCTIONS } from '../src/cli/bot-runtime/router'
 import type { RuntimeBot, RuntimeInbox, RuntimeTask } from '../src/cli/bot-runtime/types'
 
 const bot: RuntimeBot = { botId: 'b', name: '助理', groupId: 'dm', ownerPhoneId: 'owner', sourceCwd: '/project', directory: '/project', platform: 'codex', commandSandbox: false, policyRevision: 3, permissions: { version: 1, directory: '.', read: 'allow', create: 'deny', edit: 'deny', delete: 'deny', execute: 'deny', commanders: 'members', allowedPhoneIds: [] } }
@@ -48,4 +48,19 @@ test('发送积压时待发气泡也渐进披露，不能全量灌入前台上�
   const context = JSON.parse(text)
   expect(context.pendingReplies).toHaveLength(12)
   expect(context.olderPendingReplyCount).toBe(988)
+})
+
+
+test('Router system instructions explicitly distinguish slot capacity, intake, task targeting and Session history',()=>{
+ expect(ROUTER_INSTRUCTIONS).toContain('workerScheduling')
+ expect(ROUTER_INSTRUCTIONS).toContain('满额')
+ expect(ROUTER_INSTRUCTIONS).toContain('独立事项')
+ expect(ROUTER_INSTRUCTIONS).toContain('已排队或正在执行')
+ expect(ROUTER_INSTRUCTIONS).toContain('Session')
+ expect(ROUTER_INSTRUCTIONS).not.toContain('只能有一个活动Worker')
+})
+
+test('standalone Router contexts without host scheduling facts disclose unknown rather than guessing',()=>{
+ const context=JSON.parse(routerContext({bot,input,profile:'',messages:[],cases:[],tasks:[],experienceSummaries:[]}))
+ expect(context.workerScheduling).toBeNull()
 })

@@ -78,7 +78,7 @@ processTest('注销信号终止真实 CLI 子进程；预先取消不启动进�
   const dir = mkdtempSync(join(tmpdir(), 'bot-abort-'))
   const executable = join(dir, 'claude')
   const started = join(dir, 'started'); const stopped = join(dir, 'stopped')
-  writeFileSync(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');fs.writeFileSync(${JSON.stringify(started)},'yes');process.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(stopped)},'yes');process.exit(0)});setInterval(()=>{},1000);\n`, { mode: 0o700 })
+  writeFileSync(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');fs.writeFileSync(${JSON.stringify(started)},'yes');process.on('SIGTERM',()=>{setTimeout(()=>{fs.writeFileSync(${JSON.stringify(stopped)},'yes');process.exit(0)},150)});setInterval(()=>{},1000);\n`, { mode: 0o700 })
   const base = { platform: 'claude' as const, executable, name: 'Employee', groupId: 'dm', cwd: dir, sourceCwd: dir, text: 'hello', fromName: 'Owner', fromHuman: true }
   const pre = new AbortController(); pre.abort()
   await expect(runBot({ ...base, signal: pre.signal })).rejects.toThrow(/取消/)
@@ -90,6 +90,19 @@ processTest('注销信号终止真实 CLI 子进程；预先取消不启动进�
   expect(existsSync(started)).toBe(true)
   controller.abort()
   expect((await pending as Error).message).toMatch(/取消/)
-  while (!existsSync(stopped) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
   expect(existsSync(stopped)).toBe(true)
+})
+
+processTest('Codex 在执行途中持久报告新会话编号，取消后仍可精确清理日志', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bot-session-discovery-'))
+  const executable = join(dir, 'codex')
+  const id = '11111111-1111-4111-8111-111111111111'
+  writeFileSync(executable, `#!/usr/bin/env node\nif(process.argv.includes('mcp')){process.stdout.write('[]');process.exit(0)}\nprocess.stdout.write(${JSON.stringify(JSON.stringify({ type: 'thread.started', thread_id: id }) + '\n')});setInterval(()=>{},1000);\n`, { mode: 0o700 })
+  const controller = new AbortController(); const ids: string[] = []
+  const pending = runBot({ platform: 'codex', executable, name: 'Employee', groupId: 'dm', cwd: dir, sourceCwd: dir, text: 'hello', fromName: 'Owner', fromHuman: true, signal: controller.signal, onSessionId: id => ids.push(id) }).catch(error => error as Error)
+  try {
+    const deadline = Date.now() + 3000
+    while (!ids.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+    expect(ids).toEqual([id])
+  } finally { controller.abort(); await pending }
 })
