@@ -109,3 +109,18 @@ test('missing roster role is partial and empty fields remain independent',async(
  await f.send()
  expect(f.results[0]).toMatchObject({completeness:'partial',members:[{roleStatus:'unset',descriptionStatus:'set',description:'公开职责'},{roleStatus:'unavailable'}]})
 })
+
+test('formal Router returns whitelisted public onboarding role and duties with provenance',async()=>{
+ const f=fixture()
+ f.register('g',{roles:[{botId:'b',memberId:'mb',machineId:'machine',name:'B',role:'项目负责人',description:'平台开发',publicReady:true,roleSource:'onboarding_public',revision:0}]})
+ await f.send()
+ expect(f.errors).toEqual([])
+ expect(f.results[0].members[1]).toMatchObject({role:'项目负责人',description:'平台开发',roleStatus:'set',descriptionStatus:'set',roleSource:'onboarding_public'})
+ expect(JSON.stringify(f.results)).not.toContain('PRIVATE')
+ const id=f.results[0].id,source=f.store.conversations.policy('b',id)!
+ f.store.conversations.derive('b','job-summary',[{id,version:source.version}])
+ f.register('g',{roles:[{botId:'b',memberId:'mb',machineId:'machine',name:'B',role:'项目负责人',description:'维护平台',publicReady:true,roleSource:'onboarding_public',revision:0}]})
+ expect(f.store.conversations.policy('b',id)!.version).toBeGreaterThan(source.version)
+ expect(f.store.conversations.canUse('b','job-summary','g@1')).toBe(false)
+ expect(f.store.conversations.canUse('b',id,'other@1')).toBe(false)
+})

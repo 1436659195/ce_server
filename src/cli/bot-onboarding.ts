@@ -60,3 +60,11 @@ export function digitalPersonProfile(name: string, setup: DigitalPersonSetup): s
     `具体职责：${setup.guidance.responsibilities}`, `负责范围：${setup.guidance.scope}`, `不负责范围：${setup.guidance.exclusions}`,
     '以上是 owner 的新人指导。判断工作可行性时须结合实际权限和工具；不得以角色设定虚构工具、账号或已完成的操作。'].join('\n')
 }
+
+/** Public job facts only. Scope, exclusions, permissions, identity and directories stay private. */
+export function digitalPersonPublicRole(state: DigitalPersonState | undefined): { role: string; description: string } | undefined {
+  if (state?.status !== 'ready' || !state.guidance) return undefined
+  const { role, responsibilities } = state.guidance
+  if (typeof role !== 'string' || typeof responsibilities !== 'string' || role.length > 200 || responsibilities.length > 700 || role.includes('\0') || responsibilities.includes('\0')) return undefined
+  return { role, description: responsibilities }
+}

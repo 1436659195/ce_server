@@ -138,3 +138,98 @@ test('public encrypted role survives registration, SQLite reload and member quer
   expect(store.conversations.publicMembers('bot-a','owner','group',{memberId:'a'}).members[0]).toMatchObject({role:'',description:'',roleStatus:'unset',descriptionStatus:'unset'})
  } finally { store.close(); f.cleanup() }
 })
+
+function publishableSetup(role = '平台负责人', responsibilities = '开发与维护平台') {
+ return { status:'ready', guidance:{role,responsibilities,scope:'PRIVATE SCOPE',exclusions:'PRIVATE EXCLUSIONS'}, identity:{gender:'PRIVATE IDENTITY'}, directory:'PRIVATE DIRECTORY', permissions:{execute:'PRIVATE PERMISSION'} }
+}
+function withoutGroupRole(f:ReturnType<typeof fixture>) {
+ Object.assign(f.snapshot.members[1],{roleCt:undefined,roleRevision:0})
+ f.hub.state.agents.A.bot.onboarding=publishableSetup()
+}
+test('public onboarding whitelist registers duties and survives SQLite reload',()=>{
+ const f=fixture(),rec=f.hub.state.agents.A,path=join(rec.cwd,'public.sqlite')
+ let store=new BotRuntimeStore(path)
+ try {
+  withoutGroupRole(f)
+  f.hub.runtime.registerConversation=(_bot:string,c:any)=>store.conversations.save(c)
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  store.close();store=new BotRuntimeStore(path)
+  const result=store.conversations.publicMembers('bot-a','owner','group')
+  expect(result.members[1]).toMatchObject({role:'平台负责人',description:'开发与维护平台',roleStatus:'set',descriptionStatus:'set',roleSource:'onboarding_public'})
+  expect(JSON.stringify(result)).not.toContain('PRIVATE')
+  expect(JSON.stringify(store.conversations.get('bot-a','group'))).not.toContain('PRIVATE')
+ } finally {store.close();f.cleanup()}
+})
+test('public onboarding resolves peers by bot id and group seat, never display name',()=>{
+ const f=fixture()
+ try {
+  withoutGroupRole(f)
+  f.hub.state.agents.Peer={...f.hub.state.agents.A,bot:{...f.hub.state.agents.A.bot,id:'peer',onboarding:publishableSetup('运维','维护服务')},groups:{group:{memberId:'peer-seat',groupName:'work',lastReadSeq:0}}}
+  f.snapshot.members.push({...f.snapshot.members[1],memberId:'peer-seat',botId:'peer',name:'A'} as any)
+  f.hub.captureBotMembers(f.hub.state.agents.A,'group',f.snapshot)
+  expect(f.registered[0].roles.map((r:any)=>[r.role,r.description])).toEqual([['平台负责人','开发与维护平台'],['运维','维护服务']])
+ }finally{f.cleanup()}
+})
+test('public onboarding does not cross owner, machine, seat, readiness or retired boundaries',()=>{
+ for(const change of [
+  (f:any)=>{f.hub.state.agents.Peer.bot.onboarding={...publishableSetup(),status:'failed'}},
+  (f:any)=>{f.hub.state.agents.Peer.bot.retirement={requestedAt:1}},
+  (f:any)=>{f.hub.state.agents.Peer.bot.policy={ownerPhoneId:'other'}},
+  (f:any)=>{f.snapshot.members[2].machineId='other-machine'},
+  (f:any)=>{f.snapshot.members[2].ownerPhoneId='other-owner'},
+  (f:any)=>{f.hub.state.agents.Peer.groups.group.memberId='other-seat'},
+  (f:any)=>{f.hub.state.agents.Peer.bot.id='other-bot'},
+ ]) {
+  const f=fixture()
+  try {
+   withoutGroupRole(f)
+   f.hub.state.agents.Peer={...f.hub.state.agents.A,bot:{...f.hub.state.agents.A.bot,id:'peer'},groups:{group:{memberId:'peer-seat',groupName:'work',lastReadSeq:0}}}
+   f.snapshot.members.push({...f.snapshot.members[1],memberId:'peer-seat',botId:'peer',name:'A'} as any)
+   change(f)
+   f.hub.captureBotMembers(f.hub.state.agents.A,'group',f.snapshot)
+   expect(f.registered[0].roles[1]).toMatchObject({role:'',description:''})
+  } finally{f.cleanup()}
+ }
+})
+test('explicit group role overrides onboarding; clear and damaged slots never fall back',()=>{
+ const f=fixture()
+ try{
+  f.hub.state.agents.A.bot.onboarding=publishableSetup()
+  const rec=f.hub.state.agents.A
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  expect(f.registered.at(-1).roles[0]).toMatchObject({role:'设计师',description:'设计页面'})
+  const key=new Uint8Array(32).fill(5)
+  Object.assign(f.snapshot.members[1],{roleRevision:2,roleCt:Buffer.from(seal(key,new TextEncoder().encode(JSON.stringify({role:'',description:''})))).toString('base64')})
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  expect(f.registered.at(-1).roles[0]).toMatchObject({role:'',description:'',publicReady:true})
+  Object.assign(f.snapshot.members[1],{roleRevision:3,roleCt:'broken'})
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  expect(f.registered.at(-1).roles[0]).toMatchObject({role:'',description:'',publicReady:false})
+ }finally{f.cleanup()}
+})
+test('public onboarding preserves full configured lengths and independent missing fields',()=>{
+ const f=fixture(),rec=f.hub.state.agents.A,store=new BotRuntimeStore(join(rec.cwd,'long.sqlite'))
+ try{
+  withoutGroupRole(f)
+  rec.bot.onboarding=publishableSetup('岗'.repeat(200),'责'.repeat(700))
+  f.hub.runtime.registerConversation=(_bot:string,c:any)=>store.conversations.save(c)
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  expect(store.conversations.publicMembers('bot-a','owner','group').members[1]).toMatchObject({role:'岗'.repeat(200),description:'责'.repeat(700)})
+  rec.bot.onboarding.guidance={role:'平台负责人',responsibilities:'',scope:'PRIVATE'}
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  expect(store.conversations.publicMembers('bot-a','owner','group').members[1]).toMatchObject({roleStatus:'set',descriptionStatus:'unset'})
+ }finally{store.close();f.cleanup()}
+})
+
+test('malformed or excessive public job fields are not truncated, inferred or replaced with private profile',()=>{
+ for(const guidance of [null, {role:23,responsibilities:'x'}, {role:'x',responsibilities:[]}, {role:'x'.repeat(201),responsibilities:'y'}, {role:'x',responsibilities:'y'.repeat(701)}, {role:'x\0y',responsibilities:'y'}]) {
+  const f=fixture()
+  try {
+   withoutGroupRole(f)
+   f.hub.state.agents.A.bot.onboarding.guidance=guidance
+   f.hub.captureBotMembers(f.hub.state.agents.A,'group',f.snapshot)
+   expect(f.registered[0].roles[0]).toMatchObject({role:'',description:'',roleSource:'group_role'})
+   expect(JSON.stringify(f.registered)).not.toContain('PRIVATE')
+  }finally{f.cleanup()}
+ }
+})

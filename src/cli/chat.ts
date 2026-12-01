@@ -44,7 +44,7 @@ import type { SharingControl } from './bot-runtime/sharing'
 import type { PeerAuth } from './bot-runtime/peer'
 import type { PeerWire } from './bot-runtime/peer-transport'
 import { fullAccessPermissions } from './bot-runtime/worker-policy'
-import { digitalPersonDirectory, digitalPersonProfile, validateDigitalPerson, type DigitalPersonState } from './bot-onboarding'
+import { digitalPersonDirectory, digitalPersonProfile, digitalPersonPublicRole, validateDigitalPerson, type DigitalPersonState } from './bot-onboarding'
 
 type BotMemberIdentity = GroupMember
 type BotPolicyResult = { ok: boolean; data?: BotPolicyInfo; error?: string }
@@ -1098,7 +1098,17 @@ export class ChatHub {
     let rolesReady = true
     const roles = (group.botMembers ?? []).filter(m => !m.human).map(m => {
       let role = '', description = '', publicReady = true
-      if (!m.roleCt && !m.roleRevision) return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name, role, description, publicReady, revision: 0 }
+      if (!m.roleCt && !m.roleRevision) {
+        // Job facts are public; never parse the private runtime profile or copy the full setup.
+        // Stable authenticated member identity, local ownership and the joined seat must all match.
+        const local = m.botId && m.machineId === this.opts.cid && m.ownerPhoneId === bot.policy!.ownerPhoneId
+          ? Object.values(this.state.agents).filter(a => a.bot?.id === m.botId && a.bot?.policy?.ownerPhoneId === m.ownerPhoneId && !a.bot?.retirement && a.groups[gid]?.memberId === m.memberId)
+          : []
+        const job = local.length === 1 ? digitalPersonPublicRole(local[0]!.bot?.onboarding) : undefined
+        return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name,
+          role: job?.role ?? '', description: job?.description ?? '', publicReady, revision: 0,
+          roleSource: job ? 'onboarding_public' as const : 'group_role' as const }
+      }
       try {
         if (!key || !m.roleCt) throw new Error('角色待同步')
         const plain = JSON.parse(new TextDecoder().decode(open(key, new Uint8Array(Buffer.from(m.roleCt, 'base64')))))
