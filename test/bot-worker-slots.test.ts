@@ -70,18 +70,21 @@ test('three slots, fourth persists queued, exit confirmation precedes FIFO repla
   expect(f.store.task(tasks[4].id)?.state).toBe('queued')
 })
 
-test('an inherited Session queues when all three slots are occupied and resumes after release', async () => {
-  const f = fixture({  }); const first = f.enqueue(); await f.pump(); await until(() => f.workers.has(first.id)); const thread = f.workers.get(first.id)!.thread
+test('a follow-up task queues when all three slots are occupied and starts after release', async () => {
+  const f = fixture({  }); const first = f.enqueue(); await f.pump(); await until(() => f.workers.has(first.id))
   await f.finish(first); await until(() => f.store.runs().every(r => r.state === 'exited'))
   const busy = Array.from({ length: 3 }, () => f.enqueue()); const continuation = f.enqueue(first.caseId)
   await f.pump(); await until(() => busy.every(t => f.workers.has(t.id))); expect(f.workers.has(continuation.id)).toBe(false)
-  await f.finish(busy[0]); await until(() => f.workers.has(continuation.id)); expect(f.workers.get(continuation.id)).toMatchObject({ method: 'inherited', thread })
+  await f.finish(busy[0]); await until(() => f.workers.has(continuation.id))
+  // 会话属于工单:后续工单即使沿用同一卷宗,也是自己的新会话,不继承上一个。
+  expect(f.workers.get(continuation.id)!.method).toBe('new')
 })
 
-test('same Case cannot reenter under same-directory concurrency', async () => {
+test('same Case runs concurrently because each task owns its session', async () => {
   const f = fixture({  }); const a = f.enqueue(), b = f.enqueue(a.caseId), c = f.enqueue(); await f.pump()
-  await until(() => f.workers.has(a.id) && f.workers.has(c.id)); expect(f.workers.has(b.id)).toBe(false)
-  await f.finish(a); await until(() => f.workers.has(b.id)); expect(f.workers.get(b.id)?.method).toBe('inherited')
+  await until(() => f.workers.has(a.id) && f.workers.has(b.id) && f.workers.has(c.id))
+  expect(f.workers.get(b.id)!.method).toBe('new')
+  expect(f.workers.get(b.id)!.thread).not.toBe(f.workers.get(a.id)!.thread)
 })
 
 test('same Bot same directory can run separate tasks concurrently', async () => {
@@ -108,10 +111,11 @@ test('three unresolved runs after restart consume capacity and are never replaye
   const pending=f.enqueue(); await f.pump(); expect(f.workers.has(pending.id)).toBe(false);expect(f.workers.size).toBe(0)
 })
 
-test('different Cases pointing to the same persisted Session cannot launch together', async () => {
-  const f = fixture({  }); const a = f.enqueue(), b = f.enqueue()
-  for (const task of [a,b]) f.store.saveCase({ ...f.store.case(task.caseId)!, threadId: 'shared-session' })
-  await f.pump(); await until(() => f.workers.has(a.id)); expect(f.workers.has(b.id)).toBe(false)
+test('each task owns its session, so tasks in one Case run in parallel', async () => {
+  // 会话属于工单,不属于卷宗:同一卷宗的多个工单各开各的会话,因此不再互相排斥。
+  const f = fixture({  }); const a = f.enqueue(), b = f.enqueue(a.caseId)
+  await f.pump(); await until(() => f.workers.has(a.id) && f.workers.has(b.id))
+  expect(f.workers.get(a.id)!.thread).not.toBe(f.workers.get(b.id)!.thread)
 })
 
 test('requeued old work joins behind already waiting eligible tasks', async () => {
@@ -132,7 +136,7 @@ test('blocking question releases its slot on turn exit, retains Session and does
   const f=fixture({}); const [a,,,d]=Array.from({length:4},()=>f.enqueue());await f.pump();await until(()=>f.workers.size===3)
   const w=f.workers.get(a.id)!;await w.call({threadId:w.thread,turnId:'',callId:'ask',tool:'work_ask_user',arguments:{text:'Which result?',blocks:true}})
   expect(f.workers.has(d.id)).toBe(false);w.done({id:'done',status:'completed'});await until(()=>f.workers.has(d.id))
-  expect(f.store.task(a.id)?.state).toBe('waiting_user');expect(f.store.case(a.caseId)?.threadId).toBe(w.thread)
+  expect(f.store.task(a.id)?.state).toBe('waiting_user');expect(f.store.runs('b').find(r=>r.taskId===a.id)?.threadId).toBe(w.thread)
 })
 
 test('stop waits for actual close before allowing replacement',async()=>{
@@ -266,7 +270,7 @@ test('each unresolved execution counts even if legacy records share one task',as
 
 
 test('Router scheduling snapshot counts actual slots, not running task states or stored Sessions',async()=>{
- const f=fixture();const history=f.enqueue();f.store.updateTask(history.id,{state:'completed'});f.store.saveCase({...f.store.case(history.caseId)!,threadId:'saved-history'})
+ const f=fixture();const history=f.enqueue();f.store.updateTask(history.id,{state:'completed'})
  const waiting=f.enqueue();f.store.updateTask(waiting.id,{state:'waiting_user'})
  const queued=f.enqueue();const facts=(f.service as any).workerScheduling('b')
  expect(facts).toMatchObject({limit:3,occupied:0,available:3,queuedCount:1,queuedTaskIds:[queued.id],queuedOverflow:0})
@@ -297,10 +301,9 @@ test('Router receives real full-capacity facts and can still accept independent 
  expect(f.store.tasks().at(-1)?.state).toBe('queued');expect(f.workers.size).toBe(3)
 })
 
-test('nominal free slots do not turn a same-Session queued task into immediately runnable work',async()=>{
- const f=fixture();const a=f.enqueue(),b=f.enqueue(a.caseId);await f.pump();await until(()=>f.workers.has(a.id))
- expect((f.service as any).workerScheduling('b')).toMatchObject({limit:3,occupied:1,available:2,queuedCount:1,queuedTaskIds:[b.id]})
- expect(f.workers.has(b.id)).toBe(false)
+test('two tasks in one Case occupy two slots at once',async()=>{
+ const f=fixture();const a=f.enqueue(),b=f.enqueue(a.caseId);await f.pump();await until(()=>f.workers.has(a.id)&&f.workers.has(b.id))
+ expect((f.service as any).workerScheduling('b')).toMatchObject({limit:3,occupied:2,available:1,queuedCount:0})
 })
 
 test('full-capacity Router appends to an already queued task instead of creating duplicate work',async()=>{
@@ -338,19 +341,36 @@ test('another Bot\'s unconfirmed execution in a subdirectory no longer freezes t
  await until(()=>f.workers.has(queued.id))
  expect(f.store.task(queued.id)?.state).toBe('running');expect(f.store.task(queued.id)?.error).toBeUndefined()
  expect(f.store.task(stuck.id)?.state).toBe('recovering')
- expect((f.service as any).workerScheduling('b')).toMatchObject({occupied:1,available:2,queuedCount:0,blockedCount:0})
+ expect((f.service as any).workerScheduling('b')).toMatchObject({occupied:1,available:2,queuedCount:0})
 })
 
-test('a queued task blocked by its own Case or Session explains the wait',async()=>{
- const f=fixture();const a=f.enqueue(),b=f.enqueue(a.caseId);await f.pump();await until(()=>f.workers.has(a.id))
- expect(f.workers.has(b.id)).toBe(false)
- expect(f.store.task(b.id)?.error).toContain('卷宗')
- expect((f.service as any).workerScheduling('b')).toMatchObject({occupied:1,available:2,queuedCount:1,blockedCount:1})
+test('resuming another task\'s session by name is rejected while that task is still running',async()=>{
+ const decision:Record<string,unknown>={action:'reply',replies:[]}
+ const f=fixture({routerDecision:decision});const running=f.enqueue();await f.pump();await until(()=>f.workers.has(running.id))
+ Object.assign(decision,{action:'start',delivery:'chat',replies:[],feasibility:'can',goal:'续接会话',acceptance:[],allowedOps:['read'],exclusions:[],newCase:{title:'续接',object:'续接',goal:'续接'},resumeSessionFrom:running.id})
+ f.service.receive('b',{groupId:'g',seq:9101,senderId:'owner',memberId:'owner-member',text:'接着刚才那个会话继续',createdAt:Date.now()})
+ await until(()=>f.routerPayloads.some(p=>p.currentMessages?.length));await Bun.sleep(60)
+ // 撞车当场报错,不排成一条谁也看不懂的队。
+ expect(f.store.tasks().some(t=>t.resumeSessionFrom)).toBe(false)
+ expect(f.workers.size).toBe(1)
 })
 
-test('an unchanged block reason is not rewritten on every scheduler tick',async()=>{
- const f=fixture();const a=f.enqueue(),b=f.enqueue(a.caseId);await f.pump();await until(()=>f.workers.has(a.id))
- const first=f.store.task(b.id)!
- await f.pump();await f.pump()
- expect(f.store.task(b.id)!.updatedAt).toBe(first.updatedAt)
+test('a failure while stopping a Bot never leaves it permanently silent',async()=>{
+ // 线上真实故障:stopBot 里取消巡检/事件在 try 之前抛错,quiescing 计数永不释放,
+ // 该 Bot 的 replyCurrent 从此恒为 false —— 回复全部静默丢弃,日志和工单状态都正常。
+ const f=fixture()
+ const jobs=f.store.automations.jobs('b')
+ const saveSpy=spyOn(f.store.automations,'jobs').mockImplementation((botId?:string,status?:string)=>{
+   if(status===undefined&&botId==='b') throw new Error('事件存储读取失败')
+   return jobs.filter(j=>!botId||j.botId===botId)
+ })
+ await f.service.stopBot('b').catch(()=>undefined)
+ saveSpy.mockRestore()
+ expect((f.service as any).quiescing.has('b')).toBe(false)
+ const decision:Record<string,unknown>={action:'reply',replyText:'还在吗'}
+ const f2=fixture({routerDecision:decision})
+ f2.service.receive('b',{groupId:'g',seq:9102,senderId:'owner',memberId:'owner-member',text:'在吗',createdAt:Date.now()})
+ // 关键断言:数字人还能把话说出去,没有因为停止失败而永久失声。
+ await until(()=>f2.store.replies('b').some(r=>r.author==='router'&&r.state==='sent'))
+ expect(f2.store.replies('b').filter(r=>r.author==='router').every(r=>r.state==='sent')).toBe(true)
 })

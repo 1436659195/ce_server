@@ -359,7 +359,7 @@ export class BotRuntimeStore {
     const texts = replies.map(t => t.trim())
     for (const [index, text] of texts.entries()) this.reply({ ...p, ...(index ? { artifactIds: undefined } : {}), text, format, key: index ? `${p.key}:${index}` : p.key, replyGroupId: p.key, bubbleIndex: index })
   }
-  acceptWork(p: { inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string }): RuntimeTask {
+  acceptWork(p: { inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string; resumeSessionFrom?: string }): RuntimeTask {
     return this.transaction(() => {
       const batch = this.requireBatch(p.inputId, p.inputIds); const input = batch.at(-1)!
       if (input.senderId !== p.mandate.ownerPhoneId) throw new Error('原消息与授权 owner 不一致')
@@ -377,6 +377,7 @@ export class BotRuntimeStore {
       task.originInputIds = batch.map(m => m.id)
       task.attachmentInputIds = attachmentInputIds
       task.delivery = p.delivery
+      if (p.resumeSessionFrom) task.resumeSessionFrom = p.resumeSessionFrom
       task.executionGuidance = p.executionGuidance
       task.caseDecision = p.caseDecision
       this.put('tasks', task)

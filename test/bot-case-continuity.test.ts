@@ -35,10 +35,9 @@ test.each([undefined, 'files'] as const)('Router 披露任务交付方式 %s，�
   expect(disclosed.acceptance).toEqual(['交付 TXT 文件'])
 })
 
-test('总结、对比、修改另存沿用卷宗，累计范围与旧名持久保存且不改变 Session', () => {
+test('总结、对比、修改另存沿用卷宗，累计范围与旧名持久保存', () => {
   const { store, receive, start } = fixture()
   const first = start()
-  store.saveCase({ ...store.case(first.caseId)!, threadId: 'original-session', fingerprint: 'compatible' })
   store.updateTask(first.id, { state: 'completed' })
   const second = store.acceptWork({ inputId: receive('这个文档和设计文档哪里不一致').id, caseId: first.caseId, goal: '核对差异', mandate, acceptance: [], replies: [] })
   store.updateTask(second.id, { state: 'completed' })
@@ -47,7 +46,7 @@ test('总结、对比、修改另存沿用卷宗，累计范围与旧名持久�
     goal: '修改并另存最新设计文档', mandate: { ...mandate, allowedOps: ['read', 'create', 'edit'] }, acceptance: ['保留原文档'], replies: [] })
   expect(store.cases('b')).toHaveLength(1)
   expect(third.caseId).toBe(first.caseId)
-  expect(store.case(first.caseId)).toMatchObject({ title: '项目文档梳理与设计修订', goal: '基于实现整理总结、核对设计差异，并修订设计文档', aliases: ['项目文档总结'], revision: 2, threadId: 'original-session', fingerprint: 'compatible' })
+  expect(store.case(first.caseId)).toMatchObject({ title: '项目文档梳理与设计修订', goal: '基于实现整理总结、核对设计差异，并修订设计文档', aliases: ['项目文档总结'], revision: 2 })
   expect(store.task(first.id)!.mandate.allowedOps).toEqual(['read'])
   expect(third.mandate.allowedOps).toEqual(['read', 'create', 'edit'])
 })

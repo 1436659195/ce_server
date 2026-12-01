@@ -128,13 +128,17 @@ test('CLI 升级后原 Session 恢复失败，保留卷宗且不自动新开重�
   const first=f.store.tasks(f.bot.botId)[0]
   await f.workerCall('work_finish',{revision:first.revision,text:'材料已整理',artifactIds:[],checks:['核对']})
   f.complete();await waitFor(()=>f.workerCloses()===1)
-  const originalThread=f.store.case(first.caseId)!.threadId
-  decisions.push({...start,newCase:undefined,caseId:first.caseId,relation:'revision'})
+  const originalThread=f.store.runs(f.bot.botId).find(r=>r.taskId===first.id)?.threadId
+  // 会话属于工单:续接另一个工单的会话必须显式点名,不再靠"同卷宗"隐式继承。
+  decisions.push({...start,newCase:undefined,caseId:first.caseId,relation:'revision',resumeSessionFrom:first.id})
+  await waitFor(()=>f.store.runs(f.bot.botId).every(r=>r.state==='exited'))
+  // 续接要求目标会话已经空出来:等宿主真正释放,而不是只等 run 标记 exited(释放发生在其后)。
+  await waitFor(()=> (f.service as any).workerScheduling(f.bot.botId).occupied === 0)
   f.send(2,'继续修订');await waitFor(()=>f.store.tasks(f.bot.botId)[1]?.state==='failed')
   expect(f.workerThreads.map(t=>t.method)).toEqual(['start','resume'])
   expect(f.started()).toBe(1)
   expect(f.store.cases(f.bot.botId)).toHaveLength(1)
-  expect(f.store.case(first.caseId)!.threadId).toBe(originalThread)
+  expect(f.store.runs(f.bot.botId).find(r=>r.taskId===first.id)?.threadId).toBe(originalThread)
   expect(f.store.tasks(f.bot.botId)[1].sessionOrigin).toBeUndefined()
   await waitFor(() => f.sent.some(text => text.includes('任务未完成')))
   const failures = f.store.replies(f.bot.botId).filter(r => r.author === 'router' && r.purpose === 'unable')
@@ -189,19 +193,18 @@ for (const fullAccess of [false, true]) test(`工具参数升级后在原卷宗�
 
     decisions.push({ ...start, newCase: undefined, caseId: first.caseId, relation: 'revision' })
     f.send(3, '继续核对结论'); await waitFor(() => f.started() === 3)
-    expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start', 'resume'])
+    // 会话属于工单:后续工单各自新开,不再因为"契约没变"就去续上一个工单的会话。
+    expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start', 'start'])
   } finally { finish.inputSchema = currentSchema }
 })
 
-test('没有工具契约指纹的旧版持久会话保留卷宗并新开Session', async () => {
+test('同一卷宗的后续工单新开会话，仍带入卷宗上下文', async () => {
   const decisions: Array<Record<string, unknown>> = [start]
   const f = fixture(decisions)
   f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
   const first = f.store.tasks()[0]
   await f.workerCall('work_finish', { revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
-  const legacy = createHash('sha256').update(JSON.stringify({ owner: f.bot.ownerPhoneId, directory: f.bot.directory, policy: f.bot.policyRevision, model: '', schema: 2 })).digest('hex')
-  f.store.saveCase({ ...f.store.case(first.caseId)!, fingerprint: legacy })
   decisions.push({ ...start, newCase: undefined, caseId: first.caseId, relation: 'revision' })
   f.send(2, '继续核对'); await waitFor(() => f.started() === 2)
   expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start'])
@@ -534,9 +537,9 @@ test('项目总结→设计对比→修改另存：一个卷宗，读写工单�
   expect(readFileSync(join(f.dir, 'design-latest.md'), 'utf8')).toBe('已修订的新设计')
   expect(f.store.cases(f.bot.botId)).toHaveLength(1)
   expect(f.store.tasks(f.bot.botId).map(t => t.caseId)).toEqual([first.caseId, first.caseId, first.caseId])
-  expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'resume', 'resume'])
-  expect(third.sessionOrigin).toBe('inherited')
-  expect(third.sessionReason).toContain('续接')
+  expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start', 'start'])
+  expect(third.sessionOrigin).toBe('new')
+  expect(third.sessionReason).toContain('首次创建执行会话')
   expect(f.store.case(first.caseId)).toMatchObject({ title: '项目文档梳理与设计修订', aliases: ['项目文档总结'] })
   const payload = JSON.parse(f.workerPayloads[2])
   expect(payload.caseContext.goal).toContain('核对设计差异')
@@ -562,7 +565,7 @@ test('配置变化只换 Session，同卷宗旧成果仍可读取且不能读取
   const next = f.store.tasks(f.bot.botId)[1]
   expect(next.caseId).toBe(first.caseId)
   expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start'])
-  expect(next.sessionReason).toContain('配置已变化')
+  expect(next.sessionReason).toContain('首次创建执行会话')
   expect(JSON.parse(f.workerPayloads[1]).availableAttachments).toContainEqual(expect.objectContaining({ id: artifact.id, kind: 'artifact' }))
   expect(await f.workerCall('work_read_attachment', { attachmentId: artifact.id })).toMatchObject({ text: '前序交付的重要事实' })
   await expect(f.workerCall('work_read_attachment', { attachmentId: 'foreign-result' })).rejects.toThrow(/卷宗/)
@@ -590,7 +593,7 @@ test('全权限工单持久化软隔离约束，在原目录启动，追加和�
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   decisions.push({ ...start, newCase: undefined, caseId: task.caseId })
   f.send(3, '继续补充说明'); await waitFor(() => f.started() === 2)
-  expect(f.workerThreads[1].method).toBe('resume')
+  expect(f.workerThreads[1].method).toBe('start')
   expect(f.workerThreads[1].instructions).toContain('不要更改工作目录之外的任何文件')
 })
 

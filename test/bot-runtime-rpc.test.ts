@@ -339,7 +339,7 @@ test('专属执行记录清理失败不返回成功，保留线程归属供重�
   } })
   const bot = f.chat.runtimeBot('Test')
   f.store.saveRun({ id: 'purge-run', botId: bot.botId, taskId: 'task', threadId: id, state: 'exited', createdAt: 1, updatedAt: 1 })
-  f.store.saveCase({ id: 'other-case', botId: 'other-bot', threadId: otherId, title: 'other', object: '', goal: '', summary: '', createdAt: 1, updatedAt: 1 })
+  f.store.saveRun({ id: 'other-run', botId: 'other-bot', taskId: 'other-task', threadId: otherId, state: 'exited', createdAt: 1, updatedAt: 1 })
   expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: false })
   expect(f.store.isPurged(bot.botId)).toBe(false)
   expect(f.store.run('purge-run')?.threadId).toBe(id)
@@ -347,7 +347,7 @@ test('专属执行记录清理失败不返回成功，保留线程归属供重�
   expect(await f.chat.botRetire('Test', 'owner', true)).toMatchObject({ ok: true, data: { purged: true } })
   expect(attempts).toBe(2)
   expect(f.store.sessionCleanupLedger(bot.botId)).toEqual([])
-  expect(f.store.case('other-case')?.threadId).toBe(otherId)
+  expect(f.store.run('other-run')?.threadId).toBe(otherId)
 })
 
 test('撤回消息重播到本机：以它为原话的规矩作废，本地原文清空', async () => {

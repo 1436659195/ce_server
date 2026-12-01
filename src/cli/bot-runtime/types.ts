@@ -156,11 +156,11 @@ export interface RuntimeInbox {
   /** 慢路记忆整理挂在锚点消息上：同一批只整理一次。 */
   memoryJob?: MemoryJob
 }
+/** 工作档案：累计范围、进展、成果归属。不持有会话身份 —— 会话属于工单，卷宗只提供上下文。 */
 export interface RuntimeCase {
   id: string; botId: string; title: string; object: string; goal: string; summary: string
-  /** goal 是累计工作范围，summary 是最近进展；改名不改变身份或执行会话。 */
-  aliases?: string[]; revision?: number
-  threadId?: string; fingerprint?: string; createdAt: number; updatedAt: number
+  /** goal 是累计工作范围，summary 是最近进展；改名不改变身份。 */
+  aliases?: string[]; revision?: number; createdAt: number; updatedAt: number
 }
 export interface RuntimeCaseUpdate { expectedRevision: number; title?: string; goal?: string }
 export interface RuntimeCaseDecision { kind: 'new' | 'existing'; reason: string; relation?: 'follow_up' | 'revision' | 'next_step' }
@@ -187,6 +187,8 @@ export interface RuntimeTask {
   review?: { state: 'pending' | 'approved' | 'changes_requested'; rounds: number; feedback?: string }
   caseDecision?: RuntimeCaseDecision
   sessionOrigin?: 'inherited' | 'new'; sessionReason?: string
+  /** 明确要求续接另一个工单的会话（主人说"接着刚才那个继续"）。缺省 = 本工单新开会话。 */
+  resumeSessionFrom?: string
   /** owner 明确继续后更新目录授权；旧工单内容保留，首次执行必须新建 Session。 */
   directoryContinuation?: {
     fromDirectory: string; toDirectory: string; previousPolicyRevision: number; policyRevision: number
@@ -222,6 +224,8 @@ export interface RuntimeRun {
   sourceRefs?:Array<{id:string;version:number}>
   conversationId?:string
   id: string; botId: string; taskId: string; threadId?: string; turnId?: string
+  /** 本次执行所依据的配置哈希；同一工单的后续执行据此判断能否复用自己的会话。 */
+  fingerprint?: string
   /** Remote grant identities, no credentials; retained while exit is unknown. */
   remoteClaims?: Array<{ key: string; computerId: string }>
   clientExited?: true
