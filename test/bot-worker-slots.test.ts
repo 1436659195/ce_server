@@ -404,18 +404,30 @@ test('stop always returns and frees the slot even when the runtime client never 
  expect(f.store.runs('b').find(r=>r.taskId===a.id)?.state).toBe('unknown')
 })
 
-test('reconcile can end the task instead of re-queuing it',async()=>{
+test('stop with a stop-confirmation ends the task instead of re-queuing it',async()=>{
  // 核对有两种意图:"我核对过了,接着干" 和 "我核对过了,这活不用干了"。
  // 后者必须直接 stopped —— queued 会被 pump 立刻重新调度,而重跑可能真的去连生产环境。
  const f=fixture({closeFailure:true,closeFailureBeforeDone:true});const a=f.enqueue();await f.pump();await until(()=>f.workers.has(a.id))
  await f.service.control('b','owner',{action:'stop',taskId:a.id,expectedRevision:a.revision,requestId:'stop-a'})
  expect(f.store.task(a.id)?.state).toBe('recovering')
  f.setCloseFailure(false)
- await f.service.control('b','owner',{action:'reconcile',taskId:a.id,expectedRevision:f.store.task(a.id)!.revision,requestId:'confirm-and-end',confirmedStopped:true,thenStop:true,text:'工作已由上一轮交付,无需重跑'})
+ await f.service.control('b','owner',{action:'stop',taskId:a.id,expectedRevision:f.store.task(a.id)!.revision,requestId:'confirm-and-end',confirmedStopped:true,text:'工作已由上一轮交付,无需重跑'})
  expect(f.store.task(a.id)?.state).toBe('stopped')
  expect(f.store.task(a.id)?.question).toBeUndefined()
  expect(f.store.runs('b').find(r=>r.taskId===a.id)?.state).toBe('exited')
  // 关键:不得重新启动 Worker。
  await Bun.sleep(150)
  expect(f.workers.size).toBe(1)   // 只有 cleanup 前那一个,没有新增
+})
+
+test('stop without a stop-confirmation still refuses to release an unconfirmed execution',async()=>{
+ // 不确认就放行,等于让"停止"绕过未确认执行的保护 —— 那个执行可能还在写文件。
+ const f=fixture({closeFailure:true,closeFailureBeforeDone:true});const a=f.enqueue();await f.pump();await until(()=>f.workers.has(a.id))
+ await f.service.control('b','owner',{action:'stop',taskId:a.id,expectedRevision:a.revision,requestId:'stop-a'})
+ expect(f.store.task(a.id)?.state).toBe('recovering')
+ f.setCloseFailure(false)
+ await f.service.control('b','owner',{action:'stop',taskId:a.id,expectedRevision:f.store.task(a.id)!.revision,requestId:'stop-again'})
+ expect(f.store.task(a.id)?.state).toBe('recovering')
+ expect(f.store.task(a.id)?.error).toContain('核对')
+ expect(f.store.runs('b').find(r=>r.taskId===a.id)?.state).toBe('unknown')
 })

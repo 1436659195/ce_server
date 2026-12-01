@@ -121,7 +121,7 @@ interface ActiveWorker {
   /** 阻塞提问后给模型自行结束本轮的宽限；到点仍未结束就强制中断，保证槽位一定释放。 */
   turnGrace?: ReturnType<typeof setTimeout>
 }
-export interface RuntimeControl { action: 'stop' | 'answer' | 'correct' | 'resume' | 'approve_directory' | 'reconcile' | 'retry_input'; taskId?: string; expectedRevision?: number; requestId: string; inputId?: string; text?: string; questionId?: string; operationId?: string; confirmedStopped?: boolean; /** reconcile 用：核对后标记为不再执行，而不是回到队列重跑。 */ thenStop?: boolean }
+export interface RuntimeControl { action: 'stop' | 'answer' | 'correct' | 'resume' | 'approve_directory' | 'reconcile' | 'retry_input'; taskId?: string; expectedRevision?: number; requestId: string; inputId?: string; text?: string; questionId?: string; operationId?: string; confirmedStopped?: boolean }
 const opForTool: Record<string, BotOperation> = { list_files: 'read', read_file: 'read', export_file: 'read', create_file: 'create', edit_file: 'edit', delete_file: 'delete', run_command: 'execute' }
 const scalar = { type: 'string' }
 const array = { type: 'array', items: scalar }
@@ -2167,8 +2167,23 @@ export class BotRuntimeService {
         clearTimeout(this.routeTimers.get(botId)); this.routeTimers.delete(botId)
         for (const input of this.store.pendingInbox(botId)) this.store.markInput(input.id, 'failed', undefined, '已停止；尚未提交的派工已取消，可明确重试')
       }
-      await this.stopTask(bot.botId, task.id)
-      this.store.control(bot.botId, p.requestId, () => ({ stopped: true }))
+      const unknownRuns = this.store.runs(bot.botId).filter(r => r.taskId === task.id && r.state === 'unknown')
+      if (unknownRuns.length && !this.active.has(task.id) && p.confirmedStopped === true) {
+        // owner 确认旧执行已停:核对并直接结束。不进队列 —— queued 会被 pump 立刻重跑,
+        // 而重跑可能真的去连生产环境。未带确认时走 stopTask,它会说明需要先核对。
+        if (this.store.operations(task.id).some(o => o.state === 'unknown')) throw new Error('仍有结果未知的操作，请先逐项核对再停止')
+        const note = boundedText(p.text ?? '', '核对说明', 2000) || 'owner 确认旧执行已停止，不再重跑'
+        this.store.control(bot.botId, p.requestId, () => {
+          for (const run of unknownRuns) this.store.saveRun({ ...run, state: 'exited', updatedAt: Date.now(), reconciliation: { actor, at: Date.now(), note, confirmedStopped: true } })
+          this.store.cancelReplies(bot.botId, task.id)
+          this.store.updateTask(task.id, { state: 'stopped', automationOccurrenceId: undefined, error: undefined, question: undefined, followup: undefined })
+          return { stopped: true }
+        })
+        this.resumeAfterStop(bot.botId); this.dispatchPeers()
+      } else {
+        await this.stopTask(bot.botId, task.id)
+        this.store.control(bot.botId, p.requestId, () => ({ stopped: true }))
+      }
     }
     else if (p.action === 'answer' || p.action === 'correct') {
       if (p.action === 'answer' && task.question?.id !== p.questionId) throw new Error('问题已改变或不存在')
@@ -2190,13 +2205,7 @@ export class BotRuntimeService {
       this.store.control(bot.botId, p.requestId, () => {
         if (op) this.store.saveOperation({ ...op, state: 'reconciled', error: `owner 已核对：${note}。原操作未自动重放；继续前先读取当前文件。`, reconciliation: { actor, at: Date.now(), note, confirmedStopped: true } })
         for (const run of unknownRuns) this.store.saveRun({ ...run, state: 'exited', updatedAt: Date.now(), reconciliation: { actor, at: Date.now(), note, confirmedStopped: true } })
-        if (!this.store.operations(task.id).some(o => o.state === 'unknown')) {
-          if (p.thenStop) {
-            // 核对也可以是"这活不用干了"。直接 stopped 而不是 queued:queued 会被 pump
-            // 立刻重新调度,而重跑一遍可能真的去连生产环境。保留原 summary(那是工作成果)。
-            this.store.updateTask(task.id, { state: 'stopped', automationOccurrenceId: undefined, error: undefined, question: undefined, followup: undefined })
-          } else this.store.updateTask(task.id, { state: 'queued', automationOccurrenceId: undefined, error: undefined, question: undefined, summary: `owner 核对：${note}。继续前先读取当前文件，不得直接重放旧操作。` })
-        }
+        if (!this.store.operations(task.id).some(o => o.state === 'unknown')) this.store.updateTask(task.id, { state: 'queued', automationOccurrenceId: undefined, error: undefined, question: undefined, summary: `owner 核对：${note}。继续前先读取当前文件，不得直接重放旧操作。` })
         return { reconciled: true }
       })
       void this.pump(bot.botId)
