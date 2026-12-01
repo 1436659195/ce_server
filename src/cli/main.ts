@@ -1450,7 +1450,14 @@ async function main(): Promise<void> {
           } else if (req.op === 'deleteTerminal' && (req as { name?: string }).name) {
             // 手机「关闭终端」:关 ce 端 terminado + Jupyter DELETE,否则杀 app 重开又恢复回来
             const termName = (req as { name?: string }).name!
-            if (grant && !grantTerminalAllowed(termRegistry.ownerOf(termName), srcPhone, termName, grant)) {
+            const owner = termRegistry.ownerOf(termName)
+            // 终端已不在注册表里(远端 CE 重启后必然如此):没有东西可关,关闭即已关闭。
+            // 必须先于授权判断 —— 注册表为空时 owner 为 undefined,授权必然失败,而把它报成
+            // 「停止未确认」会让每次远端重启都把本地的远程工单打成未确认执行。
+            // cc- 会话不在此列,它由 agentRunner 管理而不在注册表里。
+            if (!termName.startsWith('cc-') && !owner) {
+              resp = { ok: true }
+            } else if (grant && !grantTerminalAllowed(owner, srcPhone, termName, grant)) {
               resp = { ok: false, error: '远程授权只能关闭自己创建的终端' }
             } else if (termName.startsWith('cc-')) {
               // CC 对话 agent 会话:停 agent-runner(非 Jupyter 终端,无 terminado/DELETE)

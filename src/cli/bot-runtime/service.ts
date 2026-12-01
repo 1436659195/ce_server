@@ -74,6 +74,10 @@ interface Options {
   /** 「继续」来时任务还在停止过程中：等它停下的最长时间，默认一分钟。 */
   resumeIntentMs?: number
   tickMs?: number
+  /** 停止工单时等待 Worker 收尾的上限；超时即封存并释放槽位。 */
+  stopWaitMs?: number
+  /** 阻塞提问后等模型自行结束本轮的宽限；超时由宿主强制中断。 */
+  turnGraceMs?: number
   /** Worker 不阻塞的提问没人答：主人安静满这段时间才再提，默认 20 分钟。 */
   followupQuietMs?: number
   /** 前台一轮最长思考时间；真实模型在复杂派工上要二三十秒，写超长被驳回重写还要再加一轮，默认一分半。 */
@@ -114,6 +118,8 @@ export const WORKER_SLOTS_PER_BOT = 3
 interface ActiveWorker {
   run: RuntimeRun; bot: RuntimeBot; client: RuntimeClient; turn?: CodexActiveTurn; writable: boolean; stopping: boolean
   grants: Map<string, { close(): void }>; tools: number; closing?: Promise<void>; halt: AbortController; budgetTimer?: ReturnType<typeof setTimeout>
+  /** 阻塞提问后给模型自行结束本轮的宽限；到点仍未结束就强制中断，保证槽位一定释放。 */
+  turnGrace?: ReturnType<typeof setTimeout>
 }
 export interface RuntimeControl { action: 'stop' | 'answer' | 'correct' | 'resume' | 'approve_directory' | 'reconcile' | 'retry_input'; taskId?: string; expectedRevision?: number; requestId: string; inputId?: string; text?: string; questionId?: string; operationId?: string; confirmedStopped?: boolean }
 const opForTool: Record<string, BotOperation> = { list_files: 'read', read_file: 'read', export_file: 'read', create_file: 'create', edit_file: 'edit', delete_file: 'delete', run_command: 'execute' }
@@ -1503,7 +1509,7 @@ export class BotRuntimeService {
     if (addition) {
       const active = this.active.get(addition.taskId)
       if (d.action === 'answer' && active?.run.taskId === addition.taskId && !active.stopping && active.run.state !== 'draining') {
-        active.writable = true; this.store.updateTask(addition.taskId, { state: 'running' })
+        clearTimeout(active.turnGrace); active.writable = true; this.store.updateTask(addition.taskId, { state: 'running' })
       }
       if (d.action !== 'revise') void this.deliver(addition)
     }
@@ -1624,6 +1630,14 @@ export class BotRuntimeService {
     return runIds.size + orphaned.size
   }
   private closeWorkerClient(worker: ActiveWorker): Promise<void> { return worker.closing ??= Promise.resolve().then(() => worker.client.close()) }
+  /** 有上限的收尾等待:永不结束的等待会让停止流程自己挂死,所以必须能超时返回。
+   *  区分"失败"和"超时"—— 关闭失败意味着退出未确认,不能当成成功放过。 */
+  private async bounded(promise: Promise<unknown> | undefined, ms = this.opts.stopWaitMs ?? 20_000): Promise<'done' | 'failed' | 'timeout'> {
+    if (!promise) return 'done'
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), ms); timer.unref?.() })
+    try { return await Promise.race([promise.then(() => 'done' as const, () => 'failed' as const), timeout]) } finally { clearTimeout(timer) }
+  }
   private queuedTasks(botId: string): RuntimeTask[] {
     return this.store.tasks(botId).filter(t => t.state === 'queued')
       .sort((a, b) => (a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt))
@@ -1738,7 +1752,7 @@ export class BotRuntimeService {
         })
       }
     } finally {
-      worker.writable = false; run.state = 'draining'; run.updatedAt = Date.now(); this.store.saveRun(run); clearTimeout(worker.budgetTimer)
+      worker.writable = false; run.state = 'draining'; run.updatedAt = Date.now(); this.store.saveRun(run); clearTimeout(worker.budgetTimer); clearTimeout(worker.turnGrace)
       for (const grant of worker.grants.values()) grant.close()
       const cleanup = await Promise.allSettled([this.closeRemoteRun(run.id), this.closeWorkerClient(worker)])
       await Promise.allSettled(this.store.operations(run.taskId).map(o => this.executing.get(o.id)).filter((p): p is Promise<void> => !!p))
@@ -1912,7 +1926,21 @@ export class BotRuntimeService {
         if (blocking) this.store.updateTask(task.id, { state: 'waiting_user', question })
         else this.store.updateTask(task.id, { followup: { questionId: question.id, text, askedAt: Date.now(), askCount: 1 } })
       })
-      if (blocking) { worker.writable = false; void this.flush(task.botId); return { questionId: question.id, instruction: '请立即结束本轮，等待 owner 回答' } }
+      if (blocking) {
+        worker.writable = false
+        // 只回一句 instruction 不足以让出执行权:模型可能不停(例如卡在已断的远程通道上),
+        // 轮次不结束槽位就永远不释放 —— 线上实测一个工单因此占槽 5.5 小时直到进程重启。
+        // 但也不能立刻中断:主人若马上回答,同一 Worker 可免于重建会话直接续做。
+        // 所以给一段宽限,到点仍未结束才由宿主强制中断。
+        const turn = worker.turn
+        if (turn) {
+          clearTimeout(worker.turnGrace)
+          worker.turnGrace = setTimeout(() => { if (this.active.get(task.id) === worker && worker.turn === turn && !worker.writable) void worker.client.interrupt(turn.threadId, turn.turnId).catch(() => undefined) }, this.opts.turnGraceMs ?? 30_000)
+          worker.turnGrace.unref?.()
+        }
+        void this.flush(task.botId)
+        return { questionId: question.id, instruction: '请立即结束本轮，等待 owner 回答' }
+      }
       void this.flush(task.botId); return { questionId: question.id, instruction: '问题已交前台提出；继续当前工作，不要结束本轮，也不要重复提问' }
     }
     if (call.tool === 'work_publish_artifact') return this.publishArtifact(task, args)
@@ -2055,7 +2083,7 @@ export class BotRuntimeService {
     this.store.saveOperation({ ...op, state: allow ? 'approved' : 'failed', ...(allow ? {} : { error: 'owner 拒绝本次操作，未执行' }) })
     const worker = this.active.get(task.id)
     if (worker && worker.run.taskId === task.id && !worker.stopping && worker.run.state !== 'draining') {
-      worker.writable = true; this.store.updateTask(task.id, { state: 'running', question: undefined })
+      clearTimeout(worker.turnGrace); worker.writable = true; this.store.updateTask(task.id, { state: 'running', question: undefined })
       if (allow) this.executeOperation(worker, op.id)
       if (worker.turn) void worker.client.steer(worker.turn.threadId, worker.turn.turnId, JSON.stringify({ operationId, approved: allow, instruction: '操作审批已更新，请查询实际结果再继续' })).catch(() => undefined)
     } else { this.store.updateTask(task.id, { state: 'queued', question: undefined }); void this.pump(bot.botId) }
@@ -2262,15 +2290,21 @@ export class BotRuntimeService {
       worker.stopping = true; worker.writable = false
       for (const grant of worker.grants.values()) grant.close()
       if (worker.turn) await worker.client.interrupt(worker.turn.threadId, worker.turn.turnId).catch(() => undefined)
-      try { await this.closeWorkerClient(worker) }
-      catch {
+      // 收尾等待必须有上限。Worker 卡在已断的远程通道上时,close 和 workerJobs 都可能永不结束,
+      // 那样 stopTask 自己也挂住:任务停在 stopping、槽位被占,直到进程重启,且不留任何错误痕迹。
+      // 超时或关闭失败都强制封存并释放槽位,把"未确认"如实交给 owner 核对。
+      const sealed = async (error: string): Promise<void> => {
         worker.run.state = 'unknown'; worker.run.updatedAt = Date.now(); this.store.saveRun(worker.run)
-        this.store.updateTask(taskId, { state: 'recovering', error: '旧执行未确认退出，请先核对；未释放执行槽。' })
         worker.halt.abort() // Seal the lost client; its late replies cannot update a replacement run.
-        await this.workerJobs.get(taskId)
-        return
+        // 仍要等 Worker 的 finally 把操作状态收敛,但同样有上限;超时则强制释放,不让停止流程挂死。
+        await this.bounded(this.workerJobs.get(taskId))
+        if (this.active.get(taskId) === worker) this.active.delete(taskId)
+        this.store.updateTask(taskId, { state: 'recovering', error })
+        void this.pump(botId)
       }
-      await this.workerJobs.get(taskId)
+      const closed = await this.bounded(this.closeWorkerClient(worker))
+      if (closed !== 'done') { await sealed(closed === 'timeout' ? 'Worker 关闭超时，已停止等待；旧执行是否仍在运行需要你核对后才能继续。' : '旧执行未确认退出；请核对旧执行与项目结果后继续。'); return }
+      if (await this.bounded(this.workerJobs.get(taskId)) !== 'done') { await sealed('Worker 收尾超时，已停止等待；旧执行是否仍在运行需要你核对后才能继续。'); return }
       if (this.store.runs(botId).some(r => r.taskId === taskId && r.state !== 'exited')) return
     }
     this.store.updateTask(taskId, { state: 'stopped', error: reason })

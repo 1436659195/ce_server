@@ -13,7 +13,7 @@ const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const clean of cleanups.splice(0)) await clean() })
 const until = async (f: () => boolean) => { for (let i = 0; i < 150 && !f(); i++) await Bun.sleep(5); expect(f()).toBe(true) }
 function gate() { let release!: () => void; const promise = new Promise<void>(r => { release = r }); return { release, promise } }
-function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boolean; interrupted?: number; routerDecision?: Record<string, unknown> } = {}) {
+function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boolean; closeHangs?: boolean; interrupted?: number; routerDecision?: Record<string, unknown> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-three-slots-'))
   let store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
   const bot: RuntimeBot = { botId: 'b', name: 'test', groupId: 'g', ownerPhoneId: 'owner', sourceCwd: dir, directory: dir, platform: 'codex', workerAccessMode: 'full-access', commandSandbox: false, policyRevision: 1, computers: [{id:'remote',label:'test remote',directory:'/work',directoryAbs:'/work'}], permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'allow', execute: 'allow', commanders: 'members', allowedPhoneIds: [] } }
@@ -26,11 +26,12 @@ function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boo
     }
     store.close();store=new BotRuntimeStore(join(dir,'runtime.sqlite'))
   }
+  const closeGate = gate()
   const bots = new Map([[bot.botId, bot]])
   const workers = new Map<string, { call: RuntimeClientOptions['onToolCall']; done: (t: CodexTurn) => void; thread: string; method: string; closes: number; closeGate?: ReturnType<typeof gate> }>()
   let next = 0, seq = 0
   const routerPayloads: any[] = []
-  const service = new BotRuntimeService({ store, rootDir: dir, getBot: id => { const found = bots.get(id); if(!found) throw new Error('missing bot'); return found }, tickMs: 100000, routerQuietMs: 0, sendReply: async () => {}, checkAccess: async () => ({ directory: bot.directory, permissions: bot.permissions, revision: bot.policyRevision }), openTools: () => ({ call: async () => '', close() {} }),
+  const service = new BotRuntimeService({ store, rootDir: dir, getBot: id => { const found = bots.get(id); if(!found) throw new Error('missing bot'); return found }, tickMs: 100000, routerQuietMs: 0, stopWaitMs: 200, turnGraceMs: 200, sendReply: async () => {}, checkAccess: async () => ({ directory: bot.directory, permissions: bot.permissions, revision: bot.policyRevision }), openTools: () => ({ call: async () => '', close() {} }),
     remoteTicket: () => ({grantId:'remote',key:'test-only',peerId:'peer',relayUrl:'ws://test',sid:'sid',cliPub:'pub',token:'token'}),
     createClient: (role, opts) => {
       if (role === 'router' && options.routerDecision) return { ...silentMemoryClient(), startTurn: async (threadId, text) => {
@@ -46,7 +47,7 @@ function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boo
       return { initialize: async () => {}, startThread: async () => { method = 'new'; return thread = `thread-${n}` }, resumeThread: async id => { method = 'inherited'; return thread = id },
         startTurn: async (_id, payload) => { const parsed=JSON.parse(payload); const task=parsed.task as RuntimeTask; taskId = task.id; payloads.set(taskId,parsed); let done!: (t: CodexTurn) => void; const promise = new Promise<CodexTurn>(r => { done = r }); workers.set(taskId, { call: opts.onToolCall, done, thread, method, closes: 0 }); return { threadId: thread, turnId: `turn-${n}`, done: promise } },
         steer: async (_thread, _turn, text) => { deliveries.push({ taskId, text }); return `turn-${n}` }, interrupt: async () => { if (options.closeFailureBeforeDone) return; workers.get(taskId)?.done({ id: '', status: 'interrupted' }) },
-        close: async () => { if(options.closeFailure && options.closeFailureBeforeDone) throw new Error('exit unconfirmed'); const w = workers.get(taskId); if (w) { w.closes++; w.done({ id: '', status: 'interrupted' }); await w.closeGate?.promise }; if (options.closeFailure) throw new Error('exit unconfirmed') },
+        close: async () => { if (options.closeHangs) await closeGate.promise; if(options.closeFailure && options.closeFailureBeforeDone) throw new Error('exit unconfirmed'); const w = workers.get(taskId); if (w) { w.closes++; w.done({ id: '', status: 'interrupted' }); await w.closeGate?.promise }; if (options.closeFailure) throw new Error('exit unconfirmed') },
       }
     },
   })
@@ -56,7 +57,7 @@ function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boo
   const addBot = (id: string, child = false) => { const directory=child?join(dir,id):dir;mkdirSync(directory,{recursive:true});const other={...bot,botId:id,groupId:`g-${id}`,directory,sourceCwd:directory};bots.set(id,other);store.saveSettings({botId:id,mode:'router-worker',revision:1,profile:'',model:''});return ()=>enqueueFor(other) }
   const pump = () => (service as any).pump('b') as Promise<void>
   const finish = async (task: RuntimeTask) => { const w = workers.get(task.id)!; await w.call({ threadId: w.thread, turnId: '', callId: 'finish', tool: 'work_finish', arguments: { revision: task.revision, text: 'done', artifactIds: [], checks: ['verified'] } }); w.done({ id: '', status: 'completed' }) }
-  cleanups.push(async () => { for (const w of workers.values()) { w.closeGate?.release(); w.done({id:'cleanup',status:'interrupted'}) }; options.closeFailure = false; await service.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
+  cleanups.push(async () => { closeGate.release(); for (const w of workers.values()) { w.closeGate?.release(); w.done({id:'cleanup',status:'interrupted'}) }; options.closeFailure = false; await service.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
   return { store, service, workers, enqueue, pump, finish, deliveries, bot, addBot, payloads, routerPayloads, setCloseFailure: (value:boolean)=>{options.closeFailure=value} }
 }
 
@@ -373,4 +374,32 @@ test('a failure while stopping a Bot never leaves it permanently silent',async()
  // 关键断言:数字人还能把话说出去,没有因为停止失败而永久失声。
  await until(()=>f2.store.replies('b').some(r=>r.author==='router'&&r.state==='sent'))
  expect(f2.store.replies('b').filter(r=>r.author==='router').every(r=>r.state==='sent')).toBe(true)
+})
+
+test('a blocking question frees the slot even when the Worker ignores the instruction to end its turn',async()=>{
+ // 线上真实故障:work_ask_user 只回一句 instruction 让模型自己停。模型不停(例如卡在已断的
+ // 远程通道上),轮次永不结束,槽位被占 5.5 小时,直到进程重启。
+ const f=fixture({}); const [a,,,d]=Array.from({length:4},()=>f.enqueue());await f.pump();await until(()=>f.workers.size===3)
+ const w=f.workers.get(a.id)!
+ await w.call({threadId:w.thread,turnId:'',callId:'ask',tool:'work_ask_user',arguments:{text:'Which result?',blocks:true}})
+ // 不调 w.done():模拟模型不理会"请立即结束本轮"。
+ await until(()=>f.store.task(a.id)?.state==='waiting_user')
+ await until(()=>f.workers.has(d.id))
+ expect(f.workers.has(d.id)).toBe(true)
+})
+
+test('stop always returns and frees the slot even when the runtime client never finishes closing',async()=>{
+ // 线上真实故障:Worker 卡在已断的远程通道上,30 分钟预算触发 stopTask,但它在
+ // await workerJobs 处无限等待 —— 任务停在 stopping、槽位被占 5.5 小时直到进程重启,
+ // 且 settings.error 没有留下任何痕迹(因为 stopTask 根本没返回)。
+ const f=fixture({closeHangs:true}); const a=f.enqueue();await f.pump();await until(()=>f.workers.has(a.id))
+ expect((f.service as any).workerScheduling('b').occupied).toBe(1)
+ const stopping=(f.service as any).stopTask('b',a.id,'活动时间预算已用尽')
+ const settled=await Promise.race([stopping.then(()=>'settled'),Bun.sleep(1500).then(()=>'hung')])
+ expect(settled).toBe('settled')
+ // 槽位按设计仍被 unknown 执行占用(它可能真的还在跑),但现在是一个可见、可核对的状态,
+ // 而不是无声地卡在 stopping 直到进程重启。
+ expect(f.store.task(a.id)?.state).toBe('recovering')
+ expect(f.store.task(a.id)?.error).toContain('已停止等待')
+ expect(f.store.runs('b').find(r=>r.taskId===a.id)?.state).toBe('unknown')
 })
