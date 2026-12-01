@@ -1091,7 +1091,8 @@ export class ChatHub {
     const group = rec.groups[gid], bot = rec.bot
     if (!group || !bot?.id || !bot.policy || !this.runtime || gid === bot.dmGroupId) return
     const meta = group.meta, mine = group.botMembers?.find(m => m.memberId === group.memberId)
-    if (meta?.protocol !== 2 || !mine || mine.botId !== bot.id || mine.machineId !== this.opts.cid || mine.ownerPhoneId !== bot.policy.ownerPhoneId || meta.createdBy !== bot.policy.ownerPhoneId) throw new Error('新版群身份或主人不匹配')
+    if (meta?.protocol !== 2) throw new Error('旧协议群不支持数字人群聊，请使用新版 APP 新建群；成员显示已加入不代表数字人已启用')
+    if (!mine || mine.botId !== bot.id || mine.machineId !== this.opts.cid || mine.ownerPhoneId !== bot.policy.ownerPhoneId || meta.createdBy !== bot.policy.ownerPhoneId) throw new Error('新版群身份或主人不匹配')
     const key = this.keyOf(gid)
     const incomplete = group.historyIncomplete === true || meta.keyRotationRequired === true
     let rolesReady = true
@@ -1475,6 +1476,7 @@ export class ChatHub {
     const operation = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => this.addAgentInner(p, actorPhoneId))
     this.addAgentPending.set(p.name, operation)
     try { return await operation }
+    catch (error) { return { ok: false, error: (error as Error).message } }
     finally { if (this.addAgentPending.get(p.name) === operation) this.addAgentPending.delete(p.name) }
   }
 

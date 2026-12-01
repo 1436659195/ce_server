@@ -148,3 +148,51 @@ test('approved selected shared file reads actual bytes and revocation blocks nex
  await (f.service as any).sweepSharedDeliveries();expect(f.store.conversations.messageRecord('b','g:20')?.revoked).not.toBe(true)
  offline=false;await (f.service as any).sweepSharedDeliveries();expect(revocations).toEqual([20]);expect(f.store.conversations.messageRecord('b','g:20')?.revoked).toBe(true)
 })
+
+test('router permanent conversation failure yields to timers and backs off without losing pending input', async () => {
+ const f=setup(), service=f.service as any
+ const m=f.store.receive({botId:'b',groupId:'g',seq:99,senderId:'owner',memberId:'om',text:'pending',createdAt:1,conversationEpoch:1})
+ let attempts=0
+ service.drainRouter=async()=>{attempts++;throw new Error('新版群身份或主人不匹配')}
+ await service.route('b')
+ await Bun.sleep(25)
+ expect(attempts).toBe(1)
+ expect(f.store.inbox(m.id)?.state).toBe('pending')
+ expect(service.routeTimers.has('b')).toBe(true)
+})
+test('router opens circuit after three permanent failures, repaired conversation re-enables it', async () => {
+ const f=setup(), s=f.service as any
+ f.store.receive({botId:'b',groupId:'g',seq:98,senderId:'owner',memberId:'om',text:'pending',createdAt:1,conversationEpoch:1})
+ let attempts=0;s.drainRouter=async()=>{attempts++;throw Error('permanent')}
+ for(let i=0;i<6;i++)await s.route('b')
+ expect(attempts).toBe(3)
+ f.service.registerConversation('b',{id:'g',botId:'b',kind:'group',name:'产品群',ownerPhoneId:'owner',epoch:2,revision:1,active:true,fromSeq:0,roles:[]})
+ await s.route('b');expect(attempts).toBe(4)
+})
+test('dissolved group pending input is closed without model execution and private chat stays responsive', async () => {
+ const f=setup(); const m=f.store.receive({botId:'b',groupId:'g',seq:96,senderId:'owner',memberId:'om',text:'旧任务',createdAt:1,conversationEpoch:1})
+ f.service.registerConversation('b',{id:'g',botId:'b',kind:'group',name:'产品群',ownerPhoneId:'owner',epoch:1,revision:1,active:false,fromSeq:0,roles:[]})
+ await (f.service as any).route('b');expect(f.store.inbox(m.id)?.state).toBe('routed');expect(f.prompts).toHaveLength(0)
+ const dm=f.send('dm',97,'收到吗');await until(()=>f.store.inbox(dm.id)?.state==='routed');expect(f.prompts).toHaveLength(1)
+})
+test('orphaned legacy group cannot block valid private inputs or reach a model', async () => {
+ const f=setup();const old=f.store.receive({botId:'b',groupId:'legacy',seq:95,senderId:'owner',memberId:'om',text:'旧群',createdAt:1})
+ const dm=f.store.receive({botId:'b',groupId:'dm',seq:94,senderId:'owner',memberId:'om',text:'私聊',createdAt:1})
+ await (f.service as any).route('b');await until(()=>f.store.inbox(dm.id)?.state==='routed')
+ expect(f.store.inbox(old.id)?.state).toBe('routed');expect(f.prompts).toHaveLength(1);expect(f.prompts[0].trusted.groupId).toBe('dm')
+})
+test('permanent router failure leaves isolated HTTP control responsive', async () => {
+ const f=setup(),s=f.service as any;let attempts=0
+ f.store.receive({botId:'b',groupId:'g',seq:93,senderId:'owner',memberId:'om',text:'pending',createdAt:1,conversationEpoch:1})
+ s.drainRouter=async()=>{attempts++;throw Error('新版群身份或主人不匹配')}
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response('ready')})
+ try {await s.route('b');const start=performance.now();expect(await (await fetch(`http://127.0.0.1:${server.port}/control`)).text()).toBe('ready');expect(performance.now()-start).toBeLessThan(1000);expect(attempts).toBe(1)} finally {server.stop(true)}
+})
+test('owner saving runtime settings explicitly recovers the circuit after a transient fault is repaired', async () => {
+ const f=setup(),s=f.service as any,original=s.drainRouter.bind(s)
+ const m=f.store.receive({botId:'b',groupId:'g',seq:92,senderId:'owner',memberId:'om',text:'pending',createdAt:1,conversationEpoch:1})
+ s.drainRouter=async()=>{throw Error('temporary database fault')};for(let i=0;i<3;i++)await s.route('b')
+ s.drainRouter=original
+ await f.service.configure('b','owner',1,{profile:'恢复运行'})
+ await until(()=>f.store.inbox(m.id)?.state==='routed')
+})

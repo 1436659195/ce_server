@@ -335,33 +335,45 @@ export class ConversationStore {
         this.source(value);
         return value;
     }
-    private currentSource(botId: string, id: string, version: number, visited = new Set<string>()): boolean {
-        const key = `${botId}:${id}`, p = this.policy(botId, id);
-        if (visited.has(key) || visited.size > 64 || this.purged(botId) || !p?.valid || p.version !== version)
-            return false;
-        if (p.conversationId) {
-            const c = this.get(botId, p.conversationId);
-            if (!c?.active || c.epoch !== p.epoch)
-                return false;
-        }
-        const path = new Set(visited).add(key);
-        return [...p.dependencies, ...(p.invalidationRefs ?? [])].every(ref => this.currentSource(ref.botId ?? botId, ref.id, ref.version, path));
-    }
+    /** One synchronous permission decision owns its caches. Never reuse them across
+     * requests: revocation, membership and source versions must be re-read. */
     canUse(botId: string, id: string, audience: string, visited = new Set<string>()): boolean {
-        if (visited.has(`${botId}:${id}`) || visited.size > 64 || this.purged(botId))
-            return false;
-        const p = this.policy(botId, id);
-        if (!p?.valid || !p.audiences.includes(audience))
-            return false;
-        if (p.conversationId) {
-            const c = this.get(botId, p.conversationId);
-            if (!c?.active || c.epoch !== p.epoch)
-                return false;
-        }
-        const path = new Set(visited).add(`${botId}:${id}`);
-        if (p.invalidationRefs?.some(ref => !this.currentSource(ref.botId ?? botId, ref.id, ref.version, path)))
-            return false;
-        return p.dependencies.every(d => this.policy(d.botId ?? botId, d.id)?.version === d.version && this.canUse(d.botId ?? botId, d.id, audience, path));
+        const policies = new Map<string, SourcePolicy | undefined>();
+        const conversations = new Map<string, RuntimeConversation | undefined>();
+        const memo = new Map<string, boolean>();
+        const path = new Set(visited);
+        let checks = 0;
+        const policy = (bot: string, source: string) => {
+            const key = JSON.stringify([bot, source]);
+            if (!policies.has(key)) policies.set(key, this.policy(bot, source));
+            return policies.get(key);
+        };
+        const check = (bot: string, source: string, expectedVersion?: number, currentOnly = false): boolean => {
+            // Bound total work as well as depth, and fail closed for cycles/oversized graphs.
+            if (++checks > 16384 || path.size > 64 || path.has(`${bot}:${source}`) || this.purged(bot)) return false;
+            const p = policy(bot, source);
+            if (!p?.valid || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !p.audiences.includes(audience)) return false;
+            // Depth is part of the key so a shallow successful result cannot bypass
+            // the historical depth limit when reached through a longer branch.
+            const cacheKey = JSON.stringify([bot, source, p.version, currentOnly, path.size]);
+            if (memo.has(cacheKey)) return memo.get(cacheKey)!;
+            if (p.conversationId) {
+                const key = JSON.stringify([bot, p.conversationId]);
+                if (!conversations.has(key)) conversations.set(key, this.get(bot, p.conversationId));
+                const c = conversations.get(key);
+                if (!c?.active || c.epoch !== p.epoch) return false;
+            }
+            const key = `${bot}:${source}`;
+            path.add(key);
+            let allowed: boolean;
+            try {
+                allowed = (p.invalidationRefs ?? []).every(ref => check(ref.botId ?? bot, ref.id, ref.version, true)) &&
+                    p.dependencies.every(ref => check(ref.botId ?? bot, ref.id, ref.version, currentOnly));
+            } finally { path.delete(key); }
+            memo.set(cacheKey, allowed);
+            return allowed;
+        };
+        return check(botId, id);
     }
     purge(botId: string): void {
         for (const row of this.db.query('SELECT id,body FROM conversation_snapshots').all() as {

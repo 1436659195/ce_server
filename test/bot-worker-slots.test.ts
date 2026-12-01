@@ -191,9 +191,11 @@ test('closing an absent local channel cannot clear an unknown remote claim',asyn
 })
 
 
-for(const child of [false,true])test(`cross-Bot ${child?'parent-child':'same'} directory remains excluded`,async()=>{
- const f=fixture();const enqueueOther=f.addBot('other',child);const a=f.enqueue(),b=enqueueOther();await f.pump();await until(()=>f.workers.has(a.id));await(f.service as any).pump('other');expect(f.workers.has(b.id)).toBe(false)
- await f.finish(a);await until(()=>f.workers.has(b.id))
+for(const child of [false,true])test(`cross-Bot ${child?'parent-child':'same'} directory no longer blocks concurrent work`,async()=>{
+ // 目录不参与互斥:多 Worker 同改一个目录交给 agent 自己发现冲突,锁目录会把无辜工单一起冻住。
+ const f=fixture();const enqueueOther=f.addBot('other',child);const a=f.enqueue(),b=enqueueOther();await f.pump();await until(()=>f.workers.has(a.id));await(f.service as any).pump('other')
+ await until(()=>f.workers.has(b.id))
+ expect(f.store.task(b.id)?.state).toBe('running');expect(f.store.task(b.id)?.error).toBeUndefined()
 })
 
 test('dynamic edits are registered only when discovered; simultaneous overlapping claims have one winner',async()=>{
@@ -324,4 +326,31 @@ test('DM and two group conversations overlap in the same three slots and refill 
  expect(f.store.task(tasks[3]!.id)?.state).toBe('queued')
  await f.finish(tasks[0]!);await until(()=>f.workers.has(tasks[3]!.id))
  expect(f.store.runs('b').filter(run=>run.state!=='exited')).toHaveLength(3)
+})
+
+test('another Bot\'s unconfirmed execution in a subdirectory no longer freezes this Bot',async()=>{
+ // 线上原症状:另一个数字人在子目录留下未确认执行,本 Bot 在父目录的工单永远排队中。
+ // 目录锁已删除 —— 未确认执行只影响它自己的工单,不再跨目录连坐。
+ const f=fixture();const enqueueOther=f.addBot('other',true);const stuck=enqueueOther()
+ f.store.updateTask(stuck.id,{state:'recovering',latestRunId:'stuck-run'})
+ f.store.saveRun({id:'stuck-run',botId:'other',taskId:stuck.id,state:'unknown',createdAt:1,updatedAt:1})
+ const queued=f.enqueue();await f.pump()
+ await until(()=>f.workers.has(queued.id))
+ expect(f.store.task(queued.id)?.state).toBe('running');expect(f.store.task(queued.id)?.error).toBeUndefined()
+ expect(f.store.task(stuck.id)?.state).toBe('recovering')
+ expect((f.service as any).workerScheduling('b')).toMatchObject({occupied:1,available:2,queuedCount:0,blockedCount:0})
+})
+
+test('a queued task blocked by its own Case or Session explains the wait',async()=>{
+ const f=fixture();const a=f.enqueue(),b=f.enqueue(a.caseId);await f.pump();await until(()=>f.workers.has(a.id))
+ expect(f.workers.has(b.id)).toBe(false)
+ expect(f.store.task(b.id)?.error).toContain('卷宗')
+ expect((f.service as any).workerScheduling('b')).toMatchObject({occupied:1,available:2,queuedCount:1,blockedCount:1})
+})
+
+test('an unchanged block reason is not rewritten on every scheduler tick',async()=>{
+ const f=fixture();const a=f.enqueue(),b=f.enqueue(a.caseId);await f.pump();await until(()=>f.workers.has(a.id))
+ const first=f.store.task(b.id)!
+ await f.pump();await f.pump()
+ expect(f.store.task(b.id)!.updatedAt).toBe(first.updatedAt)
 })

@@ -111,6 +111,7 @@ type Ctx = { role: 'cli' | 'phone' | 'guest'; phoneId?: string; cid?: string }
 
 export class GroupRegistry {
   private groups = new Map<string, GroupStore>()
+  private dissolved = new Map<string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }>()
   /** 群 → 在线成员连接(任何 op 触达即挂上;断开即摘除;离线靠 sync 补)。 */
   private fanout = new Map<string, Set<GroupWS>>()
   /** 连接 → 它代表的成员键([groupId, memberId]):断开时反查清理 + 群钥槽定向转发。 */
@@ -130,8 +131,9 @@ export class GroupRegistry {
     try {
       const raw = this.ctx.loadState()
       if (!raw) return
-      const o = JSON.parse(raw) as { v?: number; groups?: Array<{ id: string } & Record<string, unknown>> }
+      const o = JSON.parse(raw) as { dissolved?: Array<[string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }]>; v?: number; groups?: Array<{ id: string } & Record<string, unknown>> }
       if (o.v !== 1 || !Array.isArray(o.groups)) return
+      this.dissolved = new Map(o.dissolved ?? [])
       for (const s of o.groups) {
         if (!s?.id) continue
         const hire = s.hire as { code: string; createdAt: number } | undefined
@@ -172,7 +174,7 @@ export class GroupRegistry {
         hire: g.hire,
         agentCodes: g.agentCodes,
       }))
-      this.ctx.saveState(JSON.stringify({ v: 1, groups }))
+      this.ctx.saveState(JSON.stringify({ v: 1, groups, dissolved: [...this.dissolved] }))
       return true
     } catch {
       /* 本次内存仍有效；需要持久化确认的操作据 false 返回可重试错误。 */
@@ -224,6 +226,17 @@ export class GroupRegistry {
     const fn = (this.ops as Record<string, (src: GroupWS, id: Ctx, env: GroupEnvelope) => void>)[env.op]
     if (!fn) {
       this.reply(src, err('no_group', `未知 op=${env.op}`), env.reqId)
+      return true
+    }
+    const closed = env.groupId && this.dissolved.get(env.groupId)
+    if (closed) {
+      const owner = id.role === 'phone' && id.phoneId === closed.ownerPhoneId
+      const participant = owner || id.role === 'phone' && closed.phoneIds.includes(id.phoneId ?? '') || id.role === 'cli' && closed.machineIds.includes(id.cid ?? '')
+      if (env.op === 'group-dissolve' && owner) this.reply(src, { reqId: env.reqId ?? '', ok: true }, env.reqId)
+      else {
+        if (participant) this.send(src, { op: 'group-meta', groupId: env.groupId, payload: { event: 'dissolved', groupId: env.groupId! } satisfies GroupMetaEvent })
+        this.reply(src, err(participant ? 'group_dissolved' : 'no_group', participant ? '群已解散，不能继续发送或执行任务' : '群不存在'), env.reqId)
+      }
       return true
     }
     fn.call(this, src, id, env)
@@ -604,16 +617,14 @@ export class GroupRegistry {
         this.reply(src, err('not_member', '只有群主能解散'), env.reqId)
         return
       }
-      if (this.unified(g)) {
-        this.groups.delete(env.groupId!)
-        if (!this.save()) { this.groups.set(env.groupId!, g); this.reply(src, err('storage_error', '解散状态保存失败'), env.reqId); return }
-        this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'dissolved', groupId: env.groupId! } satisfies GroupMetaEvent })
-        for (const member of g.members.values()) this.unbindMember(env.groupId!, member.memberId)
-      } else {
-        this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'dissolved', groupId: env.groupId! } satisfies GroupMetaEvent })
-        this.groups.delete(env.groupId!)
-        this.save()
+      this.dissolved.set(env.groupId!, { ownerPhoneId: g.ownerPhoneId, machineIds: [...new Set([...g.members.values()].flatMap(m => m.machineId ? [m.machineId] : []))], phoneIds: [...new Set([...g.members.values()].flatMap(m => m.phoneId ? [m.phoneId] : []))] })
+      this.groups.delete(env.groupId!)
+      if (!this.save()) {
+        this.groups.set(env.groupId!, g); this.dissolved.delete(env.groupId!)
+        this.reply(src, err('storage_error', '解散状态保存失败，请重试'), env.reqId); return
       }
+      this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'dissolved', groupId: env.groupId! } satisfies GroupMetaEvent })
+      for (const member of g.members.values()) this.unbindMember(env.groupId!, member.memberId)
       this.fanout.delete(env.groupId!)
       this.reply(src, { reqId: env.reqId ?? '', ok: true })
     },

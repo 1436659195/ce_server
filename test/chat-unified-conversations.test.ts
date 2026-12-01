@@ -74,3 +74,19 @@ test('membership epoch change retains stale input for explicit recovery instead 
     expect(rec.groups.group.botQueue).toHaveLength(1)
   } finally { f.cleanup() }
 })
+
+test('入群身份验证异常返回明确失败，不拒绝Promise导致手机RPC超时', async () => {
+  const f = fixture()
+  try {
+    f.hub.addAgentInner = async () => { throw new Error('新版群身份或主人不匹配') }
+    expect(await f.hub.addAgent({ code: 'invite', name: 'A' }, 'owner')).toEqual({ ok: false, error: '新版群身份或主人不匹配' })
+  } finally { f.cleanup() }
+})
+
+test('旧群明确提示需要新版群，不将协议缺失混报为身份错误', () => {
+  const f = fixture()
+  try {
+    expect(() => f.hub.captureBotMembers(f.hub.state.agents.A, 'group', { ...f.snapshot, meta: { name: '旧测试群', createdBy: 'owner' } })).toThrow('旧协议群不支持数字人群聊，请使用新版 APP 新建群；成员显示已加入不代表数字人已启用')
+    expect(f.registered).toHaveLength(0)
+  } finally { f.cleanup() }
+})

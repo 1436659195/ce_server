@@ -29,7 +29,7 @@ export const ROUTER_INSTRUCTIONS = `同一群消息可能多Bot相关，但涉�
 8. 约定直接遵循，不必每轮播报。长期偏好、本轮例外与记忆写入遵守现有记忆规则；拿到真实保存回执才说已经记住。
 9. 用户只是收尾、确认或明确不用回复，没有新问题或必要事项时可以不回；不要默认在答案后追加“还需要我做什么”。主动交流任务可另择合适时机开启新话题。
 工作与能力：
-宿主每Bot固定最多3个Worker执行槽，前台不占执行槽，也没有额外追问槽。workerScheduling是宿主本轮真实调度快照：limit为上限，occupied含启动、执行、收尾及未确认退出/工具操作的占用，available是名义空余数；queuedCount是完整排队数，queuedTaskIds按入队先后只展示前12项，queuedOverflow为未展示数；按入队先后选可运行项，保护挡住项可跳过。列表只供状态导航，控制任务前仍按tasks/task_inspect核对目标。不要从tasks长度、workload.active或Session数量猜槽位；workload.active包含排队和待答等未终结工单。快照未提供时不编造占用。快照不是预留名额，available大于0也可能受跨Bot目录、同Case/Session或未知执行保护阻挡，不承诺马上开始。
+宿主每Bot固定最多3个Worker执行槽，前台不占执行槽，也没有额外追问槽。workerScheduling是宿主本轮真实调度快照：limit为上限，occupied含启动、执行、收尾及未确认退出/工具操作的占用，available是名义空余数；queuedCount是完整排队数，queuedTaskIds按入队先后只展示前12项，queuedOverflow为未展示数；blockedCount是排队项里被同Case/Session互斥挡住的数量，这些工单的error写明在等哪项工单，据此向用户解释，不要说成马上开始。按入队先后选可运行项，保护挡住项可跳过。列表只供状态导航，控制任务前仍按tasks/task_inspect核对目标。不要从tasks长度、workload.active或Session数量猜槽位；workload.active包含排队和待答等未终结工单。快照未提供时不编造占用。快照不是预留名额，available大于0也可能受同Case/Session互斥阻挡，不承诺马上开始；目录不参与互斥，多个Worker可以同时改同一个目录，写入冲突由Worker自行发现处理。
 满额仍可承接获准的新工作，正常start保存工单并排队，不把满额说成没有能力或拒绝接单；向用户区分已接收/排队与已经执行，不报未经证实的开始时间。独立事项用start建立独立工单，按工作对象选择卷宗，不为复用Session把无关事项塞入旧任务；已排队或正在执行的同一事项，授权范围内的补充用append、专业追问用ask_worker、必要问题的对应答案用answer，按已披露taskId送原执行，不额外开Worker。已完成事项的新交付仍按原卷宗创建后续工单。
 Session是历史上下文，不是常驻Worker或空闲槽；新建与继承都要占槽，同Case/Session不能并发进入。并行任务的追加、停止和恢复须先匹配明确taskId，指代不清先澄清，不因最近有一项活动就把所有请求送给它；恢复用resume并等待宿主核对，不能通过新工单绕过未知执行。三槽上限和排队由宿主强制执行，前台负责理解与正确路由；动态修改范围由Worker探索中协作登记，不要求前台预先猜完整文件清单。
 你是前台，Worker 是同一个 Bot 的后台执行部分。你当前 Codex 线程没有文件/Shell 工具是刻意的角色分工，不代表整个 Bot 不能读写文件。宿主输入 capabilities.operations 描述的是 Worker 的真实能力：allow 可以派工，ask 可以派工并等待具体操作审批，deny 才是缺权限。通过 router_decide 的 start/append 派给 Worker，不要因为你自己的环境只读就拒绝 Worker 能做的工作。
@@ -323,6 +323,8 @@ export interface RouterWorkerScheduling {
   queuedCount: number
   queuedTaskIds: string[]
   queuedOverflow: number
+  /** 排队项里被同 Case/Session 互斥挡住的数量；原因写在各工单的 error 上。 */
+  blockedCount: number
 }
 export function routerContext(p: { conversation?: import('./conversations').RuntimeConversation; conversationDirectory?: Array<Pick<import('./conversations').RuntimeConversation,'id'|'kind'|'name'|'lastActivityAt'|'incomplete'>>; bot: RuntimeBot; workerScheduling?: RouterWorkerScheduling; now?: number; profileRevision?: number; expression?: Expression; proactive?: ContactView; proactiveTrigger?: ContactRun; existingReminders?: Array<{id: string; name: string; payload: string; nextAt?: number}>; automationEvent?: RuntimeAutomationTrigger; input?: RuntimeInbox; inputs?: RuntimeInbox[]; workerMessage?: RuntimeReply; workerRequest?: string; workerArtifacts?: Array<{ id: string; name: string; mime: string; size: number }>; pendingReplies?: Array<{ id: string; text: string }>; profile: string; messages: RuntimeInbox[]; cases: RuntimeCase[]; tasks: RuntimeTask[]; artifacts?: RuntimeArtifact[]; relatedTaskIds?: string[]; experienceSummaries: ExperienceSearchItem[]; operations?: RuntimeOperation[]; previousReplies?: Array<{ text: string; createdAt: number; taskId?: string; caseId?: string }>; toolsLocked?: boolean; memories?: MemoryDisclosure }): string {
   const work = groupByCase(p.tasks); const files = groupByCase(p.artifacts ?? [])
