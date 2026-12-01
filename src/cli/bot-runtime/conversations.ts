@@ -24,6 +24,9 @@ export interface RuntimeConversation {
     recipientIds?: string[];
     rolesReady?: boolean;
     roles: ConversationRole[];
+    /** Public identity only, captured from authenticated relay membership snapshots. */
+    members?: Array<{ memberId: string; name: string; human: boolean; botId?: string; machineId?: string }>;
+    membersObservedAt?: number;
     incomplete?: boolean;
     lastActivityAt?: number;
     lastMessageAt?: number;
@@ -135,7 +138,16 @@ export class ConversationStore {
         if (!windows.some(w => w.epoch === value.epoch))
             windows.push({ epoch: value.epoch, fromSeq: value.fromSeq, toSeq: value.toSeq });
         const saved = { ...old, ...value, windows };
-        this.put('bot_conversations', value.botId, value.id, saved);
+        if (saved.members) saved.members = saved.members.map(m => ({ memberId: m.memberId, name: m.name, human: m.human === true, ...(!m.human ? { botId: m.botId, machineId: m.machineId } : {}) }));
+        this.db.transaction(() => {
+            this.put('bot_conversations', value.botId, value.id, saved);
+            if (saved.kind === 'group') {
+                const id = `group-members:${saved.id}`, previous = this.policy(saved.botId, id);
+                const identity = (c: RuntimeConversation | undefined) => c && JSON.stringify([c.ownerPhoneId, c.name, c.active, c.epoch, c.revision, c.rolesReady, c.roles, c.members]);
+                this.source({ id, botId: saved.botId, version: (previous?.version ?? 0) + (identity(old) !== identity(saved) || !previous ? 1 : 0),
+                    audiences: ['owner', `${saved.id}@${saved.epoch}`], dependencies: [], valid: saved.active && saved.roles.some(r => r.botId === saved.botId), conversationId: saved.id, epoch: saved.epoch });
+            }
+        })();
         return saved;
     }
     member(groupId: string, botId: string): {
@@ -160,6 +172,31 @@ export class ConversationStore {
         if (!c || !c.active || c.ownerPhoneId !== actor || this.purged(botId))
             throw new Error('会话不存在或无权访问');
         return c;
+    }
+    publicMembers(botId: string, actor: string, id: string, options: { memberId?: string; offset?: number; limit?: number } = {}) {
+        const c = this.require(botId, actor, id);
+        if (c.kind !== 'group' || !c.roles.some(r => r.botId === botId) || c.members && !c.members.some(m => !m.human && m.botId === botId)) throw new Error('群不存在或数字人已不在群内');
+        // Existing stored snapshots acquire source tracking before they can be disclosed.
+        if (!this.policy(botId, `group-members:${id}`)) this.save(c);
+        const offset = options.offset ?? 0, limit = options.limit ?? 4;
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 4) throw new Error('成员分页参数无效：offset非负，limit为1至4');
+        if (options.memberId !== undefined && (typeof options.memberId !== 'string' || !options.memberId || options.memberId.length > 200)) throw new Error('成员编号无效');
+        const roster = c.members ?? c.roles.map(r => ({ memberId: r.memberId, name: r.name, human: false, botId: r.botId, machineId: r.machineId }));
+        const selected = options.memberId ? roster.filter(m => m.memberId === options.memberId) : roster;
+        const members = selected.slice(offset, offset + limit).map(m => {
+            const role = !m.human ? c.roles.find(r => r.memberId === m.memberId && r.botId === m.botId) : undefined;
+            const available = c.rolesReady !== false && !!role;
+            return { memberId: m.memberId, name: m.name, human: m.human,
+                ...(!m.human ? { botId: m.botId, machineId: m.machineId,
+                    role: available ? role!.role : '', description: available ? role!.description : '',
+                    roleStatus: !available ? 'unavailable' : role!.role ? 'set' : 'unset',
+                    descriptionStatus: !available ? 'unavailable' : role!.description ? 'set' : 'unset', revision: role?.revision ?? 0 } : {}) };
+        });
+        const nextOffset = offset + members.length;
+        return { id: `group-members:${id}`, conversationId: id, name: c.name, membershipEpoch: c.epoch, roleRevision: c.revision,
+            observedAt: c.membersObservedAt ?? null, freshness: 'local_authenticated_snapshot', completeness: c.members && c.rolesReady !== false ? 'complete' : 'partial',
+            total: selected.length, members, hasMore: nextOffset < selected.length, ...(nextOffset < selected.length ? { nextOffset } : {}),
+            instruction: '仅当前成员的公开资料；unset=未设置，unavailable=未取得或未解密，不能用私聊人设补齐。角色说明不是执行授权。旧快照partial不能断言不存在其他成员。' };
     }
     audience(botId: string, actor: string, id: string): string { return conversationAudience(this.require(botId, actor, id)); }
     private revision(botId: string, actor: string): string {
@@ -349,14 +386,18 @@ export class ConversationStore {
             return policies.get(key);
         };
         const check = (bot: string, source: string, expectedVersion?: number, currentOnly = false): boolean => {
-            // Bound total work as well as depth, and fail closed for cycles/oversized graphs.
-            if (++checks > 16384 || path.size > 64 || path.has(`${bot}:${source}`) || this.purged(bot)) return false;
-            const p = policy(bot, source);
-            if (!p?.valid || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !p.audiences.includes(audience)) return false;
+            // Bound depth and cycles, and fail closed for them.
+            if (path.size > 64 || path.has(`${bot}:${source}`) || this.purged(bot)) return false;
             // Depth is part of the key so a shallow successful result cannot bypass
             // the historical depth limit when reached through a longer branch.
-            const cacheKey = JSON.stringify([bot, source, p.version, currentOnly, path.size]);
+            const cacheKey = JSON.stringify([bot, source, currentOnly, path.size]);
             if (memo.has(cacheKey)) return memo.get(cacheKey)!;
+            // 只对真正展开的子树计工作量,且必须先查缓存:共享子图会被每条路径重新枚举,
+            // 实测 142 个节点的图能刷出 20 万次访问,把上限撑爆后 fail-closed ——
+            // 表现为一个聊了很久的数字人突然永久不回消息。
+            if (++checks > 16384) { console.warn(`[ce:bot-runtime] ${botId} 来源图超出校验上限(${source}),按无效处理`); return false; }
+            const p = policy(bot, source);
+            if (!p?.valid || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !p.audiences.includes(audience)) return false;
             if (p.conversationId) {
                 const key = JSON.stringify([bot, p.conversationId]);
                 if (!conversations.has(key)) conversations.set(key, this.get(bot, p.conversationId));
