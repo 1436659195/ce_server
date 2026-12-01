@@ -1097,17 +1097,17 @@ export class ChatHub {
     const incomplete = group.historyIncomplete === true || meta.keyRotationRequired === true
     let rolesReady = true
     const roles = (group.botMembers ?? []).filter(m => !m.human).map(m => {
-      let role = '', description = ''
-      if (!m.roleCt && !m.roleRevision) return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name, role, description, revision: 0 }
+      let role = '', description = '', publicReady = true
+      if (!m.roleCt && !m.roleRevision) return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name, role, description, publicReady, revision: 0 }
       try {
         if (!key || !m.roleCt) throw new Error('角色待同步')
         const plain = JSON.parse(new TextDecoder().decode(open(key, new Uint8Array(Buffer.from(m.roleCt, 'base64')))))
         if (typeof plain.role !== 'string' || typeof plain.description !== 'string') throw new Error('角色格式无效')
         role = plain.role; description = plain.description
-      } catch { rolesReady = false }
-      return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name, role, description, revision: m.roleRevision ?? 0 }
+      } catch { rolesReady = false; publicReady = false }
+      return { botId: m.botId ?? '', memberId: m.memberId, machineId: m.machineId ?? '', name: m.name, role, description, publicReady, revision: m.roleRevision ?? 0 }
     })
-    this.runtime.registerConversation(bot.id, { id: gid, botId: bot.id, kind: 'group', name: group.groupName, ownerPhoneId: bot.policy.ownerPhoneId, epoch: meta.membershipEpoch ?? 1, revision: meta.roleRevision ?? 0, active, fromSeq: mine.historyFromSeq ?? Number.MAX_SAFE_INTEGER, roles, rolesReady, recipientIds: (group.botMembers ?? []).map(member => member.memberId), incomplete, windows: mine.membershipWindows })
+    this.runtime.registerConversation(bot.id, { id: gid, botId: bot.id, kind: 'group', name: group.groupName, ownerPhoneId: bot.policy.ownerPhoneId, epoch: meta.membershipEpoch ?? 1, revision: meta.roleRevision ?? 0, active, fromSeq: mine.historyFromSeq ?? Number.MAX_SAFE_INTEGER, roles, rolesReady, members: (group.botMembers ?? []).map(m => ({ memberId: m.memberId, name: m.name, human: m.human === true, ...(!m.human ? { botId: m.botId, machineId: m.machineId } : {}) })), membersObservedAt: Date.now(), recipientIds: (group.botMembers ?? []).map(member => member.memberId), incomplete, windows: mine.membershipWindows })
   }
 
   private async refreshBotMembers(rec: AgentRec, gid: string): Promise<void> {

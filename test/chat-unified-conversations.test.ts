@@ -2,6 +2,7 @@ import { test, expect } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { ChatHub } from '../src/cli/chat'
+import { BotRuntimeStore } from '../src/cli/bot-runtime/store'
 import { generateKeyPair, seal } from '../src/shared/crypto'
 
 function fixture() {
@@ -23,6 +24,8 @@ test('relay snapshot registers trusted group roles and history window', () => {
     f.hub.captureBotMembers(f.hub.state.agents.A, 'group', f.snapshot)
     expect(f.registered[0]).toMatchObject({ id: 'group', kind: 'group', epoch: 3, fromSeq: 10, ownerPhoneId: 'owner', active: true })
     expect(f.registered[0].roles[0]).toMatchObject({ botId: 'bot-a', role: '设计师', description: '设计页面', revision: 1 })
+    expect(f.registered[0].members).toEqual([{ memberId: 'owner-seat', name: 'owner', human: true }, { memberId: 'a', name: 'A', human: false, botId: 'bot-a', machineId: 'machine' }])
+    expect(JSON.stringify(f.registered[0].members)).not.toContain('phoneId')
   } finally { f.cleanup() }
 })
 test('new runtime group message is durably handed off and not silently dropped', async () => {
@@ -89,4 +92,49 @@ test('旧群明确提示需要新版群，不将协议缺失混报为身份错�
     expect(() => f.hub.captureBotMembers(f.hub.state.agents.A, 'group', { ...f.snapshot, meta: { name: '旧测试群', createdBy: 'owner' } })).toThrow('旧协议群不支持数字人群聊，请使用新版 APP 新建群；成员显示已加入不代表数字人已启用')
     expect(f.registered).toHaveLength(0)
   } finally { f.cleanup() }
+})
+
+test('mixed role decryption records per-member readiness without private guidance fallback', () => {
+ const f = fixture()
+ try {
+  const rec = f.hub.state.agents.A
+  rec.bot.onboarding = { guidance: { role: 'PRIVATE ROLE', responsibilities: 'PRIVATE DUTIES' } }
+  f.snapshot.members.push({ ...f.snapshot.members[1], memberId: 'bad', botId: 'bad-bot', name: 'Bad', roleCt: 'corrupt' } as any)
+  f.hub.captureBotMembers(rec, 'group', f.snapshot)
+  expect(f.registered[0].rolesReady).toBe(false)
+  expect(f.registered[0].roles[0]).toMatchObject({ role: '设计师', description: '设计页面', publicReady: true })
+  expect(f.registered[0].roles[1]).toMatchObject({ role: '', description: '', publicReady: false })
+  expect(JSON.stringify(f.registered)).not.toContain('PRIVATE')
+ } finally { f.cleanup() }
+})
+test('no public slot stays unset despite configured private onboarding', () => {
+ const f = fixture()
+ try {
+  const rec = f.hub.state.agents.A
+  rec.bot.onboarding = { guidance: { role: 'PRIVATE ROLE', responsibilities: 'PRIVATE DUTIES' } }
+  Object.assign(f.snapshot.members[1], { roleCt: undefined, roleRevision: 0 })
+  f.hub.captureBotMembers(rec, 'group', f.snapshot)
+  expect(f.registered[0].roles[0]).toMatchObject({ role: '', description: '', publicReady: true })
+  expect(JSON.stringify(f.registered)).not.toContain('PRIVATE')
+ } finally { f.cleanup() }
+})
+
+test('public encrypted role survives registration, SQLite reload and member query with mixed slots', () => {
+ const f=fixture(), rec=f.hub.state.agents.A
+ const path=join(rec.cwd, 'runtime.sqlite')
+ let store=new BotRuntimeStore(path)
+ try {
+  f.snapshot.members.push({ ...f.snapshot.members[1], memberId:'pending', botId:'pending', roleCt:undefined, roleRevision:1 } as any)
+  f.hub.runtime.registerConversation=(_bot:string,c:any)=>store.conversations.save(c)
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  store.close(); store=new BotRuntimeStore(path)
+  const result=store.conversations.publicMembers('bot-a','owner','group')
+  expect(result).toMatchObject({completeness:'partial',members:[
+   {human:true}, {role:'设计师',description:'设计页面',roleStatus:'set',descriptionStatus:'set'},
+   {roleStatus:'unavailable',descriptionStatus:'unavailable'}]})
+  expect(()=>store.conversations.publicMembers('bot-a','other-owner','group')).toThrow('无权访问')
+  Object.assign(f.snapshot.members[1],{roleCt:undefined,roleRevision:0})
+  f.hub.captureBotMembers(rec,'group',f.snapshot)
+  expect(store.conversations.publicMembers('bot-a','owner','group',{memberId:'a'}).members[0]).toMatchObject({role:'',description:'',roleStatus:'unset',descriptionStatus:'unset'})
+ } finally { store.close(); f.cleanup() }
 })
