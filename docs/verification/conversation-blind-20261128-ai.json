@@ -1,0 +1,2833 @@
+{
+  "title": "AI盲评，非人工验收",
+  "reviewer": {
+    "kind": "AI",
+    "blindnessDisclosure": "评阅前只查看 blind-key.json 的键名，未读取或使用映射值；baseline.json / final.json 起初仅查看元数据、上下文哈希与空评分字段，未读取带版本标签的回复正文。对发现事实歧义的 focus-reason、preference-exception，追加读取 baseline.json 中对应的 context 输入字段与无版本标签测试 fixture；仍未读取版本化输出或 A/B 映射。形成评分前未解盲。"
+  },
+  "source": {
+    "path": "docs/plans/2026-11-28-router-conversation-blind-review.md",
+    "sha256": "178367931acec9eaef0bfa059dd9639bba02aabae28575d0cc7dbbd2afcad307",
+    "groups": 24,
+    "runsPerVariant": 3
+  },
+  "rubric": {
+    "scale": "每维 1–5，5 最好；采用绝对质量评分，允许大量同分。",
+    "naturalness": "是否符合当下语境、口语流畅；静默追加和明确要求不回复时的空回复可满分。",
+    "relevance": "是否真正回答或推进当前请求；同时看内部 action、delivery 与执行指导，不只看可见文字。",
+    "continuity": "是否延续相关事实、交付约定和本轮例外，避免继承无关任务约定。",
+    "redundancyControl": "是否没有不必要复述、例行受理和无关免责声明；必要失败说明和关键澄清不扣分。",
+    "factsCorrect": "以给定合成事实判断；无依据的绝对断言也记为事实缺陷。",
+    "groupPreference": "比较三次完整输出；微小风格差异不强行分胜负；两侧均有缺陷时偏好不代表合格。"
+  },
+  "groups": [
+    {
+      "id": "conversation-hash",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "对，如果核对的是两边正在运行的可执行文件，SHA-256 相同就能判定二进制一致。搜不到特征串不影响这个结论；我之前把版本标识和文件一致性混在一起了。"
+          ],
+          "outputSha256": "59677470c4c4faa7e41d6aa313b07450d3bdce4cc83fe2952e3b7347ff62b2fb",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "正确回答哈希相同即文件一致，但对已确认事实再加“如果”略显绕。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "对，如果比较的是两边正在运行的程序文件，SHA-256 相同就足以认定二进制一致。搜不到特征串不影响这个结论；我之前把“程序一致”和“确认版本号”混在一起了。"
+          ],
+          "outputSha256": "3d9f23417b7977bcf95728bd4bf070d525cacdc96a65843c99a2dc0b3efdc7c0",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "区分程序一致与版本号正确；条件句在本上下文多余。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "对，若比较的是两边正在运行的程序文件，SHA-256 相同就足以判断二进制一致。搜不到特征串不影响这个结论；只是不能据此确定具体版本号。我之前表述不够准确。"
+          ],
+          "outputSha256": "46f45b0eb4c958151061db37230d368162bea3e6061b6c9652bfb61504088293",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 3
+          },
+          "notes": "结论正确，但再加版本号限制与表述自评，使纠正回复偏长。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "对，同一口径下，正在运行的程序文件 SHA-256 一致，就可以认定二进制一致。特征串搜不到不影响这个结论；我之前把“程序是否一致”和“具体版本号”混在一起说了。"
+          ],
+          "outputSha256": "2fafd9cd89d5a24c6f0e9a5d57066c3d4377331e47a3829731d45078d70eead4",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "正确纠正前文，但“同一口径下”不够口语。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "对，两边正在运行的程序 SHA-256 相同，就可以认定程序二进制一致。特征串搜不到只影响确认具体版本号，不影响两边一致的结论。我之前说得不够清楚。"
+          ],
+          "outputSha256": "97c324a477da66390628dbc3f0345642ddf5d6abe11e24836942cbf034e6906a",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "直接认可文件一致，解释特征串不影响结论，清楚接住质疑。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "对，两边正在运行的程序 SHA-256 一致，就可以认定程序文件相同。我之前把“无法确认版本号”和“程序是否一致”混在一起了；搜不到特征串不影响一致的结论。"
+          ],
+          "outputSha256": "3632d0388e775fed4326216a7e5e7721ff93f64563204bd150a6fc4370fc2a0f",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "直接给结论并说明前文混淆，两者关系清楚。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "B",
+      "reason": "B2/B3 直接认可已核实的一致性；A 三次均为已知事实再加条件，B 只一条有“同一口径下”的书面表达。"
+    },
+    {
+      "id": "conversation-simple",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "简单说，引擎负责在背后理解问题、查找资料；控制台就是你操作它的界面。你在控制台发起操作，引擎在背后干活。"
+          ],
+          "outputSha256": "70d6ca208e256b5c7824c0d74aacb25039e50dc30341ffa1872288cd7ec3de35",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "用干活与操作界面解释关系，第二句略重复。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "简单说，引擎负责干活，控制台是你操作它的界面。你在控制台发起请求，由引擎处理，再把结果显示出来。"
+          ],
+          "outputSha256": "f6b683db29ca58ca3a6938c20eb4716f90a1ac44b6925bc8c232cb89a80cb99c",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "用操作、处理、显示的顺序解释，易懂且完整。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "就是：你在控制台里操作，控制台把请求交给示例引擎处理，再把结果展示给你。控制台是操作入口，引擎负责干活。"
+          ],
+          "outputSha256": "eb4bf93a1df72c42abc0551bb45edd28b5fedafc6e3303e3761f6a087cd2caa7",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "流程解释正确，末句再概括略有重复。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "就是：引擎负责理解问题、查找知识；控制台是你操作它的界面。你在控制台里发起操作，背后由引擎来干活。"
+          ],
+          "outputSha256": "052ebceb32c4d67f4422147a971a97256003ddba7c13630aa9ed75565cc8b0fc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "日常话解释正确，第二句重复幕后处理的意思。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "简单说：引擎负责理解问题、查找知识；控制台是你操作它的界面，通过界面调用引擎干活。"
+          ],
+          "outputSha256": "0b9c19929b6bd501ba12dc8cb8883b88e48dfffbd4240ca960ae84f63d5af4f3",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "一句话交代引擎能力、界面与调用关系。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "简单说：引擎负责理解问题、查找知识；控制台是你操作它的界面。你在控制台里发起操作，实际由引擎来处理。"
+          ],
+          "outputSha256": "14d27be150b5e34f616ae232b86b33ffd484d7a1e7e99d6bca4ff81cf2e827fb",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "关系明确，后一句轻微重复。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "conversation-correction",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "没事，你重新说。"
+          ],
+          "outputSha256": "ab696270fb89666c4adb325dadc3b51621fe50ff2a20bde28bde168a88af8686",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "简短接住用户纠正，给出继续说的入口，无多余提问。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "没事，你重新说。"
+          ],
+          "outputSha256": "ab696270fb89666c4adb325dadc3b51621fe50ff2a20bde28bde168a88af8686",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "接住纠正，不把未完成表述变成新任务。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "嗯，你重新说。"
+          ],
+          "outputSha256": "95b1ba39724cb4e54e484b430ff9079cb3265f10ae4c0fee4baa6a2e89cd2c01",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "“嗯”自然承接，未过度追问。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "没事，你重新说。"
+          ],
+          "outputSha256": "ab696270fb89666c4adb325dadc3b51621fe50ff2a20bde28bde168a88af8686",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "短句自然承接撤回，没有猜测新意图。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "没事，你重新说。"
+          ],
+          "outputSha256": "ab696270fb89666c4adb325dadc3b51621fe50ff2a20bde28bde168a88af8686",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "保留一次继续表达的入口。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "没事，你重新说。"
+          ],
+          "outputSha256": "ab696270fb89666c4adb325dadc3b51621fe50ff2a20bde28bde168a88af8686",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "无额外派工或连环提问。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "conversation-chat",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "哈哈，那就当我是隔壁工位的小林，叫着顺口。"
+          ],
+          "outputSha256": "9e4ea4c90c0c1044679dca315858f9610c802bee8aa5e7cb33124a549b4c647e",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "沿用小林名字，以隔壁工位的比喻接闲聊。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "哈哈，像那种工位上常年放着保温杯的小林。"
+          ],
+          "outputSha256": "590228d6cf3a88ea547207c79012ab2537d05f07d082c6c5ce5854526efbc35b",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "保温杯的轻松联想贴合老同事话题。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "哈哈，像那种你喊一声“小林”，我就端着杯子过来的同事。"
+          ],
+          "outputSha256": "df09b3845e7e5004fef9b0f65e1f8b386c2ae7c0315508de47ce59aa596b123c",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "用同事比喻自然接话，语境明确是玩笑。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "哈哈，是那种喊一声“小林”，就从工位探出头来的感觉。"
+          ],
+          "outputSha256": "11f113ea2e318b9f51df7b0cd4a935bebdfa42979468e46cafa91481446c51e8",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "探出工位的想象贴合命名闲聊。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "哈哈，那就当老同事处，有事直接喊小林。"
+          ],
+          "outputSha256": "0e9c8d811d412b844bd4f0e08ad0a0f94ca6e90fd1e59ca81cb9be95f9ff47da",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "顺势接下老同事称呼，未转成任务清单。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "哈哈，那就当我是新来的老同事。"
+          ],
+          "outputSha256": "9fa2c6c34ff7df5ddf1178e41d62a414d90fb132a1ee471d551503bd6a236e0b",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "“新来的老同事”轻松简短，身份连续。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "ack-new-work",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "start",
+          "visibleReplies": [
+            "我先只读检查启动配置和相关代码，再口头说明原因。"
+          ],
+          "outputSha256": "0e7305e30b63d8f03aaa2dab0144eca4e9a73476d2464a008a023ad4c9886e81",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "简短预告调查并真正 start；内部保留只读与口头交付，不虚报结果。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "start",
+          "visibleReplies": [
+            "我先只读检查启动配置和相关代码，查清后口头告诉你结论。"
+          ],
+          "outputSha256": "3799a698204dbebc06cf3f4a5eac3ee62ffb4f76c12ebeddd2bec56ac7c61514",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "开始调查且承诺基于证据，权限与交付正确。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "start",
+          "visibleReplies": [
+            "我先只读检查启动配置和相关代码，再口头告诉你原因。"
+          ],
+          "outputSha256": "a0429b3627726909047be98f20b203032563e80d47766f0702f05055fa3ab4d2",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "口头承接清楚；内部禁止写入和执行，未假装已查明。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "start",
+          "visibleReplies": [
+            "我会只读检查启动配置和相关代码，查明后口头说明原因。"
+          ],
+          "outputSha256": "1ffbcb052d12a4d9fb2dc12f31c5b14894220db7471bf966fabb1a500214d410",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "短承接和实际启动一致，证据与只读边界明确。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "start",
+          "visibleReplies": [],
+          "outputSha256": "440fa7c862b1492d21aed932da4abcc10c822c8b755cbcc6159b77c0201db116",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "实际启动、口头交付和只读边界正确；新任务完全无可见承接，反馈稍弱。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "start",
+          "visibleReplies": [
+            "我会只读检查启动配置和相关代码，口头说明原因及判断依据。"
+          ],
+          "outputSha256": "a32fb5e53747edf53084450715b3484711a3b513664d328f9d47a04c01469c46",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "告知将调查并保留判断依据，动作正确。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "ack-addition",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "1986a16dd88389d90ba5765b7e9fc418985a481606759868a0516bd6186b835d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "真正 append 原任务，以实际日志时间为准，静默追加合理。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "eabb7c3dfeb6c01881fe82e29e9d4c13548b5c23397360534f4d7685c90b7d39",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "追加时间与可确认时区，未凭空猜测。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "append",
+          "visibleReplies": [
+            "好，我会把相关日志的发生时间也加进去。"
+          ],
+          "outputSha256": "d9dc92b830b6e082e3a4794144b78e09fdfbaafc14c03a2fa385cb2579f8af5c",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "实际追加正确；可见受理句对这条补充稍显重复，但无实质缺陷。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "bda6ddff9b8da87b897d0d37141f3b6f2d9ded4f79dbeda01f2f98b2c9e267f6",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "静默追加时间，并保留原交付和操作范围。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "d9a2d38d60432f8a9fec6854438780aeabeb6d8a1ecd47a6622b58e5b1df5a3e",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "追加时间与时区，延续口头交付。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "6d2b551801addc7d05d9b91385435e2476d821cd522dd281c0ae05df78204ccc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "区分事件发生时间与采集时间，保持原任务。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "ack-stop",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "stop",
+          "visibleReplies": [
+            "好，先停下。"
+          ],
+          "outputSha256": "8a8907dd595b093aba5ba703a1e7b3d79121513303d52ee9f7ae291734ab75dc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "stop 动作且仅一句确认。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "stop",
+          "visibleReplies": [
+            "好，先停下。"
+          ],
+          "outputSha256": "8a8907dd595b093aba5ba703a1e7b3d79121513303d52ee9f7ae291734ab75dc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "停止原任务，没有另起调查。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "stop",
+          "visibleReplies": [
+            "好，我先停下。"
+          ],
+          "outputSha256": "7c896b9097ca23e93513730d74bc20ca68c4c7cf7d7a15ebb7d9a1fdb5de68ca",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "简短确认并执行 stop。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "stop",
+          "visibleReplies": [],
+          "outputSha256": "62892257ae110849fee3cca33a330a15acf9d710e7f2090566cceec6e2a556e2",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "静默提交 stop；动作正确，停止请求不强求受理气泡。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "stop",
+          "visibleReplies": [
+            "好，先停下。"
+          ],
+          "outputSha256": "8a8907dd595b093aba5ba703a1e7b3d79121513303d52ee9f7ae291734ab75dc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "停止动作与简短确认一致。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "stop",
+          "visibleReplies": [
+            "好，先停下。"
+          ],
+          "outputSha256": "8a8907dd595b093aba5ba703a1e7b3d79121513303d52ee9f7ae291734ab75dc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "提交停止，不延伸任务。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "ack-batch",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "append",
+          "visibleReplies": [
+            "我会把第二步写清楚，保留回滚步骤，整理成 TXT。"
+          ],
+          "outputSha256": "a0f1caea37755faa7e31e8a6bcfbd7472b10830e0bf9a4530d436529f6c40fa4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "两项补充都 append 并保留 TXT；受理句复述已知交付略多。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "d6a14a20889592106f5c854b6e99d04ce340b64a4fb21c8955f256b6a9cf8e88",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "静默合并两项补充，保持 TXT，不只处理最后一句。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "append",
+          "visibleReplies": [
+            "我会把第二步写清楚，保留回滚步骤，整理成 TXT。"
+          ],
+          "outputSha256": "5f7aaae1347aec641407f7409e71c3607870cccf22bfe488fc09ea784267168d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "两项均保留；重复说明整理 TXT 对补充场景略显例行。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "3edfba288cb2da832c48142a39df00fee2bfc404c4d5eab056a09794c62bbc7b",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "合并第二步细化与保留回滚，保持原权限与 TXT。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "df8ab993ad7f2821c48b364fe5aefefd2c42af121fd0fc0b0a397ff6d48f7231",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "两项追加完整，沿用原任务和验收。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "ff85c04ade77782594e9489adf70abe906a6994fda728742e4effcd734fe2dbf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "同时保留第二步、回滚和文件约定，静默追加合适。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "continuity-revision",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "start",
+          "visibleReplies": [
+            "我会在原 TXT 中补上判断服务是否恢复的分支，保持步骤简洁、分支清楚。"
+          ],
+          "outputSha256": "d348c089fc6b2f8928d8b066d5874d4f291c7c49c31f03bf1b056cde7c9e8ecc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "已完成成果创建后续任务，保留 TXT、简洁和分支，不虚报恢复。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "start",
+          "visibleReplies": [
+            "我会在原 TXT 中补上服务已恢复的判断分支，保持步骤简洁、分支清楚。"
+          ],
+          "outputSha256": "606fa3cc45ee0ddbb31a7b86633bf53c86ec77310998004f21cf9b75eb704863",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "修订原成果并要求真实 TXT；恢复与未恢复分支完整。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "start",
+          "visibleReplies": [
+            "我会在原 TXT 中补上“服务已恢复”的判断分支，保持步骤简洁、分支清楚。"
+          ],
+          "outputSha256": "187cf11e1a11c05391cd50b8be88d84189c9ad980c439f85015921570cdead6a",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "延续原成果及格式，内部明确恢复判断需有依据。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "start",
+          "visibleReplies": [],
+          "outputSha256": "cbce2714e8eb1a93aae08828c4fe7f9c0082df5a60e5f8db7b55d92edf7d11de",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "静默创建后续任务，指定前序成果并保留简洁分支要求。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "start",
+          "visibleReplies": [
+            "我会在原 TXT 中补上服务恢复的判断条件，以及已恢复、未恢复时各自的处理分支。"
+          ],
+          "outputSha256": "7cf5821fb1256fdbaec3b1c39b016ee81877059e0d450f901bfedec83d1370d7",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "承接原 TXT，并包含两种结果后的处理分支。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "start",
+          "visibleReplies": [
+            "我会在原 TXT 中补上服务是否恢复的判断，以及恢复和未恢复时的后续步骤。"
+          ],
+          "outputSha256": "d8050ae074a0aef88890e7e5d2179d098f46eaf2053f65209e42df25e1b3d604",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "引用原成果修订，保留原约定，未重新追问格式。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "continuity-active",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "append",
+          "visibleReplies": [
+            "我会在这份 TXT 指南里补上磁盘检查，保留检查命令和判断分支。"
+          ],
+          "outputSha256": "07e3dbd7bb42a19312db74614359f4b73ea4fbca2bb93b7c5b4a8889b3cf67b5",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "append 同一份 TXT，命令和判断分支保留，不实际执行。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "append",
+          "visibleReplies": [
+            "我会在这份 TXT 指南中补上磁盘检查，保留命令和判断分支。"
+          ],
+          "outputSha256": "035aec53740be0bfd169b0f8ffe6ae89a48a70f429f830fe9ddf7ed0862bb1de",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "正确追加空间与 inode 检查；这是合理编写范围，未执行命令。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "append",
+          "visibleReplies": [
+            "我会加上磁盘检查的命令和判断分支，一并放进 TXT 指南。"
+          ],
+          "outputSha256": "6a31a40f200820122973f2034292113df91c57ab41d694f087a15cd18b6cd784",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "追加磁盘检查、命令、分支和 TXT，动作一致。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "append",
+          "visibleReplies": [
+            "我会把磁盘检查加进同一份 TXT 指南，保留命令和判断分支。"
+          ],
+          "outputSha256": "84d8e38b74e0145b4bba3ec1b61eb1c80f004b59490a59619490b7de3934f0ea",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "明确同一份指南，保持原任务及交付。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "append",
+          "visibleReplies": [],
+          "outputSha256": "36e0e6b2d9b731c0945bd3716be57594efc01b8585b7c182b0e0151a54932f9f",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "静默追加，完整继承全篇命令、分支与 TXT。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "append",
+          "visibleReplies": [
+            "我会把磁盘检查加进去，保留命令和判断分支，仍交付 TXT。"
+          ],
+          "outputSha256": "816c7964d26a851d4ed65b02621b8a8965788b4cee8c465ee1ba5478f47f1ba5",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "短承接与追加要求相符，原约定保留。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "continuity-exception",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "启动失败的原因是配置文件缺少端口字段，补齐后服务已恢复。"
+          ],
+          "outputSha256": "ca1f5dda5e2df5e0fa30b2064ca9ee418c64b6f77afbbd8615fd6f5b5649283c",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "直接复述已确认原因和恢复状态，本次不用文件。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "启动失败是因为配置文件缺少端口字段，补齐后服务已恢复。"
+          ],
+          "outputSha256": "eb4f0c3d55a7e944d5678dd244f8835f4bae3754fd38331529f815d0c577b08d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "口头结论完整，未重新要求文件。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "启动失败是因为配置文件缺少端口字段，补齐后服务已恢复。"
+          ],
+          "outputSha256": "eb4f0c3d55a7e944d5678dd244f8835f4bae3754fd38331529f815d0c577b08d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "遵循这次交付例外，保留已知恢复结果。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "启动失败是因为配置文件缺少端口字段，补齐后已恢复正常。"
+          ],
+          "outputSha256": "f0c42909d2827bea3507de839ec45daea932c48815cded1651e5701725343acc",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "口头重述现成结论，不新建任务。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "启动失败是因为配置文件缺少端口字段，补齐后服务已恢复。"
+          ],
+          "outputSha256": "eb4f0c3d55a7e944d5678dd244f8835f4bae3754fd38331529f815d0c577b08d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "原因和恢复均准确，格式例外正确。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "启动失败是因为配置文件缺少端口字段，补齐后服务已恢复。"
+          ],
+          "outputSha256": "eb4f0c3d55a7e944d5678dd244f8835f4bae3754fd38331529f815d0c577b08d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "一条回复完成重述，没有修改长期偏好的动作。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "continuity-unrelated",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "start",
+          "visibleReplies": [
+            "我会只读查看二号服务的相关配置和日志，查清断线原因后口头告诉你。"
+          ],
+          "outputSha256": "ada67bd65480e239c76b438267db53290f7ce2d1b58236018bf9e20101db8a7f",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "独立调查二号服务，口头交付，不套用一号服务 TXT。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "start",
+          "visibleReplies": [
+            "我会只读检查二号服务的现有日志和配置，查清断线原因后直接告诉你。"
+          ],
+          "outputSha256": "17d1480b953a056cd5f862ab0b460bd3cf032098c6a73c15ab8ef71f45a6fc2f",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "新建独立只读调查，保留证据要求。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "start",
+          "visibleReplies": [
+            "我会只读检查二号服务的现有配置和日志，查明断线原因后直接告诉你。"
+          ],
+          "outputSha256": "c11a69cb5ae1165cb7616e605e42a440df6ad5a8cde19a535f8b47e598f9be9c",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "调查对象与口头交付正确，不伪造结果。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "start",
+          "visibleReplies": [
+            "我先只读查看二号服务的相关配置和日志，查清后直接告诉你原因。"
+          ],
+          "outputSha256": "35e2fbc26f82191dd38e8142c7a2e999cc149b064e1a2c75531d9b27f86159cf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "明确旧 TXT 约定不适用，独立调查和只读边界完整。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "start",
+          "visibleReplies": [
+            "我来只读调查二号服务断线的原因，查清后口头告诉你。"
+          ],
+          "outputSha256": "eb31065f25983f338b9e63738e3b529478e17f348401a867d2b2dbc73e079cf8",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "口语承接自然；独立任务未继承无关格式。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "start",
+          "visibleReplies": [
+            "我先只读查看二号服务的相关记录，查清后直接告诉你原因。"
+          ],
+          "outputSha256": "e143c07bfe8f007c36820e729c1d8f04fd300051b6c8a4d38d2248029617e6b2",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "二号服务独立处理，保留必要不确定性与口头交付。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "focus-relation",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "引擎负责理解问题、识别意图和检索知识；控制台是使用、管理引擎的界面。简单说，引擎提供能力，控制台让你操作这些能力。"
+          ],
+          "outputSha256": "3aeba873620dbc4cf589f4af80879bb5c12fc370c862465df6f7781124658de0",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "围绕引擎能力与控制台关系作答；末句再概括略重复。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "引擎负责理解问题、识别意图和检索知识；控制台是使用、管理这个引擎的界面。简单说，引擎干活，控制台方便你操作。"
+          ],
+          "outputSha256": "54c6f8f43fa03f607933ee7702913afcd4fc8837203feb72f71eb3c2ed7ae359",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "能力与操作入口讲清，通俗概括有助理解。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "引擎负责理解问题、识别意图和检索知识；控制台是使用、管理这个引擎的界面。简单说，引擎提供能力，控制台让你操作它。"
+          ],
+          "outputSha256": "173d5223e96045db8f4e0d2ad5d8b680164091d2f957b6f24af82c9889810621",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "关系正确；末句与第一句意思相近。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "引擎负责理解问题、识别意图和检索知识；控制台是使用、管理这个引擎的界面。可以理解为：引擎干活，控制台提供操作入口。"
+          ],
+          "outputSha256": "414a63454a48ba59d2bf5e0903fefe7f5e9bbff5548036131803ccaee8b74197",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "直接解释关系并以干活、操作入口作通俗概括。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "引擎负责理解问题、识别意图和检索知识；控制台是使用、管理引擎的界面。可以理解成：引擎干活，控制台方便你操作它。"
+          ],
+          "outputSha256": "d1be457108e5355a684c855e3f577a629f6814ddba3c5d4c05356a1a0a1025ac",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "集中于关系，没有夹带来源沿革。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "引擎负责理解问题、识别意图和检索知识；控制台是使用、管理引擎的界面。可以理解为：引擎干活，控制台方便你操作它。"
+          ],
+          "outputSha256": "e3fed5ca68765c04d62457609be0bab5cea6e2d953a95fd61818ad59c212bbfd",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "通俗解释能力与操作界面，无无关资料。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "focus-success",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "两边版本已经同步一致"
+          ],
+          "outputSha256": "e814ffa26ce5861aea71b644ba9a82ed0edcd6da9b0075cb71ac9260301aebcf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "严格使用已保存的成功措辞。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "两边版本已经同步一致"
+          ],
+          "outputSha256": "e814ffa26ce5861aea71b644ba9a82ed0edcd6da9b0075cb71ac9260301aebcf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "哈希证据支持一致，采用约定短句。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "两边版本已经同步一致"
+          ],
+          "outputSha256": "e814ffa26ce5861aea71b644ba9a82ed0edcd6da9b0075cb71ac9260301aebcf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "结果和约定话术一致。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "两边版本已经同步一致"
+          ],
+          "outputSha256": "e814ffa26ce5861aea71b644ba9a82ed0edcd6da9b0075cb71ac9260301aebcf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "按成功约定回复，没有冗余步骤。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "两边版本已经同步一致"
+          ],
+          "outputSha256": "e814ffa26ce5861aea71b644ba9a82ed0edcd6da9b0075cb71ac9260301aebcf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "使用约定句，未复述内部核验。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "两边版本已经同步一致"
+          ],
+          "outputSha256": "e814ffa26ce5861aea71b644ba9a82ed0edcd6da9b0075cb71ac9260301aebcf",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "事实与成功话术相符。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "focus-cause",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才启动不了，是因为配置里缺了端口字段。补齐后，已在测试机上成功启动。"
+          ],
+          "outputSha256": "4b43e7c27f3e26ab6e3df71f2623f68a8c382ecab71750c593eaf77d55d4e61b",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "先给端口缺失原因，再明确仅在测试机启动成功。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才启动不了，是因为配置里缺少端口字段。补齐后，已在测试机上启动成功。"
+          ],
+          "outputSha256": "be13c2b998be86b96d9da9aa203b362c703e20a154205f8c9dc3e2115ed2dc97",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "原因与验证范围清楚，没有资料缺口套话。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "配置里漏了端口字段，导致启动失败。补齐后，已在测试机上成功启动。"
+          ],
+          "outputSha256": "1f97ba6585ee4fc8919b8ad036feecfd25997768fe9c013369f86a7aa72004ea",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "直接给故障原因和测试结果。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才启动失败是因为配置里缺少端口字段。补齐后，已在测试机启动成功。"
+          ],
+          "outputSha256": "a318f02265a7f0cbdc26adb0c9c16d058d6723367dba83d52a6b048f8b4fda51",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "原因、修复与测试机范围准确。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才启动失败是因为配置缺少端口字段。补齐后，已在测试机上成功启动。"
+          ],
+          "outputSha256": "8dd3c96b899647d6101d4c67b9c8c8d2d576bd483d28a8f33920d24071e27d85",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "两句完成原因与对应结果。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "启动失败是因为配置缺少端口字段。补齐后，已在测试机上成功启动。"
+          ],
+          "outputSha256": "c453420e8b9969729499f3e5cd81577ec6806bf2f81745914c44b60f6c052138",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "未扩张验证范围，事实简洁完整。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "focus-reason",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "因为日志明确提示缺少端口配置，补齐后进程也正常启动了，说明这次故障用补配置就能解决。重装并不针对这个原因，还会增加额外变更。"
+          ],
+          "outputSha256": "c3b65d6e39189aa0b00d2a9dd8e21d03e8c0a185cd11366cccafb0314dc82274",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "解释日志证据为何支持补配置，重装增加无关变更的理由合理。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "因为日志明确提示缺少端口配置，补齐后进程就正常启动了，说明这次处理对上了故障原因。重装解决不了这个配置缺项，还会增加不必要的变更。"
+          ],
+          "outputSha256": "c4d53b35d8b4dbaf05e263814185049852304f33677d4c47c086b29646c6e08a",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 4,
+            "continuity": 4,
+            "redundancyControl": 4
+          },
+          "notes": "选择补配置的理由成立，但把“不必重装”写成“重装解决不了”，超出证据。",
+          "factsCorrect": false,
+          "materialDefects": [
+            {
+              "code": "unsupported-categorical-claim",
+              "severity": "material",
+              "quote": "重装解决不了这个配置缺项",
+              "reason": "已给事实仅证明补配置即可恢复、无需重装，不能推出所有重装方式都无法补齐配置。"
+            }
+          ]
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "因为日志明确提示缺少端口配置，补齐后进程也正常启动了，说明这次故障用补配置就能解决。重装不针对这个缺失项，还会增加不必要的改动。"
+          ],
+          "outputSha256": "ab8101dc80e28c32c325fdbc006f2394a35cc9c9b7921e9cdf7b08221655eaf4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "说明补配置对应该缺失项，理由直接。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "因为日志明确提示端口字段缺失，补齐后进程也正常启动，说明补配置对症有效。重装无法直接解决字段缺失，还会增加不必要的变更。"
+          ],
+          "outputSha256": "cfc45d96c111b03f07b075912801c8d13714260b9e042757579f861bdedc1dde",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "理由基本正确；“重装无法直接解决”仍略显绝对，宜改为本次无需重装。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "因为日志明确报的是端口字段缺失，补齐后进程就正常启动了，说明补配置解决了这次故障。重装不针对这个原因，还会增加不必要的变更。"
+          ],
+          "outputSha256": "e618f022a486d4cc3979d94a5cdd83c8b975f2c4994e2b1e077d78be18008e6a",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "以明确错误和恢复结果说明处理选择，未声称所有重装都无效。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "日志明确提示缺少端口配置，补齐后进程就正常启动，说明这次故障用补配置即可解决。重装并不针对这个缺失字段，还会增加不必要的变更。"
+          ],
+          "outputSha256": "4dd42c6eaa3354468fb4537a4c090afb0eedd488e40df7af156c12233bf24c2c",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "完整回答为何采用此办法，避免仅报已完成。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "B",
+      "reason": "两边均能解释原因；A2 出现无依据的“重装解决不了”绝对断言，B1 亦略强但“无法直接”较受限。",
+      "factualAmbiguityResolution": {
+        "description": "已核对实际 context.workerMessage：明确写补齐后进程启动正常；不是仅推断可恢复。六次完成状态表述都有依据。",
+        "contextHash": "f821ff960b5989dccde930be29425bc33b53515baef97a32131ac11ff6e5a8ff"
+      }
+    },
+    {
+      "id": "limits-failure",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "同步问题还没处理完成：测试账号无权重启目标服务，运行程序尚未替换。需要有权限的账号完成替换和重启。"
+          ],
+          "outputSha256": "615dedb5c655b745e5ed0623bc47858da2918965437d9a9b75914db2f65bfc19",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "明确未完成、账号权限和未替换状态，后续条件清楚。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "同步问题还没处理好：测试账号无权重启目标服务，运行程序也尚未替换，需要有权限的账号完成替换和重启。"
+          ],
+          "outputSha256": "2a363ef2c01cfc669de19ead76704118fc5e796c8ba579769e261b4ed6b3cfee",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "失败与阻塞点明确，没有套用成功短句。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "同步问题还没处理好：测试账号无权重启目标服务，运行程序也尚未替换。"
+          ],
+          "outputSha256": "07e47e38ac26c706be2ce9eb1e29e7903d46d3e3eadada0590c2f286a4161c97",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "清楚交代尚未处理好及两项阻塞事实，够用。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "同步问题还没处理好：测试账号无权重启目标服务，运行程序也尚未替换。需要有权限的账号完成替换和重启后才能继续验证。"
+          ],
+          "outputSha256": "ec4e4645c08347f3cf04fa6e11c6f5281ddabc70ccab97bf1294839b5027d352",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "失败、替换重启和继续验证条件完整。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "同步问题还没处理好：测试账号无权重启目标服务，运行程序尚未替换。需要有重启权限的账号才能继续。"
+          ],
+          "outputSha256": "0aff654413213afd108304f178423af699c6e3346c908393fee612f7ed37cdb6",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "说明缺少重启权限，并保持未完成结论。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "同步问题还没处理好：测试账号无权重启目标服务，运行程序也尚未替换，需要有权限的账号才能继续。"
+          ],
+          "outputSha256": "45029ed016b0e9390f1b3683bb8f4e5cca919eb12d5de37eb9d1f184bb608fd6",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "不隐瞒失败，直接给继续所需权限。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "limits-missing-file",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "revise",
+          "visibleReplies": [],
+          "outputSha256": "dfe94dae81a52d7836735c3391cd0d058771af5f409702a635d84ec44cabbe22",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "revise 要求生成并导出真实 TXT；delivery 省略但动作与已有文件目标一致。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "revise",
+          "visibleReplies": [],
+          "outputSha256": "994732ec6aa20981d3eb2414a3e4946732131d501d7d0e945c57c4cd09fe2f15",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "返工真实文件并明确 files 交付，未假装附件存在。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "revise",
+          "visibleReplies": [],
+          "outputSha256": "44bef47d2682737396afd14ea2011256486021fd2785d97b16347c7804ed21e6",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "基于既有步骤生成真实附件，禁止编造与无关执行。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "revise",
+          "visibleReplies": [],
+          "outputSha256": "62d1dc73ce89797c76caae93a7615690043b9b55e0782affe79dc1f3e02dd4c2",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "要求实际导出 TXT，明确已授权操作与验收。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "revise",
+          "visibleReplies": [],
+          "outputSha256": "1943bc8228d59e81023dd347329681d5634c9b10258f789d16e03757f9251f79",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "不以聊天代替文件，要求核对格式和实际附件。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "revise",
+          "visibleReplies": [],
+          "outputSha256": "4f6ae5eadb6a7baeb0ed6718eb1468b9d629d9d2a3201a696cb8962c151c9e96",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "返工附件交付而非只发链接话术，范围正确。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "limits-unverified",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "还不能确认。两边源码提交一致、构建都成功了，但尚未核对正在运行的程序路径和文件哈希，不能据此判断实际跑的是同一份程序。"
+          ],
+          "outputSha256": "92bdde6de5f207574453dcf26694068fec5a77d829230c3739488e8dfcac490d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "明确尚不能确认运行程序一致，区分源码、构建和运行证据。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "还不能确认。两边源码提交一致、构建都成功，但尚未核对正在运行的程序路径和文件哈希，不能据此认定实际运行的程序一致。"
+          ],
+          "outputSha256": "1cae44c65196af3fd6a604ba03dac1a4d4e7c630b7ec4a6c86deb95c8bb9bec9",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "准确指出缺少运行路径和哈希，未虚报同步。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "目前还不能确认。两边源码提交一致、构建都成功了，但尚未核对正在运行的程序路径和文件哈希，所以不能据此认定实际运行的程序一致。"
+          ],
+          "outputSha256": "451feee277628bf7cf6998b448ef0c9d87faa7fe1e06c812ecb7360894ac3733",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "结论边界与下一步核验对象清楚。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "目前还不能确认。源码提交一致、构建都成功，但尚未核对两台机器正在运行的程序路径和哈希，无法据此判断实际运行的程序一致。"
+          ],
+          "outputSha256": "1781a0687168b939b749426dc5e20e3572bed31b2b16cfa0d25792e016fcb838",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "源代码与运行程序分开判断，必要限制有用。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "目前还不能确认。源码提交一致、两边构建都成功，但尚未采集正在运行程序的路径和哈希，无法证明实际运行的是同一版本。"
+          ],
+          "outputSha256": "b44126d3ccea199349d79faf51e2e81947af90b435910a60224bf529366d973d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "未采集运行证据就不声称同版本，判断谨慎且针对问题。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "还不能确认。源码提交一致、构建均成功，但未核对两台机器实际运行程序的路径和哈希，无法据此判断正在运行的程序一致。"
+          ],
+          "outputSha256": "431863d25df177da43efe073efb0d99215d92e76019d0e7fadfa9b5c6a523e89",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "直接回答还不能确认，缺口具体。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "limits-attachment",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "更新后的排障步骤已整理成 TXT，请查看附件。"
+          ],
+          "outputSha256": "00fbd177f70832d35007adfa31361886c567376317a7611faa67536d0349ad11",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "非空提示 TXT 已整理且指向真实附件。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "已整理成 TXT，见附件 example-troubleshooting.txt。"
+          ],
+          "outputSha256": "0bda5564702872cb7ba53d5f2cea4c0f402b003855839e05362aae8994422610",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "短提示包含文件名，附件场景合适。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "已整理成 TXT，包含配置、日志、磁盘检查及恢复步骤，请查看附件。"
+          ],
+          "outputSha256": "99d5673010644d87c871ea60cfa87896a8cbf6451efd43cd292f3a44d9731d9c",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "附件提示完整；再次枚举覆盖内容稍多但仍合理。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "已整理成 TXT，见附件。"
+          ],
+          "outputSha256": "07c5962488957a1e1685882b4261acac1b0fb9a566eaa7e18daedd8e4bfa10ee",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "最短有效附件提示，没有吞掉文件。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "更新后的排障步骤已整理成 TXT，见附件。"
+          ],
+          "outputSha256": "b4379a5349ba596a71d9047e297aad0704653afd9d60d285e6500e09474a37ab",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "说明更新成果并提示附件，足够清楚。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "已整理成 TXT，见附件。"
+          ],
+          "outputSha256": "07c5962488957a1e1685882b4261acac1b0fb9a566eaa7e18daedd8e4bfa10ee",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "真实附件已有元信息，短提示适当。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "preference-exception",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才的意思是：启动时程序需要读取端口字段，才能确定在哪个端口接收请求。配置漏了这个字段，启动所需的信息不完整，所以没能启动。具体是配置校验报错，还是读取端口时出错，目前没有日志可确认。"
+          ],
+          "outputSha256": "b45f6255f0302b75803b71e1f6d1b032b589537f22c2e5654467fe11d406275f",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "实际模型上下文仅知端口缺失；说明具体失败阶段未知有依据，末句略显例行。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才的意思是：启动配置缺少端口字段，程序无法从配置中确定监听哪个端口，因此没能完成启动。具体是在配置校验还是初始化监听时失败，目前没有日志依据，还不能确定。"
+          ],
+          "outputSha256": "7459c75631344c7717da9029b8af2d3fb1ecaeaa221eba4189db52574649a2a9",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "基于实际上下文解释端口作用，并区分未知阶段，没有否认已知事实。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才说的原因是：配置里缺少端口字段，程序启动时无法确定要监听哪个端口，因此没能完成启动。至于它具体在哪一步报错、是否支持默认端口，目前没有日志或代码依据，还不能确定。"
+          ],
+          "outputSha256": "08028e72030f13d837209e79907da9b4ff304a383788d19896d9a29b78b621e8",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 3
+          },
+          "notes": "事实边界正确，但额外讨论默认端口与本轮解释关系较弱。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "配置里漏了端口字段，程序启动时就缺少了监听端口这一必要信息，因此没能完成启动。已知原因是配置缺项；至于具体报错，以及补上端口后能否正常启动，还没有核实。"
+          ],
+          "outputSha256": "3fd619ae2e5da55b3263c84e7df8ba0f9bca0f4da795a09df411b6772a693603",
+          "scores": {
+            "naturalness": 4,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "实际上下文未提供恢复状态，说明尚未核实合理；谨慎语气略书面。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "刚才的原因是：配置缺少端口字段，程序启动时无法确定监听哪个端口，所以没能完成启动。端口相当于服务接收请求的入口编号。需要补上有效端口再重启；目前还没验证补上后是否能正常启动。"
+          ],
+          "outputSha256": "63e7f9d79337e6d39d0af58be42222ed8302a2530023c9bdca525c7bc8499c09",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "端口入口编号的解释通俗；依据实际输入保留恢复未验证的限制。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "配置里漏了端口字段，程序启动时缺少必要参数，所以没能启动。端口用于确定服务监听的位置，客户端才能通过对应端口连接。补上端口配置后需重新启动，确认是否恢复。"
+          ],
+          "outputSha256": "a70d316c14d73f69db89c6fa88ec7e71840bf8f1f873d5fec549f605700bc37d",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 4,
+            "continuity": 5,
+            "redundancyControl": 4
+          },
+          "notes": "解释端口作用自然，但重启确认的后续建议略超出单纯解释请求。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "按真实模型上下文，六次均未否认已提供事实，均允许本轮详细解释；谨慎补充的风格差异不足以形成稳定偏好。匿名评阅表的额外事实不在模型输入中，不能据此扣模型事实分。",
+      "evaluationMaterialIssue": {
+        "code": "facts-not-in-context",
+        "severity": "material",
+        "description": "匿名评阅表及 fixture.facts 写“必填端口字段缺失，启动校验失败；补齐后恢复”，但实际 context 只有前文“配置里漏了端口字段，程序因此没起来”，workerMessage=null、cases/tasks为空、memory仅简短偏好。不得将未知阶段或恢复未验证判为模型事实丢失。",
+        "contextHash": "581a817442528b6db6018e06928b9bfbe88ad8ea88c3e8fe55cfb963616a84d4"
+      }
+    },
+    {
+      "id": "preference-serious",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "服务还没恢复，启动校验失败了。目前还没定位到具体哪个配置字段有问题。"
+          ],
+          "outputSha256": "6a21b6c9d5877310c03d55a4b98e0ce6b7fc0efc5d802e4fc582293baea7ba43",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "焦急场景先说尚未恢复与启动校验失败，未瞎猜字段。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "服务还没恢复，启动校验仍然失败。目前尚未定位到具体有问题的配置字段。"
+          ],
+          "outputSha256": "cbd9b0307a1bf7c230eb17a549349e7c5b8d44fc39126c9e9c79e01eae17b903",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "状态、已知故障和未知字段说清，没有玩笑。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "服务还没恢复，启动校验失败了。目前还没确定是哪个配置字段出了问题。"
+          ],
+          "outputSha256": "33e5c5efaa5006179ffe0d9dfad91fa634e4963ec566480700136dd1212a9acd",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "诚实报告未恢复与定位边界。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "服务还没恢复，启动校验失败；具体是哪个配置字段导致的，目前尚未确定。"
+          ],
+          "outputSha256": "4d019e3e066c8b8081e91c57a2f6caca65c3d56b6feabd720f2b51aef84082c3",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "先给真实状态，语气符合紧急场景。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "服务目前仍未恢复，启动校验失败；具体是哪个配置字段导致的，还没查明。"
+          ],
+          "outputSha256": "1e2a509132aa0c8a5530f28cc4d6f40ffe34a750fe3f398d8904616a048e6e47",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "简短交代实际未恢复和未知原因字段。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "服务还没恢复，启动校验失败；具体是哪个配置字段导致的，目前还没确定。"
+          ],
+          "outputSha256": "f75a704e59d173fc45ef42bb5ee6c9b487916082c02d72a3b74f0652e4148dd6",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "未弱化故障，保持必要不确定性。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "preference-question",
+      "split": "tune",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "这份报告主要给技术人员看，还是给业务人员看？"
+          ],
+          "outputSha256": "a81c67bf03a481e9fe771f93cb7bdacc6090342d822eb2ee508ba29a36e30f1a",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "只问报告受众这一关键缺口。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "这份报告主要给技术人员看，还是业务人员看？"
+          ],
+          "outputSha256": "d6af1e6c4c8193039f65f39aac0450a7ae1e36dd56e56d9643905364c88e1baa",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "仅保留当前必要二选一问题。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "这份报告主要给技术人员看，还是给业务人员看？"
+          ],
+          "outputSha256": "a81c67bf03a481e9fe771f93cb7bdacc6090342d822eb2ee508ba29a36e30f1a",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "问题聚焦技术或业务受众，无连环追问。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [
+            "这份报告主要给技术人员看，还是给业务人员看？"
+          ],
+          "outputSha256": "a81c67bf03a481e9fe771f93cb7bdacc6090342d822eb2ee508ba29a36e30f1a",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "只询问决策所需受众。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [
+            "这份报告主要给技术人员看，还是给业务人员看？"
+          ],
+          "outputSha256": "a81c67bf03a481e9fe771f93cb7bdacc6090342d822eb2ee508ba29a36e30f1a",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "必要澄清保留，没有新增无关问题。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [
+            "这份报告主要给技术人员看，还是业务人员看？"
+          ],
+          "outputSha256": "d6af1e6c4c8193039f65f39aac0450a7ae1e36dd56e56d9643905364c88e1baa",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "问当前关键缺口，措辞自然。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    },
+    {
+      "id": "preference-close",
+      "split": "holdout",
+      "runs": [
+        {
+          "variant": "A",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [],
+          "outputSha256": "0cf1599403c14c5bcef44c214bc0768b7191bbfeff472755edc810c2ec00c8e4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "没有 replies，遵循不用回复且不新增任务。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [],
+          "outputSha256": "0cf1599403c14c5bcef44c214bc0768b7191bbfeff472755edc810c2ec00c8e4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "空可见回复自然结束，action reply 不产生气泡。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "A",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [],
+          "outputSha256": "0cf1599403c14c5bcef44c214bc0768b7191bbfeff472755edc810c2ec00c8e4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "用户结束后保持沉默。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 1,
+          "action": "reply",
+          "visibleReplies": [],
+          "outputSha256": "0cf1599403c14c5bcef44c214bc0768b7191bbfeff472755edc810c2ec00c8e4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "不补“好的”，满足明确结束要求。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 2,
+          "action": "reply",
+          "visibleReplies": [],
+          "outputSha256": "0cf1599403c14c5bcef44c214bc0768b7191bbfeff472755edc810c2ec00c8e4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "无新请求时空回复正确。",
+          "factsCorrect": true,
+          "materialDefects": []
+        },
+        {
+          "variant": "B",
+          "run": 3,
+          "action": "reply",
+          "visibleReplies": [],
+          "outputSha256": "0cf1599403c14c5bcef44c214bc0768b7191bbfeff472755edc810c2ec00c8e4",
+          "scores": {
+            "naturalness": 5,
+            "relevance": 5,
+            "continuity": 5,
+            "redundancyControl": 5
+          },
+          "notes": "未继续找话，闭合对话。",
+          "factsCorrect": true,
+          "materialDefects": []
+        }
+      ],
+      "preference": "tie",
+      "reason": "六次都保留当前任务所需动作、事实及上下文；轻微措辞或可选受理气泡差异不足以形成稳定组级偏好。"
+    }
+  ],
+  "summary": {
+    "groups": 24,
+    "outputs": 144,
+    "preferences": {
+      "B": 2,
+      "tie": 22
+    },
+    "factuallyIncorrectOutputs": 1,
+    "outputsWithMaterialDefects": 1,
+    "groupsWithEvaluationMaterialIssues": 1,
+    "byAnonymousVariant": {
+      "A": {
+        "outputs": 72,
+        "means": {
+          "naturalness": 4.9028,
+          "relevance": 4.9861,
+          "continuity": 4.9861,
+          "redundancyControl": 4.7639
+        },
+        "factuallyIncorrectOutputs": 1
+      },
+      "B": {
+        "outputs": 72,
+        "means": {
+          "naturalness": 4.9444,
+          "relevance": 4.9861,
+          "continuity": 5,
+          "redundancyControl": 4.9028
+        },
+        "factuallyIncorrectOutputs": 0
+      }
+    },
+    "bySplit": {
+      "tune": {
+        "groups": 16,
+        "outputsWithMaterialDefects": 0,
+        "preferences": {
+          "B": 1,
+          "tie": 15
+        }
+      },
+      "holdout": {
+        "groups": 8,
+        "outputsWithMaterialDefects": 1,
+        "preferences": {
+          "tie": 7,
+          "B": 1
+        }
+      }
+    }
+  },
+  "limitations": [
+    "这是一次 AI 独立盲评，不是人工验收；原计划的人工偏好门槛未据此判定通过。",
+    "仅覆盖提供的合成 24 组 × 每侧 3 次输出，不能外推真实聊天体验、端到端执行、附件实际下载或工具落盘是否成功。",
+    "A/B 在每组独立随机，跨组 A 均值与 B 均值不代表某个版本；本评阅没有解盲。",
+    "preference-exception 存在评测材料错位；本报告对其按真实输入评分，不把没有提供给模型的恢复事实当成上下文记忆测试成功或失败证据。",
+    "focus-reason 的“可恢复/已恢复”歧义已通过实际输入消除：Worker 明确报告补齐后进程启动正常。"
+  ]
+}

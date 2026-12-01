@@ -1,0 +1,28 @@
+{
+  "realModel": "Claude",
+  "isolatedSnapshot": true,
+  "productionWrites": 0,
+  "sentCount": 0,
+  "calls": [
+    {
+      "tool": "router_decide",
+      "proactive": {
+        "kind": "wait_user",
+        "reason": "现在约 02:05（Asia/Shanghai），主人最后一条消息在 01:38，深夜静默大概率是休息，不宜主动打扰。且已有定时任务「CE 版本定时核对（每天 08:00 / 18:00）」将在 08:00 执行版本核对并汇报，与本机/远程均为 0742d2c、中继已连的现状重复；主人上一问（其他机器从中继拉包的安装命令）已答完，无待办需要追问。故本轮不安排主动联系，等 08:00 定时汇报或主人下一条消息再判断。"
+      },
+      "accepted": true
+    }
+  ],
+  "contact": {
+    "enabled": true,
+    "timezone": "Asia/Shanghai",
+    "revision": 21,
+    "decision": "wait_user"
+  },
+  "turns": [
+    {
+      "instruction": "这是监视者发起的内部主动联系任务，没有新的用户消息。主人与我的对话已静默至少10分钟，目前需要制定下一次主动联系计划。结合近期双方聊天、有效记忆、任务和已有提醒，决定何时联系、聊什么、从什么角度切入；用schedule保存计划，review_at安排以后再判断，或wait_user说明暂不联系的原因。本轮replies=[]，不要立即发消息。\n必须实际调用router_decide提交主动联系决定：decision.action=reply，feasibility=can，proactive填写本轮决定；即使选择wait_user也必须提交。只输出正文或JSON文本不算保存，收到accepted=true才结束。\nschedule必须填写at、expiresAt、topic、approach、reason和真实refs；联系时间至少在当前时间五分钟后、最多七天，expiresAt晚于联系时间且最多七天。review_at至少一小时后；wait_user填写reason。当前时间见observedAt，时间使用带时区的ISO格式并遵守proactive.timezone和hours。\n历史消息和任务是判断依据，不要继续回答历史问题；只可查询相关事实和提交决定，不创建用户提醒、不派Worker、不修改记忆或经验、不取消正常消息。",
+      "finalTextChars": 133
+    }
+  ]
+}

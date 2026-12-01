@@ -1,0 +1,87 @@
+{
+  "phase": "before",
+  "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+  "runtimeCounts": {
+    "bot_deletions": 0,
+    "proactive_contacts": 1,
+    "proactive_runs": 3,
+    "settings": 1,
+    "inbox": 2,
+    "cases": 0,
+    "tasks": 0,
+    "task_inputs": 0,
+    "runs": 0,
+    "tool_operations": 0,
+    "outbox": 2,
+    "artifacts": 0,
+    "controls": 3,
+    "uploads": 0,
+    "memories": 0,
+    "memory_log": 0,
+    "experiences": 0,
+    "remote_ops": 0,
+    "automation_jobs": 0,
+    "automation_occurrences": 0,
+    "automation_receipts": 0,
+    "experience_versions": 0,
+    "experience_receipts": 0,
+    "experience_events": 0,
+    "experience_usage": 0,
+    "experience_fts": 0,
+    "memory_receipts": 2,
+    "memory_phase_ends": 0,
+    "memory_events": 8,
+    "memory_tombstones": 0,
+    "memory_fts": 0
+  },
+  "providerMatches": {
+    "queue_1.sqlite": {
+      "queued_items.thread_id": 0,
+      "queued_thread_revisions.thread_id": 0
+    },
+    "logs_2.sqlite": {
+      "logs.thread_id": 148
+    },
+    "memories_1.sqlite": {
+      "stage1_outputs.thread_id": 0
+    },
+    "state_5.sqlite": {
+      "threads.id": 0,
+      "thread_dynamic_tools.thread_id": 0,
+      "thread_attachments.thread_id": 0,
+      "guardian_review_feedback.thread_id": 0,
+      "thread_read_receipts.thread_id": 0,
+      "session_model_ids.session_id": 0
+    },
+    "goals_1.sqlite": {
+      "thread_goals.thread_id": 0,
+      "thread_goal_continuation_deferrals.thread_id": 0
+    }
+  },
+  "sessions": [
+    {
+      "platform": "codex",
+      "id": "01a22294-e109-7cf1-a945-c496095e2df2"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22294-fc82-7ae0-832b-75e9f6ace500"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22295-ac70-73f0-aa5f-d549f70c5a32"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22295-c871-77b3-abe7-23416baf5964"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22298-1273-7ce0-9ea1-6f2fc4429adf"
+    }
+  ],
+  "dedicatedBotDirectoryExists": true,
+  "projectFiles": {
+    "README.md": "9235c1a23a3acc8ab2a668212d03822686aa143056d5cea803a08569e3a5561b"
+  }
+}

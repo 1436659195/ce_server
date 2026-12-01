@@ -1,0 +1,25 @@
+{
+  "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+  "sessions": [
+    {
+      "platform": "codex",
+      "id": "01a22294-e109-7cf1-a945-c496095e2df2"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22294-fc82-7ae0-832b-75e9f6ace500"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22295-ac70-73f0-aa5f-d549f70c5a32"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22295-c871-77b3-abe7-23416baf5964"
+    },
+    {
+      "platform": "codex",
+      "id": "01a22298-1273-7ce0-9ea1-6f2fc4429adf"
+    }
+  ]
+}

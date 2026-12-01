@@ -1,0 +1,33 @@
+{
+  "simulatedAt": "2026-11-29T13:45:00.000Z",
+  "naturalPlanSource": "natural-idle.json",
+  "run": {
+    "kind": "review",
+    "state": "silent",
+    "createdAt": 1795959900000,
+    "evaluatedAt": 1795959900000,
+    "outcome": {
+      "kind": "review_at",
+      "at": "2026-11-29T23:00:00+08:00",
+      "reason": "已有两条未回复气泡（爵士偏好、电影推荐）均已覆盖原计划话题，用户说“先去做点别的”，此刻再发第三条属于催问；今晚已发0条额度充足，等到23:00再看是否有回复或是否适合开口。",
+      "cadence": "normal"
+    }
+  },
+  "sent": [],
+  "contact": {
+    "enabled": true,
+    "timezone": "Asia/Shanghai",
+    "revision": 6,
+    "decision": "review_at",
+    "nextAt": 1795964400000,
+    "frequency": "auto",
+    "cadence": "normal",
+    "unanswered": 0,
+    "policy": {
+      "maxMessagesPerDay": 2,
+      "minGapHours": 4,
+      "earliestSendAt": 1795944892799,
+      "sentToday": 0
+    }
+  }
+}

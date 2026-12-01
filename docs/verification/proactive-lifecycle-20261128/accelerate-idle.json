@@ -1,0 +1,41 @@
+{
+  "isolationRoot": "/tmp/ce-completion-browser-lLYchj",
+  "mode": "idle",
+  "reason": "accelerate only isolated test timings; do not wait ten/thirty real minutes",
+  "before": {
+    "id": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "ownerId": "0d102b3c-7959-47bf-af90-59701e3bcb7d",
+    "groupId": "g_4a7bb5fe145f",
+    "directory": "/tmp/ce-completion-browser-lLYchj/project/workspace",
+    "policyRevision": 1,
+    "revision": 3,
+    "conversationRevision": 2,
+    "decision": {
+      "kind": "unplanned"
+    },
+    "failures": 0,
+    "lastVisibleAt": 1795876568203,
+    "lastOwnerAt": 1795876558914,
+    "timezone": "UTC",
+    "nextCheckAt": 1795877168203
+  },
+  "after": {
+    "id": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "ownerId": "0d102b3c-7959-47bf-af90-59701e3bcb7d",
+    "groupId": "g_4a7bb5fe145f",
+    "directory": "/tmp/ce-completion-browser-lLYchj/project/workspace",
+    "policyRevision": 1,
+    "revision": 4,
+    "conversationRevision": 2,
+    "decision": {
+      "kind": "unplanned"
+    },
+    "failures": 0,
+    "lastVisibleAt": 1795875965266,
+    "lastOwnerAt": 1795875905266,
+    "timezone": "UTC",
+    "nextCheckAt": 1795876625265
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "testRoots": [
+    "/tmp/ce-completion-browser-K5KuqG",
+    "/tmp/ce-completion-browser-lLYchj"
+  ],
+  "stoppedTestPids": [
+    650651,
+    650675,
+    650885,
+    650945,
+    650952,
+    650985,
+    670093
+  ],
+  "remainingTestProcesses": [],
+  "remainingTestProcessCount": 0,
+  "temporaryHomesAndProviderConfigurationsRemoved": true,
+  "temporaryEnvironmentsRemoved": true,
+  "browserSessionsClosed": [
+    "ce-completion-1128",
+    "ce-completion-1128-v2"
+  ],
+  "archivedEvidencePreserved": true,
+  "productionUnchangedByTest": true
+}

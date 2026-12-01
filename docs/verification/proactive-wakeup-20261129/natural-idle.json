@@ -1,0 +1,382 @@
+{
+  "passed": true,
+  "mode": "browser + compiled deployed CE + natural 10-minute idle + real Claude",
+  "botName": "监视者实测1129",
+  "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+  "clockModified": false,
+  "manuallyTriggered": false,
+  "lastOwnerAt": 1795889766208,
+  "lastVisibleAt": 1795889778228,
+  "expectedWakeAt": 1795890378228,
+  "contact": {
+    "decision": {
+      "kind": "scheduled",
+      "at": 1795917600000,
+      "expiresAt": 1796004000000,
+      "topic": "本地测试页面按钮点击无反应的排查进展",
+      "approach": "以搭档身份简短回访：先问那半小时自查有没有结论，重点确认两件事——点击回调到底有没有被触发（debugger/log 是否命中）、元素是否在绑定前还不存在或被上层元素拦截；若仍未解决，请其贴一段绑定代码片段一起看，只给思路不改文件。",
+      "reason": "主人说自己先排查半小时，当前已静默十分钟以上，且是深夜（约凌晨2点半），不宜立即打扰；安排在上午确认进展，既给出足够自查时间，也不显得催促。",
+      "refs": [
+        {
+          "kind": "message",
+          "id": "msg_0d423a0a-8229-4f15-ac65-2d04ae933a41"
+        }
+      ]
+    },
+    "timezone": "Asia/Shanghai",
+    "hours": null,
+    "revision": 4,
+    "conversationRevision": 2,
+    "nextCheckAt": 1795917600000,
+    "failures": 0,
+    "daily": {
+      "date": "2026-11-29",
+      "evaluations": 1,
+      "sent": 0
+    }
+  },
+  "runs": [
+    {
+      "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+      "kind": "plan",
+      "state": "silent",
+      "createdAt": 1795890380068,
+      "finishedAt": 1795890395952
+    }
+  ],
+  "wakeDelayMs": 1840,
+  "inboxCount": 1,
+  "automationJobCount": 0,
+  "outbox": [
+    {
+      "id": "reply_f244569b-5210-478b-8052-555ca656b1b4",
+      "author": "router",
+      "purpose": "chat",
+      "text": "一句建议：先在点击回调第一行打个 debugger 或 console.log，确认回调到底有没有被触发——如果没触发，多半是元素在绑定前还不存在（脚本早于 DOM），或者点击被上层元素拦住了。",
+      "state": "sent",
+      "createdAt": 1795889778215
+    }
+  ],
+  "sampleCount": 284,
+  "samples": [
+    {
+      "observedAt": 1795889830287,
+      "idleSeconds": 52.06,
+      "remainingSeconds": 547.94,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795889860307,
+      "idleSeconds": 82.08,
+      "remainingSeconds": 517.92,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795889890320,
+      "idleSeconds": 112.09,
+      "remainingSeconds": 487.91,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795889920334,
+      "idleSeconds": 142.11,
+      "remainingSeconds": 457.89,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795889950348,
+      "idleSeconds": 172.12,
+      "remainingSeconds": 427.88,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795889980361,
+      "idleSeconds": 202.13,
+      "remainingSeconds": 397.87,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890010374,
+      "idleSeconds": 232.15,
+      "remainingSeconds": 367.85,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890040388,
+      "idleSeconds": 262.16,
+      "remainingSeconds": 337.84,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890070401,
+      "idleSeconds": 292.17,
+      "remainingSeconds": 307.83,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890100415,
+      "idleSeconds": 322.19,
+      "remainingSeconds": 277.81,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890130429,
+      "idleSeconds": 352.2,
+      "remainingSeconds": 247.8,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890160442,
+      "idleSeconds": 382.21,
+      "remainingSeconds": 217.79,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890190456,
+      "idleSeconds": 412.23,
+      "remainingSeconds": 187.77,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890220470,
+      "idleSeconds": 442.24,
+      "remainingSeconds": 157.76,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890250484,
+      "idleSeconds": 472.26,
+      "remainingSeconds": 127.74,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890280498,
+      "idleSeconds": 502.27,
+      "remainingSeconds": 97.73,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890310512,
+      "idleSeconds": 532.28,
+      "remainingSeconds": 67.72,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890340526,
+      "idleSeconds": 562.3,
+      "remainingSeconds": 37.7,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890370540,
+      "idleSeconds": 592.31,
+      "remainingSeconds": 7.69,
+      "decision": "unplanned",
+      "runs": [],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890380545,
+      "idleSeconds": 602.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890382546,
+      "idleSeconds": 604.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890384547,
+      "idleSeconds": 606.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890386548,
+      "idleSeconds": 608.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890388549,
+      "idleSeconds": 610.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890390550,
+      "idleSeconds": 612.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890392551,
+      "idleSeconds": 614.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890394552,
+      "idleSeconds": 616.32,
+      "remainingSeconds": 0,
+      "decision": "unplanned",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "running",
+          "createdAt": 1795890380068
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    },
+    {
+      "observedAt": 1795890396553,
+      "idleSeconds": 618.33,
+      "remainingSeconds": 0,
+      "decision": "scheduled",
+      "runs": [
+        {
+          "id": "03c5150a-a306-407d-8b25-f5b668a12dd2",
+          "kind": "plan",
+          "state": "silent",
+          "createdAt": 1795890380068,
+          "finishedAt": 1795890395952
+        }
+      ],
+      "running": true,
+      "wsConnected": true
+    }
+  ],
+  "planVisibleInApp": true,
+  "planPreservedAfterBrowserReload": true,
+  "browserErrors": []
+}

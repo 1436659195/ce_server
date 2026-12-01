@@ -1,0 +1,10 @@
+{
+  "running": true,
+  "wsConnected": true,
+  "decisionAfterRestart": [
+    {
+      "kind": "disabled"
+    }
+  ],
+  "pid": 666683
+}

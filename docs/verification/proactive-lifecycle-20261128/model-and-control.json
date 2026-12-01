@@ -1,0 +1,166 @@
+{
+  "proactive_contacts": [
+    {
+      "id": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "ownerId": "0d102b3c-7959-47bf-af90-59701e3bcb7d",
+      "groupId": "g_4a7bb5fe145f",
+      "directory": "/tmp/ce-completion-browser-lLYchj/project/workspace",
+      "policyRevision": 1,
+      "revision": 11,
+      "conversationRevision": 4,
+      "decision": {
+        "kind": "disabled"
+      },
+      "failures": 0,
+      "lastVisibleAt": 1795876087463,
+      "lastOwnerAt": 1795876027463,
+      "timezone": "UTC",
+      "daily": {
+        "date": "2026-11-28",
+        "evaluations": 2,
+        "sent": 0
+      }
+    }
+  ],
+  "proactive_runs": [
+    {
+      "id": "f8ce3c50-9d2e-4abe-8718-9c6168ebbfdf",
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "kind": "plan",
+      "contactRevision": 4,
+      "conversationRevision": 2,
+      "state": "silent",
+      "createdAt": 1795876627101,
+      "decision": {
+        "kind": "unplanned"
+      },
+      "finishedAt": 1795876633374
+    },
+    {
+      "id": "fc56876f-65f1-42c8-bd2c-1af665543b2f",
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "kind": "plan",
+      "contactRevision": 6,
+      "conversationRevision": 3,
+      "state": "silent",
+      "createdAt": 1795876717620,
+      "decision": {
+        "kind": "unplanned"
+      },
+      "finishedAt": 1795876717620
+    },
+    {
+      "id": "94a673b6-0ead-403c-9d03-36214415a05d",
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "kind": "review",
+      "contactRevision": 9,
+      "conversationRevision": 4,
+      "state": "silent",
+      "createdAt": 1795876749108,
+      "decision": {
+        "kind": "scheduled",
+        "at": 1795876747462,
+        "expiresAt": 1795883897179,
+        "topic": "HTTP请求30秒超时的服务端日志排查进展",
+        "approach": "先核对用户是否已反馈或问题已解决；若仍无结果，简短询问服务端日志是否发现请求及耗时线索。",
+        "reason": "用户明确允许半小时后主动跟进，并说明不创建提醒。",
+        "refs": [
+          {
+            "kind": "message",
+            "id": "msg_9b5d0dcc-ed7b-4043-96c0-d639b22f1d67"
+          }
+        ]
+      },
+      "finishedAt": 1795876758630
+    }
+  ],
+  "outbox": [
+    {
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "groupId": "g_4a7bb5fe145f",
+      "inputId": "msg_7300adf9-8eb8-4ec8-9ed4-58ee404a77ab",
+      "author": "router",
+      "purpose": "chat",
+      "key": "msg_7300adf9-8eb8-4ec8-9ed4-58ee404a77ab:router",
+      "policyRevision": 1,
+      "text": "先查目标服务在同一时间的访问日志，确认请求是否到达、处理耗时是否超过30秒。",
+      "format": "plain",
+      "replyGroupId": "msg_7300adf9-8eb8-4ec8-9ed4-58ee404a77ab:router",
+      "bubbleIndex": 0,
+      "id": "reply_d6782410-e55d-450d-846b-f0f2bdd399f9",
+      "createdAt": 1795876568189,
+      "state": "sent",
+      "attemptedAt": 1795876568191,
+      "sentAt": 1795876568202,
+      "sentOrder": 1
+    },
+    {
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "groupId": "g_4a7bb5fe145f",
+      "inputId": "msg_9b5d0dcc-ed7b-4043-96c0-d639b22f1d67",
+      "author": "router",
+      "purpose": "chat",
+      "key": "msg_9b5d0dcc-ed7b-4043-96c0-d639b22f1d67:router",
+      "policyRevision": 1,
+      "text": "好，你先查；如果还没回来，我半小时后问问进展。",
+      "format": "plain",
+      "replyGroupId": "msg_9b5d0dcc-ed7b-4043-96c0-d639b22f1d67:router",
+      "bubbleIndex": 0,
+      "id": "reply_99101e07-8cfc-4d7d-b7ed-3b3e4fc33239",
+      "createdAt": 1795876717621,
+      "state": "sent",
+      "attemptedAt": 1795876717623,
+      "sentAt": 1795876717629,
+      "sentOrder": 2
+    }
+  ],
+  "controls": [
+    {
+      "id": "session-cleanup:8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "sessions": [
+        {
+          "platform": "codex",
+          "id": "01a22294-e109-7cf1-a945-c496095e2df2"
+        },
+        {
+          "platform": "codex",
+          "id": "01a22294-fc82-7ae0-832b-75e9f6ace500"
+        },
+        {
+          "platform": "codex",
+          "id": "01a22295-ac70-73f0-aa5f-d549f70c5a32"
+        },
+        {
+          "platform": "codex",
+          "id": "01a22295-c871-77b3-abe7-23416baf5964"
+        },
+        {
+          "platform": "codex",
+          "id": "01a22298-1273-7ce0-9ea1-6f2fc4429adf"
+        }
+      ]
+    },
+    {
+      "id": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a:d4ea308a-1db0-4967-9e97-40c7431eaab8",
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "result": {
+        "enabled": true,
+        "timezone": "UTC",
+        "revision": 3,
+        "decision": "unplanned"
+      }
+    },
+    {
+      "id": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a:9017ca0b-c48e-46a4-a71c-70d4f34eb0b0",
+      "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+      "result": {
+        "enabled": false,
+        "timezone": "UTC",
+        "revision": 11,
+        "decision": "disabled"
+      }
+    }
+  ]
+}

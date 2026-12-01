@@ -1,0 +1,347 @@
+{
+  "passed": true,
+  "verifiedAt": "2026-11-28T18:10:47.076976+00:00",
+  "sustainedHealthSeconds": 66.17,
+  "samples": [
+    {
+      "elapsedSeconds": 0.01,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 2.02,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 4.02,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 6.02,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 8.03,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 10.03,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 12.04,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 14.04,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 16.05,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 18.05,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 20.06,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 22.06,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 24.07,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 26.07,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 28.08,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 30.08,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 32.09,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 34.09,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 36.1,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 38.1,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 40.1,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 42.11,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 44.11,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 46.12,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 48.12,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 50.13,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 52.13,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 54.14,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 56.14,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 58.15,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 60.15,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 62.16,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 64.16,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    },
+    {
+      "elapsedSeconds": 66.17,
+      "pid": 1002461,
+      "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+      "running": true,
+      "wsConnected": true,
+      "mainPid": 1002461,
+      "restarts": 0,
+      "active": true
+    }
+  ]
+}

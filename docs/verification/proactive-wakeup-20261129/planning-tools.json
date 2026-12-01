@@ -1,0 +1,20 @@
+{
+  "events": [
+    {
+      "timestamp": "2026-11-28T18:26:32.515Z",
+      "debug": "Calling MCP tool: router_decide"
+    },
+    {
+      "timestamp": "2026-11-28T18:26:32.521Z",
+      "debug": "Tool 'router_decide' failed after 0s: 主动联系轮必须提交独立联系决定，不得派工或控制其他消息"
+    },
+    {
+      "timestamp": "2026-11-28T18:26:35.950Z",
+      "debug": "Calling MCP tool: router_decide"
+    },
+    {
+      "timestamp": "2026-11-28T18:26:35.957Z",
+      "debug": "Tool 'router_decide' completed successfully in 7ms"
+    }
+  ]
+}

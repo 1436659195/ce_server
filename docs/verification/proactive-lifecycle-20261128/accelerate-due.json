@@ -1,0 +1,73 @@
+{
+  "isolationRoot": "/tmp/ce-completion-browser-lLYchj",
+  "mode": "due",
+  "reason": "accelerate only isolated test timings; do not wait ten/thirty real minutes",
+  "before": {
+    "id": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "ownerId": "0d102b3c-7959-47bf-af90-59701e3bcb7d",
+    "groupId": "g_4a7bb5fe145f",
+    "directory": "/tmp/ce-completion-browser-lLYchj/project/workspace",
+    "policyRevision": 1,
+    "revision": 8,
+    "conversationRevision": 4,
+    "decision": {
+      "kind": "scheduled",
+      "at": 1795878497179,
+      "expiresAt": 1795883897179,
+      "topic": "HTTP请求30秒超时的服务端日志排查进展",
+      "approach": "先核对用户是否已反馈或问题已解决；若仍无结果，简短询问服务端日志是否发现请求及耗时线索。",
+      "reason": "用户明确允许半小时后主动跟进，并说明不创建提醒。",
+      "refs": [
+        {
+          "kind": "message",
+          "id": "msg_9b5d0dcc-ed7b-4043-96c0-d639b22f1d67"
+        }
+      ]
+    },
+    "failures": 0,
+    "lastVisibleAt": 1795876717631,
+    "lastOwnerAt": 1795876697181,
+    "timezone": "UTC",
+    "daily": {
+      "date": "2026-11-28",
+      "evaluations": 1,
+      "sent": 0
+    },
+    "nextCheckAt": 1795878497179
+  },
+  "after": {
+    "id": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "botId": "8d0247a4-6988-441f-ad72-5a4ee9d3ba9a",
+    "ownerId": "0d102b3c-7959-47bf-af90-59701e3bcb7d",
+    "groupId": "g_4a7bb5fe145f",
+    "directory": "/tmp/ce-completion-browser-lLYchj/project/workspace",
+    "policyRevision": 1,
+    "revision": 9,
+    "conversationRevision": 4,
+    "decision": {
+      "kind": "scheduled",
+      "at": 1795876747462,
+      "expiresAt": 1795883897179,
+      "topic": "HTTP请求30秒超时的服务端日志排查进展",
+      "approach": "先核对用户是否已反馈或问题已解决；若仍无结果，简短询问服务端日志是否发现请求及耗时线索。",
+      "reason": "用户明确允许半小时后主动跟进，并说明不创建提醒。",
+      "refs": [
+        {
+          "kind": "message",
+          "id": "msg_9b5d0dcc-ed7b-4043-96c0-d639b22f1d67"
+        }
+      ]
+    },
+    "failures": 0,
+    "lastVisibleAt": 1795876087463,
+    "lastOwnerAt": 1795876027463,
+    "timezone": "UTC",
+    "daily": {
+      "date": "2026-11-28",
+      "evaluations": 1,
+      "sent": 0
+    },
+    "nextCheckAt": 1795876747462
+  }
+}

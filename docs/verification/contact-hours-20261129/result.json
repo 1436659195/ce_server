@@ -1,0 +1,66 @@
+{
+  "date": "2026-11-29",
+  "backendTests": {
+    "pass": 812,
+    "fail": 0
+  },
+  "compiledDaemonTests": {
+    "pass": 4,
+    "fail": 0
+  },
+  "frontendAffectedTests": {
+    "pass": 178,
+    "fail": 0
+  },
+  "typecheck": "passed backend and frontend",
+  "appBuild": "passed tsc/eslint/vite/capacitor/Gradle",
+  "apk": {
+    "path": "ce-platform-social/releases/agent-net-2026-11-29-contact-hours.apk",
+    "versionCode": 141,
+    "sha256": "069dc615ee069642e1ad44e7e35e5635eb9e3d7a912805180bd29618b4e0b5b5"
+  },
+  "browser": {
+    "isolatedCE": true,
+    "realModel": true,
+    "createdAndInitialized": true,
+    "customHours": {
+      "timezone": "America/New_York",
+      "start": "22:30",
+      "end": "07:15"
+    },
+    "customReloadConfirmed": true,
+    "clearToAllDayConfirmed": true,
+    "allDayAfterDaemonRestartAndReloadConfirmed": true,
+    "chatAfterRestart": "已收到。",
+    "retiredAndBusinessDataPurged": true,
+    "browserErrors": []
+  },
+  "deployment": {
+    "sourceSha256": "9e697ee27aa54055abd416eaf5a32ba4a43b61c9a51c88b285ccc04dcd27ebf2",
+    "version": "v0.1.0-directory-approval.0742d2c.contact-hours.9e697ee27a",
+    "stagedBinary": "/data/AI-project/personal_xm/coding_everywhere_v2/ce-server-repo/dist/ce-linux-x64.proactive-hours-staged",
+    "binarySha256": "815896c1f6cd21184e2a5a3dbdfafb946cbc86074d2afd1d3a2856d4d871d768",
+    "seconds": 66.16,
+    "samples": 33,
+    "pid": 926979,
+    "wsConnected": true,
+    "restarts": 0,
+    "terminalsPreserved": 75,
+    "pairingPreserved": true,
+    "backup": "/root/.ce/backups/contact-hours-config-20261129-011441"
+  },
+  "realBotProactive": {
+    "timezone": "Asia/Shanghai",
+    "decision": {
+      "kind": "wait_user",
+      "reason": "CE 版本核对已由每天 08:00/18:00 的定时任务覆盖，上次核对（00:54）已确认两边版本同步一致；没有需要主动联系的新话题，等主人有新要求再跟进。"
+    },
+    "daily": {
+      "date": "2026-11-29",
+      "evaluations": 1,
+      "sent": 0
+    },
+    "failures": 0
+  },
+  "physicalDevice": "APK built; no phone install or notification-display claim"
+}

@@ -26,6 +26,13 @@ Thumbs.db
 .idea/
 *.swp
 
+# 构建产物与部署快照(各数百 MB,只记录 README/哈希,二进制不进 git)
+releases/
+.deployments/
+
+# 排查用的临时工作目录(.task-*;结论写进 docs/verification,过程目录不进 git)
+.task-*/
+
 # CodeGraph 本地索引(不进 git)
 .codegraph/
 .ipynb_checkpoints/

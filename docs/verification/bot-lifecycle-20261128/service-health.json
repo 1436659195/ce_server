@@ -1,0 +1,12 @@
+{
+  "production": {
+    "running": true,
+    "pid": 205777,
+    "wsConnected": true
+  },
+  "isolated": {
+    "running": true,
+    "pid": 425240,
+    "wsConnected": true
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "testProcessesStopped": {
+    "daemon": true,
+    "jupyter": true,
+    "relay": true
+  },
+  "testChildrenRemaining": [],
+  "temporaryEnvironmentRemoved": true,
+  "productionPid": 205777,
+  "productionWsConnected": true
+}

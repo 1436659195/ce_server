@@ -1,0 +1,13 @@
+{
+  "botId": "5096f9c0-ee2e-45c9-8dfa-5eb931de27ff",
+  "timezone": "America/New_York",
+  "hours": {
+    "start": "22:30",
+    "end": "07:15"
+  },
+  "revision": 2,
+  "decision": {
+    "kind": "unplanned"
+  },
+  "enabled": true
+}

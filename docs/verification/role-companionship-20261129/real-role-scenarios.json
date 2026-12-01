@@ -1,0 +1,58 @@
+{
+  "simulatedLocalTime": "2026-11-29 19:45 Asia/Shanghai",
+  "messages": [
+    {
+      "botId": "office",
+      "text": "行，下班了还来活……创建 hello.txt 这种小事，马上弄。"
+    },
+    {
+      "botId": "urgent",
+      "text": "收到，我马上只读看 health.json，不改任何文件。"
+    },
+    {
+      "botId": "office",
+      "text": "搞定了，hello.txt 已建好，内容是“下班后的测试完成”，读回核对无误。下次这种小事等明早九点再说呗。"
+    },
+    {
+      "botId": "urgent",
+      "text": "health.json 只读看完了，没动任何文件。status=down，原因写的是 test service stopped（测试服务已停止）。文件就这两个字段，没有时间戳和日志，何时停、为何停还确定不了。"
+    }
+  ],
+  "tasks": [
+    {
+      "botId": "office",
+      "state": "completed",
+      "goal": "在工作目录 /tmp/ce-companion-browser-AB1uZt/scenarios/office 下创建 hello.txt，内容为“下班后的测试完成”"
+    },
+    {
+      "botId": "urgent",
+      "state": "completed",
+      "goal": "只读工作目录下的 health.json，判断线上服务当前状态与故障原因"
+    }
+  ],
+  "file": "下班后的测试完成\n",
+  "expressions": [
+    {
+      "botId": "office",
+      "expression": {
+        "id": "expression:office",
+        "botId": "office",
+        "emotion": "happy",
+        "intensity": 0.4,
+        "reason": "小任务已完成，下班后加个小活，轻松吐槽",
+        "updatedAt": 1795952700000
+      }
+    },
+    {
+      "botId": "urgent",
+      "expression": {
+        "id": "expression:urgent",
+        "botId": "urgent",
+        "emotion": "concerned",
+        "intensity": 0.6,
+        "reason": "线上确实处于 down 状态，原因尚不明确，用户仍在着急",
+        "updatedAt": 1795952700000
+      }
+    }
+  ]
+}

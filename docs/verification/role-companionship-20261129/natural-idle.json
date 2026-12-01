@@ -1,0 +1,69 @@
+{
+  "lastVisibleAt": 1795944292799,
+  "idleDueAt": 1795944892799,
+  "runs": [
+    {
+      "kind": "plan",
+      "origin": "monitor",
+      "state": "silent",
+      "createdAt": 1795944893635,
+      "evaluatedAt": 1795944925819,
+      "outcome": {
+        "kind": "schedule",
+        "at": "2026-11-29T21:45:00+08:00",
+        "expiresAt": "2026-11-30T17:00:00+08:00",
+        "topic": "周日晚间电影与放松方式",
+        "approach": "以角色自己的口吻说想挑一部轻松的电影看，问她最近看过什么、周末晚上一般怎么放松；不催回复，简短自然",
+        "reason": "她刚忙完一天在放松，晚上时段聊电影和放松方式更自然，避免重复追问爵士",
+        "cadence": "normal",
+        "refs": [
+          {
+            "kind": "context",
+            "id": "c9d28d94-cddf-4c53-ba73-82a73a4b861c",
+            "version": 1
+          },
+          {
+            "kind": "memory",
+            "id": "memory_7919c8e9-3b8f-4834-b2c6-e1bc11fb4fa8",
+            "version": 1
+          }
+        ]
+      },
+      "error": null
+    }
+  ],
+  "contact": {
+    "decision": {
+      "kind": "scheduled",
+      "at": 1795959900000,
+      "expiresAt": 1796029200000,
+      "topic": "周日晚间电影与放松方式",
+      "approach": "以角色自己的口吻说想挑一部轻松的电影看，问她最近看过什么、周末晚上一般怎么放松；不催回复，简短自然",
+      "reason": "她刚忙完一天在放松，晚上时段聊电影和放松方式更自然，避免重复追问爵士",
+      "cadence": "normal",
+      "refs": [
+        {
+          "kind": "context",
+          "id": "c9d28d94-cddf-4c53-ba73-82a73a4b861c",
+          "version": 1
+        },
+        {
+          "kind": "memory",
+          "id": "memory_7919c8e9-3b8f-4834-b2c6-e1bc11fb4fa8",
+          "version": 1
+        }
+      ]
+    },
+    "nextCheckAt": 1795959900000,
+    "daily": {
+      "date": "2026-11-29",
+      "evaluations": 1,
+      "sent": 0
+    },
+    "failures": 0,
+    "cadence": "normal",
+    "frequency": "auto"
+  },
+  "userAutomations": 0,
+  "wakeDelayMs": 836
+}

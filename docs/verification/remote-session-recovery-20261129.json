@@ -1,0 +1,33 @@
+{
+  "passed": true,
+  "remote": "ce服务维护@个人服务器",
+  "initial": {
+    "state": "done",
+    "exitCode": 0,
+    "directory": "/root/ce_server",
+    "opId": "op2"
+  },
+  "recovered": {
+    "state": "done",
+    "exitCode": 0,
+    "directory": "/root/ce_server",
+    "opId": "op4"
+  },
+  "sharedConcurrentSession": true,
+  "connections": 3,
+  "remoteRestarted": false,
+  "commands": [
+    "pwd",
+    "pwd"
+  ],
+  "disconnectSimulation": "local cliLeft callback; real relay, grant, E2E, RPC and remote terminal",
+  "sourceSha256": "a3781319834ba5b004de0e069c0c60fc1a3bf37f820978a6a37bc06a978c383a",
+  "existingTerminalsBefore": [
+    "3"
+  ],
+  "existingTerminalsAfter": [
+    "3"
+  ],
+  "diagnosticTerminalsRemoved": true,
+  "verifiedAt": "2026-11-28T16:12:23.519Z"
+}

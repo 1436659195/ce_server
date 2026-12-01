@@ -1,0 +1,54 @@
+{
+  "clock": "accelerated isolated host clock; all decisions and messages from real Claude",
+  "sent": [
+    {
+      "text": "泡杯茶挺好，忙完一天就该给自己留点松弛的时间。",
+      "proactive": false
+    },
+    {
+      "text": "茶泡上了吗～ 我最近觉得边喝茶边听点慢歌特别搭，电影的话倒想重温一部老的，不用动脑那种。",
+      "proactive": true
+    }
+  ],
+  "runs": [
+    {
+      "kind": "plan",
+      "origin": "monitor",
+      "state": "silent",
+      "createdAt": 1795945200001,
+      "evaluatedAt": 1795945200001,
+      "outcome": {
+        "kind": "schedule",
+        "at": "2026-11-29T18:40:00+08:00",
+        "expiresAt": "2026-11-29T23:59:00+08:00",
+        "topic": "茶余放松：最近在听的歌或想看的电影",
+        "approach": "顺着主人忙完泡茶放松的情境，用轻松口吻分享自己对音乐/电影的看法，开一个新话题，不追问忙不忙",
+        "reason": "主人正在放松，无待办；按角色喜欢主动开启轻松话题的习惯，隔一小时再联系避免打扰",
+        "cadence": "normal",
+        "refs": [
+          {
+            "kind": "context",
+            "id": "positive-companion",
+            "version": 1
+          },
+          {
+            "kind": "message",
+            "id": "msg_6eb64b1e-bc40-40ad-889c-2e27c3727eb7"
+          }
+        ]
+      }
+    },
+    {
+      "kind": "review",
+      "origin": "monitor",
+      "state": "sent",
+      "createdAt": 1795948800000,
+      "evaluatedAt": 1795948800000,
+      "outcome": {
+        "kind": "send",
+        "reason": "计划到期，事项无变化：主人茶余放松，无待办无提醒，今日额度未用，按角色兴趣开启轻松新话题"
+      }
+    }
+  ],
+  "automations": 0
+}

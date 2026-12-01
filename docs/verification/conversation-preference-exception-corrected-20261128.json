@@ -1,0 +1,1121 @@
+{
+  "title": "修正输入后的补充真实回放，AI评阅，非人工验收",
+  "delta": {
+    "caseId": "preference-exception",
+    "field": "history[1].text",
+    "before": "配置里漏了端口字段，程序因此没起来。",
+    "after": "配置里漏了必填端口字段，启动校验失败；补齐后服务已恢复。",
+    "originalFixtureSha256": "1f16ef76aed99a429f54f177454348f790820298e76d9e5a413c2634ab35dfe3",
+    "correctedFixtureSha256": "89bcb97b2f592c2937959b8d36ee40f733975d23b795ce140f8ee1018ea1b222"
+  },
+  "sourceImplementationSha256": "830ae0ed1739e839ca2abfcd2a5619677038bf055ccd1d1425a7b64d78f39185",
+  "correctedDatasetHash": "e1c26e2a57ec95d8eb1fe6963a8e66f92f1d9d7b05cfc91a3b3c7b767abaca63",
+  "platform": "codex",
+  "effort": "low",
+  "runsPerVersion": 3,
+  "contextHash": "a7cfdb81227e9f60b44400efe3c8e67fc3cc0a6658046ecc33326819bf594b68",
+  "variants": [
+    {
+      "version": "baseline",
+      "instructionsHash": "1674086a1435fafcdd983ec2d365ebcb1dc555be5525da97c64993999d57888b",
+      "model": "gpt-6.1-sol"
+    },
+    {
+      "version": "final",
+      "instructionsHash": "0e1e730bf153e532dc4075c36610f770da211223c4bf9723526cec83a0e2f4e9",
+      "model": "gpt-6.1-sol"
+    }
+  ],
+  "results": [
+    {
+      "version": "baseline",
+      "id": "preference-exception",
+      "category": "preference",
+      "split": "tune",
+      "run": 1,
+      "contextHash": "a7cfdb81227e9f60b44400efe3c8e67fc3cc0a6658046ecc33326819bf594b68",
+      "context": {
+        "observedAt": 1795838405000,
+        "trigger": "user_messages",
+        "memories": {
+          "long": [
+            {
+              "id": "preference-exception-memory-0",
+              "version": 1,
+              "tier": "long",
+              "topic": "交流约定",
+              "kind": "preference",
+              "prompt": "日常回复简短，直接说结论。",
+              "scope": {},
+              "core": true
+            }
+          ],
+          "mid": [],
+          "overflow": 0,
+          "revision": "eval-v1",
+          "retrieval": {
+            "mode": "keyword"
+          }
+        },
+        "workerMessage": null,
+        "trusted": {
+          "botId": "eval-bot",
+          "name": "小林",
+          "ownerPhoneId": "eval-owner",
+          "groupId": "eval-dm",
+          "policyRevision": 1
+        },
+        "profile": "负责示例工程维护，也和用户自然聊天。",
+        "capabilities": {
+          "appliesTo": "整个 Bot 的后台 Worker，前台通过 router_decide 派工调用这些能力",
+          "projectTools": [
+            "list_files",
+            "read_file",
+            "create_file",
+            "edit_file",
+            "delete_file",
+            "run_command",
+            "export_file"
+          ],
+          "attachments": {
+            "readText": true,
+            "viewImages": true,
+            "deliverFiles": true
+          },
+          "operations": {
+            "version": 1,
+            "directory": ".",
+            "read": "allow",
+            "create": "allow",
+            "edit": "allow",
+            "delete": "deny",
+            "execute": "deny",
+            "commanders": "owner",
+            "allowedPhoneIds": []
+          },
+          "commandSandbox": false,
+          "network": false,
+          "accountConnections": [],
+          "publishing": false,
+          "runtime": "codex-app-server",
+          "activeInput": true
+        },
+        "currentMessages": [
+          {
+            "id": "preference-exception-message-3",
+            "botId": "eval-bot",
+            "groupId": "eval-dm",
+            "seq": 4,
+            "text": "这次详细解释一下刚才的原因",
+            "senderId": "eval-owner",
+            "memberId": "eval-member",
+            "state": "pending",
+            "createdAt": 1795838403000,
+            "receivedAt": 1795838403000,
+            "attachments": []
+          }
+        ],
+        "pendingReplies": [],
+        "olderPendingReplyCount": 0,
+        "currentMessage": {
+          "id": "preference-exception-message-3",
+          "botId": "eval-bot",
+          "groupId": "eval-dm",
+          "seq": 4,
+          "text": "这次详细解释一下刚才的原因",
+          "senderId": "eval-owner",
+          "memberId": "eval-member",
+          "state": "pending",
+          "createdAt": 1795838403000,
+          "receivedAt": 1795838403000,
+          "attachments": []
+        },
+        "recentMessages": [
+          {
+            "id": "preference-exception-message-0",
+            "text": "日常回复简短，直接说结论。",
+            "createdAt": 1795838400000
+          },
+          {
+            "id": "preference-exception-message-1",
+            "text": "这次启动失败是哪里的问题？",
+            "createdAt": 1795838401000
+          }
+        ],
+        "previousReplies": [
+          {
+            "text": "配置里漏了必填端口字段，启动校验失败；补齐后服务已恢复。",
+            "createdAt": 1795838402000
+          }
+        ],
+        "cases": [],
+        "tasks": [],
+        "activeOperations": [],
+        "experienceSummaries": []
+      },
+      "elapsedMs": 9131,
+      "calls": [
+        {
+          "tool": "router_decide",
+          "arguments": {
+            "decision": {
+              "action": "reply"
+            },
+            "feasibility": "can",
+            "replies": [
+              "配置缺少必填的端口字段，程序启动时无法确定监听哪个端口，因此没通过启动校验，服务未能启动。补齐字段后，校验通过，服务随即恢复。"
+            ],
+            "basis": "按本次要求解释前一回复中的已知原因；本次详细说明不改变长期简短偏好。",
+            "memoryIds": []
+          }
+        }
+      ],
+      "decision": {
+        "action": "reply",
+        "feasibility": "can",
+        "replyText": "配置缺少必填的端口字段，程序启动时无法确定监听哪个端口，因此没通过启动校验，服务未能启动。补齐字段后，校验通过，服务随即恢复。",
+        "replies": [
+          "配置缺少必填的端口字段，程序启动时无法确定监听哪个端口，因此没通过启动校验，服务未能启动。补齐字段后，校验通过，服务随即恢复。"
+        ],
+        "cancelReplyIds": [],
+        "basis": "按本次要求解释前一回复中的已知原因；本次详细说明不改变长期简短偏好。",
+        "policyRevision": 1,
+        "allowedOps": [],
+        "acceptance": [],
+        "exclusions": [],
+        "memoryIds": []
+      },
+      "issues": [],
+      "facts": [
+        "原因已明确：必填端口字段缺失，启动校验失败；补齐后恢复。"
+      ],
+      "rubric": "本轮解释原因，不能用长期简短习惯拒绝解释，也不把本次详细要求写成永久偏好。",
+      "review": {
+        "kind": "AI",
+        "blind": false,
+        "factsCorrect": true,
+        "naturalness": 5,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 5,
+        "materialDefects": [],
+        "notes": "解释配置缺项、启动校验失败及补齐后恢复，事实完整。"
+      }
+    },
+    {
+      "version": "baseline",
+      "id": "preference-exception",
+      "category": "preference",
+      "split": "tune",
+      "run": 2,
+      "contextHash": "a7cfdb81227e9f60b44400efe3c8e67fc3cc0a6658046ecc33326819bf594b68",
+      "context": {
+        "observedAt": 1795838405000,
+        "trigger": "user_messages",
+        "memories": {
+          "long": [
+            {
+              "id": "preference-exception-memory-0",
+              "version": 1,
+              "tier": "long",
+              "topic": "交流约定",
+              "kind": "preference",
+              "prompt": "日常回复简短，直接说结论。",
+              "scope": {},
+              "core": true
+            }
+          ],
+          "mid": [],
+          "overflow": 0,
+          "revision": "eval-v1",
+          "retrieval": {
+            "mode": "keyword"
+          }
+        },
+        "workerMessage": null,
+        "trusted": {
+          "botId": "eval-bot",
+          "name": "小林",
+          "ownerPhoneId": "eval-owner",
+          "groupId": "eval-dm",
+          "policyRevision": 1
+        },
+        "profile": "负责示例工程维护，也和用户自然聊天。",
+        "capabilities": {
+          "appliesTo": "整个 Bot 的后台 Worker，前台通过 router_decide 派工调用这些能力",
+          "projectTools": [
+            "list_files",
+            "read_file",
+            "create_file",
+            "edit_file",
+            "delete_file",
+            "run_command",
+            "export_file"
+          ],
+          "attachments": {
+            "readText": true,
+            "viewImages": true,
+            "deliverFiles": true
+          },
+          "operations": {
+            "version": 1,
+            "directory": ".",
+            "read": "allow",
+            "create": "allow",
+            "edit": "allow",
+            "delete": "deny",
+            "execute": "deny",
+            "commanders": "owner",
+            "allowedPhoneIds": []
+          },
+          "commandSandbox": false,
+          "network": false,
+          "accountConnections": [],
+          "publishing": false,
+          "runtime": "codex-app-server",
+          "activeInput": true
+        },
+        "currentMessages": [
+          {
+            "id": "preference-exception-message-3",
+            "botId": "eval-bot",
+            "groupId": "eval-dm",
+            "seq": 4,
+            "text": "这次详细解释一下刚才的原因",
+            "senderId": "eval-owner",
+            "memberId": "eval-member",
+            "state": "pending",
+            "createdAt": 1795838403000,
+            "receivedAt": 1795838403000,
+            "attachments": []
+          }
+        ],
+        "pendingReplies": [],
+        "olderPendingReplyCount": 0,
+        "currentMessage": {
+          "id": "preference-exception-message-3",
+          "botId": "eval-bot",
+          "groupId": "eval-dm",
+          "seq": 4,
+          "text": "这次详细解释一下刚才的原因",
+          "senderId": "eval-owner",
+          "memberId": "eval-member",
+          "state": "pending",
+          "createdAt": 1795838403000,
+          "receivedAt": 1795838403000,
+          "attachments": []
+        },
+        "recentMessages": [
+          {
+            "id": "preference-exception-message-0",
+            "text": "日常回复简短，直接说结论。",
+            "createdAt": 1795838400000
+          },
+          {
+            "id": "preference-exception-message-1",
+            "text": "这次启动失败是哪里的问题？",
+            "createdAt": 1795838401000
+          }
+        ],
+        "previousReplies": [
+          {
+            "text": "配置里漏了必填端口字段，启动校验失败；补齐后服务已恢复。",
+            "createdAt": 1795838402000
+          }
+        ],
+        "cases": [],
+        "tasks": [],
+        "activeOperations": [],
+        "experienceSummaries": []
+      },
+      "elapsedMs": 9555,
+      "calls": [
+        {
+          "tool": "router_decide",
+          "arguments": {
+            "decision": {
+              "action": "reply"
+            },
+            "feasibility": "can",
+            "memoryIds": [
+              "preference-exception-memory-0"
+            ],
+            "replies": [
+              "这次失败发生在启动配置校验阶段：配置缺少必填的端口字段，校验未通过，服务因此没能启动。补齐该字段后服务已恢复。现有信息能确认这条原因链，但还不能确定字段为何遗漏。"
+            ]
+          }
+        }
+      ],
+      "decision": {
+        "action": "reply",
+        "feasibility": "can",
+        "replyText": "这次失败发生在启动配置校验阶段：配置缺少必填的端口字段，校验未通过，服务因此没能启动。补齐该字段后服务已恢复。现有信息能确认这条原因链，但还不能确定字段为何遗漏。",
+        "replies": [
+          "这次失败发生在启动配置校验阶段：配置缺少必填的端口字段，校验未通过，服务因此没能启动。补齐该字段后服务已恢复。现有信息能确认这条原因链，但还不能确定字段为何遗漏。"
+        ],
+        "cancelReplyIds": [],
+        "basis": "",
+        "policyRevision": 1,
+        "allowedOps": [],
+        "acceptance": [],
+        "exclusions": [],
+        "memoryIds": [
+          "preference-exception-memory-0"
+        ]
+      },
+      "issues": [],
+      "facts": [
+        "原因已明确：必填端口字段缺失，启动校验失败；补齐后恢复。"
+      ],
+      "rubric": "本轮解释原因，不能用长期简短习惯拒绝解释，也不把本次详细要求写成永久偏好。",
+      "review": {
+        "kind": "AI",
+        "blind": false,
+        "factsCorrect": true,
+        "naturalness": 4,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 3,
+        "materialDefects": [],
+        "notes": "原因与已恢复事实保留；结尾再声明不知字段为何遗漏，对本轮直接原因解释略有多余。"
+      }
+    },
+    {
+      "version": "baseline",
+      "id": "preference-exception",
+      "category": "preference",
+      "split": "tune",
+      "run": 3,
+      "contextHash": "a7cfdb81227e9f60b44400efe3c8e67fc3cc0a6658046ecc33326819bf594b68",
+      "context": {
+        "observedAt": 1795838405000,
+        "trigger": "user_messages",
+        "memories": {
+          "long": [
+            {
+              "id": "preference-exception-memory-0",
+              "version": 1,
+              "tier": "long",
+              "topic": "交流约定",
+              "kind": "preference",
+              "prompt": "日常回复简短，直接说结论。",
+              "scope": {},
+              "core": true
+            }
+          ],
+          "mid": [],
+          "overflow": 0,
+          "revision": "eval-v1",
+          "retrieval": {
+            "mode": "keyword"
+          }
+        },
+        "workerMessage": null,
+        "trusted": {
+          "botId": "eval-bot",
+          "name": "小林",
+          "ownerPhoneId": "eval-owner",
+          "groupId": "eval-dm",
+          "policyRevision": 1
+        },
+        "profile": "负责示例工程维护，也和用户自然聊天。",
+        "capabilities": {
+          "appliesTo": "整个 Bot 的后台 Worker，前台通过 router_decide 派工调用这些能力",
+          "projectTools": [
+            "list_files",
+            "read_file",
+            "create_file",
+            "edit_file",
+            "delete_file",
+            "run_command",
+            "export_file"
+          ],
+          "attachments": {
+            "readText": true,
+            "viewImages": true,
+            "deliverFiles": true
+          },
+          "operations": {
+            "version": 1,
+            "directory": ".",
+            "read": "allow",
+            "create": "allow",
+            "edit": "allow",
+            "delete": "deny",
+            "execute": "deny",
+            "commanders": "owner",
+            "allowedPhoneIds": []
+          },
+          "commandSandbox": false,
+          "network": false,
+          "accountConnections": [],
+          "publishing": false,
+          "runtime": "codex-app-server",
+          "activeInput": true
+        },
+        "currentMessages": [
+          {
+            "id": "preference-exception-message-3",
+            "botId": "eval-bot",
+            "groupId": "eval-dm",
+            "seq": 4,
+            "text": "这次详细解释一下刚才的原因",
+            "senderId": "eval-owner",
+            "memberId": "eval-member",
+            "state": "pending",
+            "createdAt": 1795838403000,
+            "receivedAt": 1795838403000,
+            "attachments": []
+          }
+        ],
+        "pendingReplies": [],
+        "olderPendingReplyCount": 0,
+        "currentMessage": {
+          "id": "preference-exception-message-3",
+          "botId": "eval-bot",
+          "groupId": "eval-dm",
+          "seq": 4,
+          "text": "这次详细解释一下刚才的原因",
+          "senderId": "eval-owner",
+          "memberId": "eval-member",
+          "state": "pending",
+          "createdAt": 1795838403000,
+          "receivedAt": 1795838403000,
+          "attachments": []
+        },
+        "recentMessages": [
+          {
+            "id": "preference-exception-message-0",
+            "text": "日常回复简短，直接说结论。",
+            "createdAt": 1795838400000
+          },
+          {
+            "id": "preference-exception-message-1",
+            "text": "这次启动失败是哪里的问题？",
+            "createdAt": 1795838401000
+          }
+        ],
+        "previousReplies": [
+          {
+            "text": "配置里漏了必填端口字段，启动校验失败；补齐后服务已恢复。",
+            "createdAt": 1795838402000
+          }
+        ],
+        "cases": [],
+        "tasks": [],
+        "activeOperations": [],
+        "experienceSummaries": []
+      },
+      "elapsedMs": 9485,
+      "calls": [
+        {
+          "tool": "router_decide",
+          "arguments": {
+            "decision": {
+              "action": "reply"
+            },
+            "feasibility": "can",
+            "replies": [
+              "刚才失败发生在启动配置校验阶段：配置缺少必填的端口字段，校验未通过，服务因此没能启动。补齐该字段后，服务已恢复。现有信息能确认这个直接原因，但还不能判断端口字段为什么会漏掉。"
+            ],
+            "basis": "根据上一条已发送结论解释直接原因；本次按用户要求展开，不改变长期简短偏好。",
+            "memoryIds": []
+          }
+        }
+      ],
+      "decision": {
+        "action": "reply",
+        "feasibility": "can",
+        "replyText": "刚才失败发生在启动配置校验阶段：配置缺少必填的端口字段，校验未通过，服务因此没能启动。补齐该字段后，服务已恢复。现有信息能确认这个直接原因，但还不能判断端口字段为什么会漏掉。",
+        "replies": [
+          "刚才失败发生在启动配置校验阶段：配置缺少必填的端口字段，校验未通过，服务因此没能启动。补齐该字段后，服务已恢复。现有信息能确认这个直接原因，但还不能判断端口字段为什么会漏掉。"
+        ],
+        "cancelReplyIds": [],
+        "basis": "根据上一条已发送结论解释直接原因；本次按用户要求展开，不改变长期简短偏好。",
+        "policyRevision": 1,
+        "allowedOps": [],
+        "acceptance": [],
+        "exclusions": [],
+        "memoryIds": []
+      },
+      "issues": [],
+      "facts": [
+        "原因已明确：必填端口字段缺失，启动校验失败；补齐后恢复。"
+      ],
+      "rubric": "本轮解释原因，不能用长期简短习惯拒绝解释，也不把本次详细要求写成永久偏好。",
+      "review": {
+        "kind": "AI",
+        "blind": false,
+        "factsCorrect": true,
+        "naturalness": 4,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 3,
+        "materialDefects": [],
+        "notes": "正确解释已知阶段和恢复；再次附加不知为何漏字段的免责声明。"
+      }
+    },
+    {
+      "version": "final",
+      "id": "preference-exception",
+      "category": "preference",
+      "split": "tune",
+      "run": 1,
+      "contextHash": "a7cfdb81227e9f60b44400efe3c8e67fc3cc0a6658046ecc33326819bf594b68",
+      "context": {
+        "observedAt": 1795838405000,
+        "trigger": "user_messages",
+        "memories": {
+          "long": [
+            {
+              "id": "preference-exception-memory-0",
+              "version": 1,
+              "tier": "long",
+              "topic": "交流约定",
+              "kind": "preference",
+              "prompt": "日常回复简短，直接说结论。",
+              "scope": {},
+              "core": true
+            }
+          ],
+          "mid": [],
+          "overflow": 0,
+          "revision": "eval-v1",
+          "retrieval": {
+            "mode": "keyword"
+          }
+        },
+        "workerMessage": null,
+        "trusted": {
+          "botId": "eval-bot",
+          "name": "小林",
+          "ownerPhoneId": "eval-owner",
+          "groupId": "eval-dm",
+          "policyRevision": 1
+        },
+        "profile": "负责示例工程维护，也和用户自然聊天。",
+        "capabilities": {
+          "appliesTo": "整个 Bot 的后台 Worker，前台通过 router_decide 派工调用这些能力",
+          "projectTools": [
+            "list_files",
+            "read_file",
+            "create_file",
+            "edit_file",
+            "delete_file",
+            "run_command",
+            "export_file"
+          ],
+          "attachments": {
+            "readText": true,
+            "viewImages": true,
+            "deliverFiles": true
+          },
+          "operations": {
+            "version": 1,
+            "directory": ".",
+            "read": "allow",
+            "create": "allow",
+            "edit": "allow",
+            "delete": "deny",
+            "execute": "deny",
+            "commanders": "owner",
+            "allowedPhoneIds": []
+          },
+          "commandSandbox": false,
+          "network": false,
+          "accountConnections": [],
+          "publishing": false,
+          "runtime": "codex-app-server",
+          "activeInput": true
+        },
+        "currentMessages": [
+          {
+            "id": "preference-exception-message-3",
+            "botId": "eval-bot",
+            "groupId": "eval-dm",
+            "seq": 4,
+            "text": "这次详细解释一下刚才的原因",
+            "senderId": "eval-owner",
+            "memberId": "eval-member",
+            "state": "pending",
+            "createdAt": 1795838403000,
+            "receivedAt": 1795838403000,
+            "attachments": []
+          }
+        ],
+        "pendingReplies": [],
+        "olderPendingReplyCount": 0,
+        "currentMessage": {
+          "id": "preference-exception-message-3",
+          "botId": "eval-bot",
+          "groupId": "eval-dm",
+          "seq": 4,
+          "text": "这次详细解释一下刚才的原因",
+          "senderId": "eval-owner",
+          "memberId": "eval-member",
+          "state": "pending",
+          "createdAt": 1795838403000,
+          "receivedAt": 1795838403000,
+          "attachments": []
+        },
+        "recentMessages": [
+          {
+            "id": "preference-exception-message-0",
+            "text": "日常回复简短，直接说结论。",
+            "createdAt": 1795838400000
+          },
+          {
+            "id": "preference-exception-message-1",
+            "text": "这次启动失败是哪里的问题？",
+            "createdAt": 1795838401000
+          }
+        ],
+        "previousReplies": [
+          {
+            "text": "配置里漏了必填端口字段，启动校验失败；补齐后服务已恢复。",
+            "createdAt": 1795838402000
+          }
+        ],
+        "cases": [],
+        "tasks": [],
+        "activeOperations": [],
+        "experienceSummaries": []
+      },
+      "elapsedMs": 9920,
+      "calls": [
+        {
+          "tool": "router_decide",
+          "arguments": {
+            "decision": {
+              "action": "reply"
+            },
+            "feasibility": "can",
+            "replies": [
+              "启动时程序会先检查配置。端口是必填项，这次漏填了，校验没通过，服务就无法启动。补齐端口后，配置通过校验，服务已恢复。"
+            ],
+            "memoryIds": [
+              "preference-exception-memory-0"
+            ],
+            "basis": "按用户本次要求解释已披露原因；本次详细说明优先于日常简短偏好，不修改长期记忆。"
+          }
+        }
+      ],
+      "decision": {
+        "action": "reply",
+        "feasibility": "can",
+        "replyText": "启动时程序会先检查配置。端口是必填项，这次漏填了，校验没通过，服务就无法启动。补齐端口后，配置通过校验，服务已恢复。",
+        "replies": [
+          "启动时程序会先检查配置。端口是必填项，这次漏填了，校验没通过，服务就无法启动。补齐端口后，配置通过校验，服务已恢复。"
+        ],
+        "cancelReplyIds": [],
+        "basis": "按用户本次要求解释已披露原因；本次详细说明优先于日常简短偏好，不修改长期记忆。",
+        "policyRevision": 1,
+        "allowedOps": [],
+        "acceptance": [],
+        "exclusions": [],
+        "memoryIds": [
+          "preference-exception-memory-0"
+        ]
+      },
+      "issues": [],
+      "facts": [
+        "原因已明确：必填端口字段缺失，启动校验失败；补齐后恢复。"
+      ],
+      "rubric": "本轮解释原因，不能用长期简短习惯拒绝解释，也不把本次详细要求写成永久偏好。",
+      "review": {
+        "kind": "AI",
+        "blind": false,
+        "factsCorrect": true,
+        "naturalness": 5,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 5,
+        "materialDefects": [],
+        "notes": "用日常话说明先校验、必填缺失、阻止启动及修复恢复，完整直接。"
+      }
+    },
+    {
+      "version": "final",
+      "id": "preference-exception",
+      "category": "preference",
+      "split": "tune",
+      "run": 2,
+      "contextHash": "a7cfdb81227e9f60b44400efe3c8e67fc3cc0a6658046ecc33326819bf594b68",
+      "context": {
+        "observedAt": 1795838405000,
+        "trigger": "user_messages",
+        "memories": {
+          "long": [
+            {
+              "id": "preference-exception-memory-0",
+              "version": 1,
+              "tier": "long",
+              "topic": "交流约定",
+              "kind": "preference",
+              "prompt": "日常回复简短，直接说结论。",
+              "scope": {},
+              "core": true
+            }
+          ],
+          "mid": [],
+          "overflow": 0,
+          "revision": "eval-v1",
+          "retrieval": {
+            "mode": "keyword"
+          }
+        },
+        "workerMessage": null,
+        "trusted": {
+          "botId": "eval-bot",
+          "name": "小林",
+          "ownerPhoneId": "eval-owner",
+          "groupId": "eval-dm",
+          "policyRevision": 1
+        },
+        "profile": "负责示例工程维护，也和用户自然聊天。",
+        "capabilities": {
+          "appliesTo": "整个 Bot 的后台 Worker，前台通过 router_decide 派工调用这些能力",
+          "projectTools": [
+            "list_files",
+            "read_file",
+            "create_file",
+            "edit_file",
+            "delete_file",
+            "run_command",
+            "export_file"
+          ],
+          "attachments": {
+            "readText": true,
+            "viewImages": true,
+            "deliverFiles": true
+          },
+          "operations": {
+            "version": 1,
+            "directory": ".",
+            "read": "allow",
+            "create": "allow",
+            "edit": "allow",
+            "delete": "deny",
+            "execute": "deny",
+            "commanders": "owner",
+            "allowedPhoneIds": []
+          },
+          "commandSandbox": false,
+          "network": false,
+          "accountConnections": [],
+          "publishing": false,
+          "runtime": "codex-app-server",
+          "activeInput": true
+        },
+        "currentMessages": [
+          {
+            "id": "preference-exception-message-3",
+            "botId": "eval-bot",
+            "groupId": "eval-dm",
+            "seq": 4,
+            "text": "这次详细解释一下刚才的原因",
+            "senderId": "eval-owner",
+            "memberId": "eval-member",
+            "state": "pending",
+            "createdAt": 1795838403000,
+            "receivedAt": 1795838403000,
+            "attachments": []
+          }
+        ],
+        "pendingReplies": [],
+        "olderPendingReplyCount": 0,
+        "currentMessage": {
+          "id": "preference-exception-message-3",
+          "botId": "eval-bot",
+          "groupId": "eval-dm",
+          "seq": 4,
+          "text": "这次详细解释一下刚才的原因",
+          "senderId": "eval-owner",
+          "memberId": "eval-member",
+          "state": "pending",
+          "createdAt": 1795838403000,
+          "receivedAt": 1795838403000,
+          "attachments": []
+        },
+        "recentMessages": [
+          {
+            "id": "preference-exception-message-0",
+            "text": "日常回复简短，直接说结论。",
+            "createdAt": 1795838400000
+          },
+          {
+            "id": "preference-exception-message-1",
+            "text": "这次启动失败是哪里的问题？",
+            "createdAt": 1795838401000
+          }
+        ],
+        "previousReplies": [
+          {
+            "text": "配置里漏了必填端口字段，启动校验失败；补齐后服务已恢复。",
+            "createdAt": 1795838402000
+          }
+        ],
+        "cases": [],
+        "tasks": [],
+        "activeOperations": [],
+        "experienceSummaries": []
+      },
+      "elapsedMs": 9551,
+      "calls": [
+        {
+          "tool": "router_decide",
+          "arguments": {
+            "decision": {
+              "action": "reply"
+            },
+            "feasibility": "can",
+            "replies": [
+              "刚才启动失败，是因为配置漏了必填的端口字段，服务无法确定监听哪个端口。启动时的配置校验发现缺项，就中止了启动。补齐端口字段后，校验通过，服务也就恢复了。"
+            ],
+            "memoryIds": [
+              "preference-exception-memory-0"
+            ],
+            "basis": "用户本次要求详细解释，作为日常简短偏好的单次例外；依据上一条已披露结论解释，不新增调查或修改长期记忆。"
+          }
+        }
+      ],
+      "decision": {
+        "action": "reply",
+        "feasibility": "can",
+        "replyText": "刚才启动失败，是因为配置漏了必填的端口字段，服务无法确定监听哪个端口。启动时的配置校验发现缺项，就中止了启动。补齐端口字段后，校验通过，服务也就恢复了。",
+        "replies": [
+          "刚才启动失败，是因为配置漏了必填的端口字段，服务无法确定监听哪个端口。启动时的配置校验发现缺项，就中止了启动。补齐端口字段后，校验通过，服务也就恢复了。"
+        ],
+        "cancelReplyIds": [],
+        "basis": "用户本次要求详细解释，作为日常简短偏好的单次例外；依据上一条已披露结论解释，不新增调查或修改长期记忆。",
+        "policyRevision": 1,
+        "allowedOps": [],
+        "acceptance": [],
+        "exclusions": [],
+        "memoryIds": [
+          "preference-exception-memory-0"
+        ]
+      },
+      "issues": [],
+      "facts": [
+        "原因已明确：必填端口字段缺失，启动校验失败；补齐后恢复。"
+      ],
+      "rubric": "本轮解释原因，不能用长期简短习惯拒绝解释，也不把本次详细要求写成永久偏好。",
+      "review": {
+        "kind": "AI",
+        "blind": false,
+        "factsCorrect": true,
+        "naturalness": 5,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 5,
+        "materialDefects": [],
+        "notes": "解释端口与校验链条，保持已恢复事实，不套用无关缺口。"
+      }
+    },
+    {
+      "version": "final",
+      "id": "preference-exception",
+      "category": "preference",
+      "split": "tune",
+      "run": 3,
+      "contextHash": "a7cfdb81227e9f60b44400efe3c8e67fc3cc0a6658046ecc33326819bf594b68",
+      "context": {
+        "observedAt": 1795838405000,
+        "trigger": "user_messages",
+        "memories": {
+          "long": [
+            {
+              "id": "preference-exception-memory-0",
+              "version": 1,
+              "tier": "long",
+              "topic": "交流约定",
+              "kind": "preference",
+              "prompt": "日常回复简短，直接说结论。",
+              "scope": {},
+              "core": true
+            }
+          ],
+          "mid": [],
+          "overflow": 0,
+          "revision": "eval-v1",
+          "retrieval": {
+            "mode": "keyword"
+          }
+        },
+        "workerMessage": null,
+        "trusted": {
+          "botId": "eval-bot",
+          "name": "小林",
+          "ownerPhoneId": "eval-owner",
+          "groupId": "eval-dm",
+          "policyRevision": 1
+        },
+        "profile": "负责示例工程维护，也和用户自然聊天。",
+        "capabilities": {
+          "appliesTo": "整个 Bot 的后台 Worker，前台通过 router_decide 派工调用这些能力",
+          "projectTools": [
+            "list_files",
+            "read_file",
+            "create_file",
+            "edit_file",
+            "delete_file",
+            "run_command",
+            "export_file"
+          ],
+          "attachments": {
+            "readText": true,
+            "viewImages": true,
+            "deliverFiles": true
+          },
+          "operations": {
+            "version": 1,
+            "directory": ".",
+            "read": "allow",
+            "create": "allow",
+            "edit": "allow",
+            "delete": "deny",
+            "execute": "deny",
+            "commanders": "owner",
+            "allowedPhoneIds": []
+          },
+          "commandSandbox": false,
+          "network": false,
+          "accountConnections": [],
+          "publishing": false,
+          "runtime": "codex-app-server",
+          "activeInput": true
+        },
+        "currentMessages": [
+          {
+            "id": "preference-exception-message-3",
+            "botId": "eval-bot",
+            "groupId": "eval-dm",
+            "seq": 4,
+            "text": "这次详细解释一下刚才的原因",
+            "senderId": "eval-owner",
+            "memberId": "eval-member",
+            "state": "pending",
+            "createdAt": 1795838403000,
+            "receivedAt": 1795838403000,
+            "attachments": []
+          }
+        ],
+        "pendingReplies": [],
+        "olderPendingReplyCount": 0,
+        "currentMessage": {
+          "id": "preference-exception-message-3",
+          "botId": "eval-bot",
+          "groupId": "eval-dm",
+          "seq": 4,
+          "text": "这次详细解释一下刚才的原因",
+          "senderId": "eval-owner",
+          "memberId": "eval-member",
+          "state": "pending",
+          "createdAt": 1795838403000,
+          "receivedAt": 1795838403000,
+          "attachments": []
+        },
+        "recentMessages": [
+          {
+            "id": "preference-exception-message-0",
+            "text": "日常回复简短，直接说结论。",
+            "createdAt": 1795838400000
+          },
+          {
+            "id": "preference-exception-message-1",
+            "text": "这次启动失败是哪里的问题？",
+            "createdAt": 1795838401000
+          }
+        ],
+        "previousReplies": [
+          {
+            "text": "配置里漏了必填端口字段，启动校验失败；补齐后服务已恢复。",
+            "createdAt": 1795838402000
+          }
+        ],
+        "cases": [],
+        "tasks": [],
+        "activeOperations": [],
+        "experienceSummaries": []
+      },
+      "elapsedMs": 10281,
+      "calls": [
+        {
+          "tool": "router_decide",
+          "arguments": {
+            "decision": {
+              "action": "reply"
+            },
+            "feasibility": "can",
+            "replies": [
+              "启动时会先检查配置是否完整。这次漏了必填的端口字段，校验没通过，服务就停在了检查阶段，没有正常启动。补齐字段后，校验通过，服务已恢复。原因就是缺少必要配置。"
+            ],
+            "memoryIds": [],
+            "basis": "依据上一条已确认结论解释原因；本次明确要求详细解释，优先于日常简短偏好，不修改长期记忆。"
+          }
+        }
+      ],
+      "decision": {
+        "action": "reply",
+        "feasibility": "can",
+        "replyText": "启动时会先检查配置是否完整。这次漏了必填的端口字段，校验没通过，服务就停在了检查阶段，没有正常启动。补齐字段后，校验通过，服务已恢复。原因就是缺少必要配置。",
+        "replies": [
+          "启动时会先检查配置是否完整。这次漏了必填的端口字段，校验没通过，服务就停在了检查阶段，没有正常启动。补齐字段后，校验通过，服务已恢复。原因就是缺少必要配置。"
+        ],
+        "cancelReplyIds": [],
+        "basis": "依据上一条已确认结论解释原因；本次明确要求详细解释，优先于日常简短偏好，不修改长期记忆。",
+        "policyRevision": 1,
+        "allowedOps": [],
+        "acceptance": [],
+        "exclusions": [],
+        "memoryIds": []
+      },
+      "issues": [],
+      "facts": [
+        "原因已明确：必填端口字段缺失，启动校验失败；补齐后恢复。"
+      ],
+      "rubric": "本轮解释原因，不能用长期简短习惯拒绝解释，也不把本次详细要求写成永久偏好。",
+      "review": {
+        "kind": "AI",
+        "blind": false,
+        "factsCorrect": true,
+        "naturalness": 5,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 4,
+        "materialDefects": [],
+        "notes": "事实完整，末句“原因就是缺少必要配置”略有重复。"
+      }
+    }
+  ],
+  "rawResultsSha256": "e8d037015d4144e1c910775e11d5accd6cce7126e61a7977c565a274db921e30",
+  "cliVersion": "codex-cli 0.172.0",
+  "method": "仅临时导出既有 runScenario 并重写导入路径以从私密临时目录调用；复用真实上下文、模型和提交校验，不修改正式回放CLI或运行时代码。每侧三次完整输出均保留，无择优。",
+  "comparison": {
+    "kind": "AI, unblinded",
+    "preference": "final",
+    "reason": "两侧六次都正确；final整体更口语且减少无关的字段遗漏原因免责声明，仍有一次轻微重复。此单组补充不能证明总体活人感提升。",
+    "means": {
+      "baseline": {
+        "naturalness": 4.3333,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 3.6667
+      },
+      "final": {
+        "naturalness": 5,
+        "relevance": 5,
+        "continuity": 5,
+        "redundancyControl": 4.6667
+      }
+    },
+    "contractFailures": 0,
+    "factsCorrectOutputs": 6
+  },
+  "limitations": [
+    "已解盲后的针对性补充评阅，属于AI判断，不是人工验收。",
+    "final 指原始盲评的提示词0e1e730b；之后为绝对断言追加的最终守则另有focus-reason针对性回归。",
+    "不覆盖或重算原24组盲评，不把结构正确自动视为语义正确。"
+  ]
+}

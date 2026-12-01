@@ -1,0 +1,40 @@
+{
+  "verifiedAt": "2026-11-28T18:31:14.568036+00:00",
+  "backendTests": {
+    "pass": 813,
+    "fail": 0
+  },
+  "compiledDaemonTests": {
+    "pass": 4,
+    "fail": 0
+  },
+  "typecheck": true,
+  "naturalIdle": {
+    "passed": true,
+    "wakeDelayMs": 1840,
+    "decision": "scheduled",
+    "planVisibleInApp": true,
+    "planPreservedAfterBrowserReload": true,
+    "automationJobs": 0,
+    "clockModified": false,
+    "manuallyTriggered": false
+  },
+  "deployment": {
+    "version": "v0.1.0-directory-approval.0742d2c.wakeup-prompt.b6a608298a",
+    "pid": 1002461,
+    "running": true,
+    "wsConnected": true,
+    "restarts": 0,
+    "sourceMatchesBuild": true,
+    "runningExecutableMatchesBuild": true
+  },
+  "cleanup": {
+    "remainingTestProcesses": [],
+    "temporaryEnvironmentRemoved": true,
+    "copiedProviderAuthenticationRemoved": true,
+    "browserSessionClosed": "ce-wakeup-1129",
+    "productionServiceUntouchedByCleanup": true,
+    "ownedTestProcessesStopped": true
+  },
+  "physicalPhoneProactiveDeliveryTested": false
+}

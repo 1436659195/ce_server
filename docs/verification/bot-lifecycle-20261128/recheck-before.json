@@ -1,0 +1,82 @@
+{
+  "botId": "269cfaec-ccc1-46d0-b0f5-7da0e951cc9e",
+  "dmGroupId": "g_9e7be1989b6e",
+  "sessions": [
+    {
+      "platform": "codex",
+      "id": "01a2220b-1e5b-7d81-b6b0-5cbd6db14395"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220b-3e01-7890-8fb3-fb4423095af0"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220b-cd6a-7452-8e70-1bd539949dfa"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220c-3c06-7d82-ade9-8914d4a2f91c"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220c-de2d-7910-90e9-46433556277d"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220d-3de6-70c2-8c8e-6dc8e7667685"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220d-9936-7081-b0c9-1fe18f54c511"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220e-95bd-7521-ae39-974d45a502b9"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220d-33f4-7471-b2b0-ddf5e153a1a2"
+    },
+    {
+      "platform": "codex",
+      "id": "01a2220e-8829-7820-8028-f4c11640fcea"
+    }
+  ],
+  "counts": {
+    "bot_deletions": 0,
+    "settings": 1,
+    "inbox": 3,
+    "cases": 2,
+    "tasks": 2,
+    "task_inputs": 0,
+    "runs": 2,
+    "tool_operations": 0,
+    "outbox": 5,
+    "artifacts": 0,
+    "controls": 1,
+    "uploads": 1,
+    "memories": 2,
+    "memory_log": 2,
+    "experiences": 0,
+    "remote_ops": 0,
+    "automation_jobs": 1,
+    "automation_occurrences": 0,
+    "automation_receipts": 0,
+    "experience_versions": 0,
+    "experience_receipts": 0,
+    "experience_events": 0,
+    "experience_usage": 0,
+    "experience_fts": 0,
+    "memory_receipts": 4,
+    "memory_phase_ends": 0,
+    "memory_events": 9,
+    "memory_tombstones": 0,
+    "memory_fts": 2
+  },
+  "projectHashes": {
+    "project/lifecycle-result.txt": "ecbe49eefc4a3b4c2d08eb8183ce7afd9b15cc2dc4e990bc4a584a98b6d013dc",
+    "project/source-keep.txt": "9fd1ce2426cdaf5a7d773e99cdcf8d266c2b06c6f2391318e589a73638f43347",
+    "project/lifecycle-recheck.txt": "6d06489bcde61a364df481b26b11644b92a51eb55790f063cfd41996899415cc"
+  }
+}
