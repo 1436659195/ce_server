@@ -202,3 +202,25 @@ test('other tiers cannot consume all keyword matches before the requested tier i
   const result = await new MemoryRetrieval(f.store.memoryLibrary).search(f.audience, { query: '报告格式', tier: 'long' })
   expect(result.items.map(m => m.id)).toEqual(['z-long'])
 })
+
+test('a memory recalled many times but never adopted ranks below an adopted peer', async () => {
+  const f = fixture()
+  // 两条主题相近的记录:一条反复被召回却从未被采用,一条被采用过。
+  f.put('neglected', '交付格式要求简短', { topic: '交付格式', tier: 'long', recalls: 40, uses: 0 })
+  f.put('adopted',   '交付格式要求完整', { topic: '交付格式', tier: 'long', recalls: 40, uses: 3 })
+  const retrieval = new MemoryRetrieval(f.store.memoryLibrary)
+  const result = await retrieval.disclose(f.audience, '交付格式要求')
+  const order = result.long.map(m => m.id)
+  expect(order.indexOf('adopted')).toBeLessThan(order.indexOf('neglected'))
+  // 降权只影响顺序:仍可被召回,不被删除。
+  expect(order).toContain('neglected')
+})
+
+test('a new memory with no adoption yet is not demoted', async () => {
+  const f = fixture()
+  // 新记录 recalls 为 0:不能因为"还没被采用过"就压下去。
+  f.put('fresh', '新偏好要求分点说明', { topic: '说明方式', tier: 'long', recalls: 0, uses: 0 })
+  const retrieval = new MemoryRetrieval(f.store.memoryLibrary)
+  const result = await retrieval.disclose(f.audience, '说明方式偏好')
+  expect(result.long.map(m => m.id)).toContain('fresh')
+})

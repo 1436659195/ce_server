@@ -1073,7 +1073,7 @@ export class BotRuntimeService {
             })
             session = fresh; this.routerClients.set(botId, session)
           }
-          const sourceIds = [...messages.map(m=>m.id),...recentMessages.map(m=>m.id),...visibleTasks.flatMap(t=>this.store.taskSourceIds(t).filter(id=>this.sourceVisible(bot,id))),...previousReplies.map(r=>r.id),...selection.long.concat(selection.mid).flatMap(m=>{try{return [m.id,this.store.memoryLibrary.read(audience,m.id).source.inboxId]}catch{return []}})]
+          const sourceIds = [...messages.map(m=>m.id),...recentMessages.map(m=>m.id),...visibleTasks.flatMap(t=>this.store.taskSourceIds(t).filter(id=>this.sourceVisible(bot,id))),...previousReplies.map(r=>r.id)]
           session.sources ??= new Map()
           for(const id of sourceIds){ const p=this.store.conversations.policy(botId,id); if(p) session.sources.set(id,p.version) }
           const outputAudience=this.store.conversations.audience(botId,bot.ownerPhoneId,groupId)
@@ -1127,6 +1127,9 @@ export class BotRuntimeService {
               for (const id of decision.memoryIds ?? []) {
                 const m = this.store.memoryLibrary.read(audience, id)
                 if (memoryVersions.get(id) !== memoryVersion(m) || !this.store.memoryLibrary.effective(adoptionAudience).some(current => current.id === id)) throw new Error('采用了未披露、已变化或失效的记忆，请重新查询')
+                // 采用的记忆才是这条回复的出处。只被注入而未被采用的不进来源:它没有参与生成本轮内容,
+                // 却会随来源继承收紧这条回复的可见范围,并让来源图无谓变密。
+                for (const ref of [id, m.source.inboxId]) { const p = this.store.conversations.policy(botId, ref); if (p) session!.sources!.set(ref, p.version) }
               }
               committing = true; active.committed = true
               try {

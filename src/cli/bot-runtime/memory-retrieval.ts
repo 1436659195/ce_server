@@ -62,6 +62,8 @@ export class MemoryRetrieval {
     }
     return { vector, warning }
   }
+  /** 召回这么多次还一次没被采用,说明范围写宽了或主题过泛,不是主人当前关心的事。 */
+  private static readonly NEGLECTED_RECALLS = 20
   private rank(a: MemoryAudience, records: RuntimeMemory[], query: string, { vector, warning }: Awaited<ReturnType<MemoryRetrieval['queryVector']>>) {
     const lexical = this.library.keyword(a, query, records.map(m => m.id))
     if (vector && records.some(m => !this.library.cached(m.id, this.embedding!.key, memoryHash(memoryText(m))))) warning = '部分记忆尚未建立语义索引，可用关键词或主题补查'
@@ -69,7 +71,9 @@ export class MemoryRetrieval {
       const stored = vector && this.embedding && this.library.cached(memory.id, this.embedding.key, memoryHash(memoryText(memory)))
       const semantic = stored && vector ? Math.max(0, cosine(vector, stored)) : 0
       const keyword = lexical.get(memory.id) ?? 0
-      return { memory, score: (semantic >= 0.5 ? 0.7 * semantic : 0) + 0.3 * keyword }
+      // 降权只影响召回顺序,不改有效期:新记录召回次数低,不会误伤。
+      const neglected = !memory.core && (memory.uses ?? 0) === 0 && (memory.recalls ?? 0) >= MemoryRetrieval.NEGLECTED_RECALLS
+      return { memory, score: ((semantic >= 0.5 ? 0.7 * semantic : 0) + 0.3 * keyword) * (neglected ? 0.5 : 1) }
     }).sort((a, b) => b.score - a.score || b.memory.updatedAt - a.memory.updatedAt || a.memory.id.localeCompare(b.memory.id))
     const retrieval: MemoryRetrievalStatus = { mode: vector ? 'hybrid' : 'keyword', ...(warning ? { warning } : {}) }
     return { ranked, retrieval }

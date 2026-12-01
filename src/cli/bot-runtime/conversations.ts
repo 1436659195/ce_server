@@ -364,11 +364,30 @@ export class ConversationStore {
         return row ? JSON.parse(row.body) : undefined;
     }
     source(value: SourcePolicy): void { this.put('source_policies', value.botId, value.id, value); }
+    /** 中间产物(回复、成果)展开成它自己的来源,使来源图保持一层。
+     *  原始消息、上传和记忆是叶子,保留身份 —— 记忆还要能追溯"这条回复用了哪条记忆"。
+     *  不裁剪:裁掉一条私密来源会放宽受众,等于把私聊内容放行到群里;条数多只是线性成本。
+     *  被引用的中间产物若已失效或版本不符,原样留作叶子,让校验照旧判失败,不因展开而洗白。 */
+    private flatten(botId: string, dependencies: SourcePolicy['dependencies'], seen = new Set<string>()): SourcePolicy['dependencies'] {
+        const flat = new Map<string, SourcePolicy['dependencies'][number]>();
+        for (const dependency of dependencies) {
+            const owner = dependency.botId ?? botId;
+            const key = JSON.stringify([owner, dependency.id]);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const policy = this.policy(owner, dependency.id);
+            const expandable = !!policy?.dependencies?.length && policy.valid && policy.version === dependency.version && /^(reply|artifact)_/.test(dependency.id);
+            if (expandable) for (const ref of this.flatten(owner, policy.dependencies!, seen)) flat.set(JSON.stringify([ref.botId ?? owner, ref.id]), ref);
+            else flat.set(key, dependency);
+        }
+        return [...flat.values()];
+    }
     derive(botId: string, id: string, dependencies: SourcePolicy['dependencies']): SourcePolicy {
-        const sources = dependencies.map(d => this.policy(d.botId ?? botId, d.id));
-        const valid = sources.length > 0 && sources.every((p, i) => p?.valid && p.version === dependencies[i]!.version);
+        const flat = this.flatten(botId, dependencies);
+        const sources = flat.map(d => this.policy(d.botId ?? botId, d.id));
+        const valid = sources.length > 0 && sources.every((p, i) => p?.valid && p.version === flat[i]!.version);
         const audiences = valid ? sources[0]!.audiences.filter(a => sources.every(p => p!.audiences.includes(a))) : [];
-        const value = { id, botId, version: (this.policy(botId, id)?.version ?? 0) + 1, dependencies, audiences, valid };
+        const value = { id, botId, version: (this.policy(botId, id)?.version ?? 0) + 1, dependencies: flat, audiences, valid };
         this.source(value);
         return value;
     }

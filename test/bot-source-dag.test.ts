@@ -49,3 +49,32 @@ test('a very wide dependency graph has a total work bound and is denied rather t
  expect(store.canUse('b','root','owner')).toBe(false);expect(reads).toBeLessThanOrEqual(16384)
  db.close()
 })
+
+test('citing an intermediate product flattens to its original sources and keeps the answer identical',()=>{
+ const db=new Database(':memory:'),store=new ConversationStore(db,()=>false)
+ // 原始消息:一条私密、一条可公开。派生回复的受众是两者交集,只剩 owner。
+ store.source({id:'msg_private',botId:'b',version:1,valid:true,audiences:['owner'],dependencies:[]})
+ store.source({id:'msg_public', botId:'b',version:1,valid:true,audiences:['owner','g@1'],dependencies:[]})
+ store.derive('b','reply_a',[{id:'msg_private',version:1},{id:'msg_public',version:1}])
+ // 新回复引用 reply_a:应扁平化成两条原始消息,图保持一层,而不是 reply_a → msg 的嵌套。
+ const derived=store.derive('b','reply_b',[{id:'reply_a',version:1}])
+ expect(derived.dependencies.map(d=>d.id).sort()).toEqual(['msg_private','msg_public'])
+ expect(derived.audiences).toEqual(['owner'])
+ expect(store.canUse('b','reply_b','owner')).toBe(true)
+ expect(store.canUse('b','reply_b','g@1')).toBe(false)
+ // 底层来源撤回,扁平引用它的记录同样失效。
+ store.source({id:'msg_private',botId:'b',version:2,valid:false,audiences:[],dependencies:[]})
+ expect(store.canUse('b','reply_b','owner')).toBe(false)
+ db.close()
+})
+
+test('a stale or mismatched intermediate stays a leaf so flattening cannot launder it',()=>{
+ const db=new Database(':memory:'),store=new ConversationStore(db,()=>false)
+ store.source({id:'msg_x',botId:'b',version:1,valid:true,audiences:['owner'],dependencies:[]})
+ store.derive('b','reply_a',[{id:'msg_x',version:1}])
+ // 引用 reply_a 的旧版本:不能展开成仍然有效的 msg_x,否则等于洗白。
+ const derived=store.derive('b','reply_b',[{id:'reply_a',version:0}])
+ expect(derived.dependencies.map(d=>d.id)).toEqual(['reply_a'])
+ expect(derived.valid).toBe(false)
+ db.close()
+})
