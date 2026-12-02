@@ -7,6 +7,7 @@ import { ClaudeRuntime } from './claude'
 import { CodexAppServer, CodexToolOutput, type CodexActiveTurn, type CodexToolCall, type CodexToolSpec, type CodexTurn } from './codex'
 import { runtimeFailure } from './compatibility'
 import { RouterDiagnostics } from './router-diagnostics'
+import { RouterTrace, type RouterTriggerKind } from './router-trace'
 import { purgeBotSessions } from './session-cleanup'
 import { artifactReference, attachmentMime, attachmentName, ATTACHMENT_MAX_BYTES, BotAttachmentFiles } from './attachments'
 import { activeOperationStatus, bindRouterDecision, boundedText, isControlUtterance, proactiveInstructions, routerContext, REMOTE_COMPUTER_INSTRUCTIONS, ROUTER_INSTRUCTIONS, ROUTER_TOOLS, tool, WORKER_INSTRUCTIONS, type RouterBindings, type RouterDecision } from './router'
@@ -1011,6 +1012,9 @@ export class BotRuntimeService {
         // 验收默认只读摘要，必要时允许按需查询原话或附件片段。
         const toolsLocked = false
         const diagnostic = new RouterDiagnostics({ botId, inputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, automationOccurrenceId: automationEvent?.occurrence.id })
+        const triggerKinds = [messages.length ? 'user' : '', workerMessage ? 'worker' : '', automationEvent ? 'automation' : '', proactiveTrigger ? 'proactive' : ''].filter(Boolean)
+        const trigger: RouterTriggerKind = triggerKinds.length > 1 ? 'mixed' : (triggerKinds[0] as RouterTriggerKind | undefined) ?? 'user'
+        const trace = new RouterTrace({ id: diagnostic.id, botId, trigger, inputIds: messages.map(m => m.id), ...(workerMessage ? { workerReplyId: workerMessage.id } : {}), ...(automationEvent ? { automationOccurrenceId: automationEvent.occurrence.id } : {}), ...(proactiveTrigger ? { proactiveKind: proactiveTrigger.kind } : {}) })
         let decisionOrigin: 'model' | 'host' = 'model'
         let committed = false
         let turnState: RouterSession['active']
@@ -1066,6 +1070,7 @@ export class BotRuntimeService {
             continue
           }
           if (this.stopped || this.quiescing.has(botId) || messages.some(m => this.store.inbox(m.id)?.state !== 'pending')) break
+          const sessionReused = !!session
           if (!session) {
             const fresh: RouterSession = { client: undefined!, fingerprint, memoryRevision: selection.revision, memorySnapshot, turns: 0, contextChars: 0 }
             fresh.client = this.client('router', bot, async call => {
@@ -1079,6 +1084,7 @@ export class BotRuntimeService {
             })
             session = fresh; this.routerClients.set(botId, session)
           }
+          trace.setContext({ groupId, contextChars: context.length, sessionReused })
           const sourceIds = [...messages.map(m=>m.id),...recentMessages.map(m=>m.id),...visibleTasks.flatMap(t=>this.store.taskSourceIds(t).filter(id=>this.sourceVisible(bot,id))),...previousReplies.map(r=>r.id)]
           session.sources ??= new Map()
           for(const id of sourceIds){ const p=this.store.conversations.policy(botId,id); if(p) session.sources.set(id,p.version) }
@@ -1111,7 +1117,7 @@ export class BotRuntimeService {
             if (size > Math.min(16000, experienceBudget)) throw new Error('经验查询结果超出本轮内容预算，请分页读取或缩小查询范围')
             session!.contextChars += size; experienceBudget -= size; return result
           }
-          const active: NonNullable<RouterSession['active']> = { inputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, automationOccurrenceId: automationEvent?.occurrence.id, superseded: false, committed: false, handler: async call => {
+          const executeRouterTool = async (call: CodexToolCall): Promise<unknown> => {
             if (workerMessage && !this.replyCurrent(workerMessage)) active.superseded = true
             if (automationEvent && (!this.store.automations.current(automationEvent.occurrence) || !this.automationAuthorized(automationEvent.job))) active.superseded = true
             if (proactiveTrigger && !this.store.proactive.current(bot, proactiveTrigger, this.opts.automationNow?.())) active.superseded = true
@@ -1312,19 +1318,36 @@ export class BotRuntimeService {
             }
             if (call.tool === 'task_inspect') { const task = this.taskView(this.requireTask(botId, String(args.taskId)),groupId); if(!this.taskVisible(task,groupId)) throw new Error('任务不存在或无权访问'); const dossier = this.store.case(task.caseId)!; const result = boundedRead({ dossier: { id: dossier.id, title: groupId===baseBot.groupId ? dossier.title : task.goal.slice(0,100), goal: (groupId===baseBot.groupId ? dossier.goal : task.goal).slice(0, 200), goalTruncated: dossier.goal.length > 200, revision: dossier.revision ?? 1 }, id: task.id, caseId: task.caseId, goal: task.goal.slice(0, 500), state: task.state, revision: task.revision, delivery: task.delivery, review: task.review, executionGuidance: task.executionGuidance, acceptance: task.acceptance, summary: task.summary.slice(0, 500), summaryUpdatedAt: task.summaryUpdatedAt ?? null, observedAt: Date.now(), activeOperations: activeOperationStatus(this.store.operations(task.id).filter(o=>this.operationVisible(botId,groupId,o))), question: task.question, directory: task.mandate.directory, policyRevision: task.mandate.policyRevision, directoryChanged: task.mandate.directory !== bot.directory, allowedOps: task.mandate.allowedOps, inputs: this.store.inputs(task.id).filter(i => !i.resolution&&(groupId===baseBot.groupId||this.inputInConversation(i,groupId))).slice(-3).map(i => ({ id: i.id, kind: i.kind, text: i.text.slice(0, 500), delivery: i.delivery, revision: i.revision, consumedAt: i.consumedAt })) }); bindings.tasks.set(task.id, { revision: task.revision, questionId: task.question?.id, caseId: task.caseId }); bindings.cases.set(dossier.id, { revision: dossier.revision ?? 1, scopeComplete: dossier.goal.length <= 200 || (bindings.cases.get(dossier.id)?.revision === (dossier.revision ?? 1) && bindings.cases.get(dossier.id)?.scopeComplete === true) }); return result }
             throw new Error('未知前台工具')
-          } }
+          }
+          const active: NonNullable<RouterSession['active']> = {
+            inputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, automationOccurrenceId: automationEvent?.occurrence.id, superseded: false, committed: false,
+            handler: async call => {
+              const startedAt = Date.now()
+              const origin = call.tool === 'router_decide' ? decisionOrigin : undefined
+              try {
+                const output = await executeRouterTool(call)
+                trace.tool(call.tool, call.arguments, { origin, startedAt, ok: true, output })
+                return output
+              } catch (error) {
+                trace.tool(call.tool, call.arguments, { origin, startedAt, ok: false, error })
+                throw error
+              }
+            },
+          }
           session.active = active; turnState = active
           const current = session
           timeout = setTimeout(() => { void this.closeRouter(botId, current).catch(() => undefined) }, this.opts.routerTurnTimeoutMs ?? ROUTER_TURN_TIMEOUT_MS)
           session.threadId ??= await this.startOwnedThread(bot, session.client, { instructions: ROUTER_INSTRUCTIONS, tools: ROUTER_TOOLS, ephemeral: true })
           if (session.closing || session.active !== active) throw new Error('前台已停止')
           session.turns++; session.contextChars += context.length
+          const initialStartedAt = Date.now()
           active.turn = session.client.startTurn(session.threadId, context, turnSourceId)
           const turn = await active.turn
           this.store.experienceLibrary.recordExposure(botId, experience.items.map(e => ({ experienceId: e.id, version: e.version })), 'display', `router:${turnSourceId}`)
           this.store.memoryLibrary.record(audience, [...selection.long, ...selection.mid].map(m => m.id), 'recall', turnSourceId)
           const result = await turn.done
           diagnostic.turn(result)
+          trace.turn(result, initialStartedAt)
           if (active.superseded) continue
           if (result.status !== 'completed') throw new Error(result.error?.message ?? '前台轮次未正常完成，请重试')
           if (!committed) {
@@ -1347,10 +1370,13 @@ export class BotRuntimeService {
               clearTimeout(timeout)
               timeout = setTimeout(() => { void this.closeRouter(botId, current).catch(() => undefined) }, this.opts.routerTurnTimeoutMs ?? ROUTER_TURN_TIMEOUT_MS)
               const nudge = (proactiveTrigger ? `上一轮没有成功提交主动联系决定。\n${proactiveInstructions(proactiveTrigger.kind)}` : ROUTER_UNDECIDED_NUDGE) + diagnostic.nudge()
+              trace.markNudge()
               session.turns++; session.contextChars += nudge.length
+              const nudgeStartedAt = Date.now()
               active.turn = session.client.startTurn(session.threadId!, nudge, `${turnSourceId}:nudge`)
               const again = await (await active.turn).done
               diagnostic.turn(again)
+              trace.turn(again, nudgeStartedAt)
               if (active.superseded) continue
               if (again.status !== 'completed') throw new Error(again.error?.message ?? '前台轮次未正常完成，请重试')
             }
@@ -1362,6 +1388,7 @@ export class BotRuntimeService {
           // 决策已经提交落库：之后的收尾超时或进程关闭不影响结果，不当成失败，也不让主人重试。
           if (!committed && !turnState?.superseded) {
             diagnostic.failed(error)
+            trace.failed(error)
             if (workerMessage) this.store.deferWorkerReply(workerMessage.id, this.error(error))
             if (proactiveTrigger && contactBot) this.store.proactive.fail(contactBot, proactiveTrigger, this.error(error), this.opts.automationNow?.())
             if (automationEvent) this.automations.fail(automationEvent.occurrence.id, this.error(error))
@@ -1370,6 +1397,7 @@ export class BotRuntimeService {
           }
         } finally {
           diagnostic.write(this.opts.rootDir, committed, !!turnState?.superseded)
+          trace.write(this.opts.rootDir, committed, !!turnState?.superseded)
           if (proactiveTrigger && contactBot && !committed) this.store.proactive.release(contactBot, proactiveTrigger, this.opts.automationNow?.())
           if (automationEvent && !committed) this.automations.release(automationEvent.occurrence.id)
           clearTimeout(timeout)
@@ -2397,6 +2425,7 @@ export class BotRuntimeService {
       rmSync(join(parent, botId), { recursive: true, force: true })
     }
     RouterDiagnostics.purge(root, botId)
+    RouterTrace.purge(root, botId)
     this.store.purgeBot(botId)
   }
   async policyChanged(botId: string): Promise<void> { await this.stopBot(botId) }
