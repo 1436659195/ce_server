@@ -208,18 +208,22 @@ test('内部长结果保留证据，前台Worker文字允许Markdown且保留原
   expect(f.sent[0]).toMatchObject({text,format:'markdown',sourceReplyId:source.id})
 })
 
-test('上一轮使用过Worker不会给当前普通聊天放宽Markdown权限',async()=>{
+test('上一轮使用过Worker后，下一轮普通回复独立判断纯文本与Markdown且不继承sourceReplyId',async()=>{
   const f=fixture();const source=f.output()
   await f.service.flush('b');await until(()=>f.turns.length===1)
   await f.turns[0].decide({workerReplyId:source.id,replies:['**结论**\n示例控制台使用示例引擎。']});f.turns[0].finish()
   await until(()=>f.sent.length===1)
   const input=f.send('谢谢，你还在吗');await until(()=>f.turns.length===2)
   expect(f.turns[1].context.workerMessage).toBeNull()
-  await expect(f.turns[1].decide({replies:['**在的**']})).rejects.toThrow(/纯文本/)
   await f.turns[1].decide({replies:['在的。']});f.turns[1].finish()
   await until(()=>f.sent.length===2)
   expect(f.sent[1]).toMatchObject({text:'在的。',format:'plain',inputId:input.id})
   expect(f.sent[1].sourceReplyId).toBeUndefined()
+  const input2=f.send('列出几点说明');await until(()=>f.turns.length===3)
+  await f.turns[2].decide({replies:['- 第一点说明\n- 第二点说明']});f.turns[2].finish()
+  await until(()=>f.sent.length===3)
+  expect(f.sent[2]).toMatchObject({text:'- 第一点说明\n- 第二点说明',format:'markdown',inputId:input2.id})
+  expect(f.sent[2].sourceReplyId).toBeUndefined()
 })
 
 test('Router可在无新用户消息时返工当前交付，保留原目标并给Worker传递具体修正与执行约束',async()=>{

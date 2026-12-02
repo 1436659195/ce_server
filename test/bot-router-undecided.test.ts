@@ -52,15 +52,16 @@ const diagnostics = (dir: string) => readFileSync(diagnosticPath(dir), 'utf8').t
 
 test('决策被拒绝后保存具体原因、关联消息与轮次，补交提醒携带校验原因', async () => {
   const f = fixture(); const message = f.send('啥意思？'); await until(() => f.turns.length === 1)
-  const privateReply = '**保密回答不要落日志**'
-  await expect(f.turns[0].decide({ replies: [privateReply] })).rejects.toThrow(/纯文本/)
+  const partA = '保密回答'.repeat(1200)
+  const partB = '不要落日志'.repeat(1000)
+  await expect(f.turns[0].decide({ replies: [partA, partB] })).rejects.toThrow(/过长/)
   f.turns[0].finish('内部正文不应落日志'); await until(() => f.turns.length === 2)
-  expect(f.turns[1].context).toContain('纯文本')
+  expect(f.turns[1].context).toContain('过长')
   f.turns[1].finish()
   await until(() => f.store.inbox(message.id)?.state === 'failed')
   const [trace] = diagnostics(f.dir)
   expect(trace).toMatchObject({ botId: 'b', inputIds: [message.id], outcome: 'failed', nudged: true })
-  expect(trace.decisions).toMatchObject([{ phase: 'initial', origin: 'model', stage: 'validation', accepted: false, action: 'reply', replyCount: 1, replyChars: [privateReply.length], reason: expect.stringContaining('纯文本') }])
+  expect(trace.decisions).toMatchObject([{ phase: 'initial', origin: 'model', stage: 'validation', accepted: false, action: 'reply', replyCount: 2, replyChars: [partA.length, partB.length], reason: expect.stringContaining('过长') }])
   expect(trace.turns).toMatchObject([{ phase: 'initial', status: 'completed', textChars: '内部正文不应落日志'.length }, { phase: 'nudge', status: 'completed', textChars: 0 }])
   expect(JSON.stringify(trace)).not.toContain('保密回答')
   expect(JSON.stringify(trace)).not.toContain('内部正文')
@@ -70,13 +71,13 @@ test('决策被拒绝后保存具体原因、关联消息与轮次，补交提�
 
 test('宿主代交失败后模型修正成功仍保留恢复诊断，不改变原消息处理结果', async () => {
   const f = fixture(); const message = f.send('解释一下'); await until(() => f.turns.length === 1)
-  f.turns[0].finish('**不能直接用Markdown**'); await until(() => f.turns.length === 2)
+  f.turns[0].finish('长'.repeat(8001)); await until(() => f.turns.length === 2)
   await f.turns[1].decide({ replies: ['已经解释清楚。'] }); f.turns[1].finish()
   await until(() => f.store.inbox(message.id)?.state === 'routed')
   await until(() => existsSync(diagnosticPath(f.dir)))
   const [trace] = diagnostics(f.dir)
   expect(trace.outcome).toBe('recovered')
-  expect(trace.decisions).toMatchObject([{ origin: 'host', accepted: false, reason: expect.stringContaining('纯文本') }, { phase: 'nudge', origin: 'model', accepted: true }])
+  expect(trace.decisions).toMatchObject([{ origin: 'host', accepted: false, reason: expect.stringContaining('决策参数格式错误') }, { phase: 'nudge', origin: 'model', accepted: true }])
   expect(f.sent.map(r => r.text)).toEqual(['已经解释清楚。'])
   expect(f.store.settings('b').error).toBeUndefined()
 })
@@ -132,7 +133,7 @@ test('通过参数校验但被派工与来源校验拒绝时，记录提交阶�
 
 test('一轮反复提交只保留最近八次诊断及丢弃计数，正常回复不产生诊断日志', async () => {
   const f = fixture(); const message = f.send('解释一下'); await until(() => f.turns.length === 1)
-  for (let i = 0; i < 12; i++) await expect(f.turns[0].decide({ replies: ['**不能用Markdown**'] })).rejects.toThrow(/纯文本/)
+  for (let i = 0; i < 12; i++) await expect(f.turns[0].decide({ replies: ['长'.repeat(4500), '长'.repeat(4500)] })).rejects.toThrow(/过长/)
   await f.turns[0].decide({ replies: ['已说明。'] }); f.turns[0].finish()
   await until(() => existsSync(diagnosticPath(f.dir)))
   const [trace] = diagnostics(f.dir)
@@ -150,7 +151,7 @@ test('诊断日志轮转保留完整JSON行，日志不可写不影响正常处�
   const f = fixture(); mkdirSync(join(f.dir, 'bot-runtime'), { recursive: true })
   writeFileSync(diagnosticPath(f.dir), 'x'.repeat(1_100_000))
   const message = f.send('解释一下'); await until(() => f.turns.length === 1)
-  f.turns[0].finish('**不能用Markdown**'); await until(() => f.turns.length === 2)
+  f.turns[0].finish('长'.repeat(8001)); await until(() => f.turns.length === 2)
   await f.turns[1].decide({ replies: ['已说明。'] }); f.turns[1].finish()
   await until(() => f.store.inbox(message.id)?.state === 'routed')
   await until(() => existsSync(diagnosticPath(f.dir) + '.1'))
@@ -158,7 +159,7 @@ test('诊断日志轮转保留完整JSON行，日志不可写不影响正常处�
 
   const blocked = fixture(); writeFileSync(join(blocked.dir, 'bot-runtime'), 'blocked')
   const next = blocked.send('解释一下'); await until(() => blocked.turns.length === 1)
-  blocked.turns[0].finish('**不能用Markdown**'); await until(() => blocked.turns.length === 2)
+  blocked.turns[0].finish('长'.repeat(8001)); await until(() => blocked.turns.length === 2)
   await blocked.turns[1].decide({ replies: ['仍能正常说明。'] }); blocked.turns[1].finish()
   await until(() => blocked.store.inbox(next.id)?.state === 'routed')
   expect(blocked.sent.map(r => r.text)).toEqual(['仍能正常说明。'])
@@ -184,7 +185,7 @@ test('前台认为不必回话、什么都没说就结束：原话记为已处�
 
 test('正文不合气泡规则：同一会话提醒一次，正式提交后才发出', async () => {
   const f = fixture(); const message = f.send('总结一下'); await until(() => f.turns.length === 1)
-  f.turns[0].finish('**不合纯文本规则**'); await until(() => f.turns.length === 2)
+  f.turns[0].finish('长'.repeat(8001)); await until(() => f.turns.length === 2)
   expect(f.turns[1].context).toContain('router_decide'); expect(f.sent).toHaveLength(0)
   await f.turns[1].decide({ replies: ['总结好了，见附件。'] }); f.turns[1].finish()
   await until(() => f.store.inbox(message.id)?.state === 'routed')
@@ -193,15 +194,15 @@ test('正文不合气泡规则：同一会话提醒一次，正式提交后才�
 
 test('提醒后仍不提交：才记失败，原话保留重试入口', async () => {
   const f = fixture(); const message = f.send('总结一下'); await until(() => f.turns.length === 1)
-  f.turns[0].finish('**不合纯文本规则**'); await until(() => f.turns.length === 2)
-  f.turns[1].finish('**还是不合规则**')
+  f.turns[0].finish('长'.repeat(8001)); await until(() => f.turns.length === 2)
+  f.turns[1].finish('长'.repeat(8001))
   await until(() => f.store.inbox(message.id)?.state === 'failed')
   expect(f.store.settings('b').error).toMatch(/未提交有效决策/); expect(f.sent).toHaveLength(0); expect(f.turns).toHaveLength(2)
 })
 
 test('前台的提交被驳回后改说正文：不拿它代为提交，仍提醒一次按规则重写', async () => {
   const f = fixture(); const message = f.send('总结一下'); await until(() => f.turns.length === 1)
-  await expect(f.turns[0].decide({ replies: ['**不合纯文本规则**'] })).rejects.toThrow(/纯文本/)
+  await expect(f.turns[0].decide({ replies: ['长'.repeat(4500), '长'.repeat(4500)] })).rejects.toThrow(/过长/)
   f.turns[0].finish('提交失败。'); await until(() => f.turns.length === 2)
   expect(f.sent).toHaveLength(0)
   await f.turns[1].decide({ replies: ['总结好了。'] }); f.turns[1].finish()

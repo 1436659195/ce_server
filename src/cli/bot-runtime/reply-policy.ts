@@ -20,7 +20,9 @@ export function validateRouterReply(bubbles: string[], source: RouterReplySource
   if (bubbles.some(text => typeof text !== 'string' || !text.trim())) throw new Error('回复不能为空')
   const text = bubbles.map(value => value.trim()).join('')
   if (text.length > RAW_REPLY_LIMIT) throw new Error('回复原文过长，请改为成果附件')
-  const format = source.worker && !source.files ? 'markdown' : 'plain'
-  if (format === 'plain' && hasMarkdown(text)) throw new Error('本轮只允许纯文本气泡，不能使用Markdown格式')
-  return format
+  if (source.files) {
+    if (hasMarkdown(text)) throw new Error('本轮只允许纯文本气泡，不能使用Markdown格式')
+    return 'plain'
+  }
+  return source.worker || hasMarkdown(text) ? 'markdown' : 'plain'
 }

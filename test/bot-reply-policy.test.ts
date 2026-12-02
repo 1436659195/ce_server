@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test'
 import { validateRouterReply } from '../src/cli/bot-runtime/reply-policy'
 
-test('普通聊天保留纯文本与原文上限，不做100字硬拦截（由提示词软约束）', () => {
+test('普通聊天自动识别纯文本与Markdown，不做100字硬拦截，保留原文上限', () => {
   expect(validateRouterReply(['收到。'])).toBe('plain')
   expect(validateRouterReply(['字'.repeat(60), '字'.repeat(41)])).toBe('plain')
   expect(validateRouterReply(['字'.repeat(150)])).toBe('plain')
-  expect(() => validateRouterReply(['**收到**'])).toThrow(/纯文本/)
+  expect(validateRouterReply(['**收到**'])).toBe('markdown')
+  expect(validateRouterReply(['- 要点一\n- 要点二'])).toBe('markdown')
   expect(() => validateRouterReply(['字'.repeat(8001)])).toThrow(/过长/)
 })
 
@@ -34,9 +35,10 @@ test('中文、组合字形和emoji在纯文本下放行，气泡数量和非空
   expect(() => validateRouterReply(['  '])).toThrow(/不能为空/)
 })
 
-test('纯文本拒绝常见Markdown，但保留普通路径与比较符号', () => {
+test('含Markdown语法的普通回复自动标为markdown，普通路径与比较符号保持纯文本，附件交付仍拒绝Markdown', () => {
   for (const text of ['# 标题', '- 条目', '1. 条目', '> 引用', '`code`', '*强调*', '[链接](https://example.com)', '标题\n---']) {
-    expect(() => validateRouterReply([text])).toThrow(/纯文本/)
+    expect(validateRouterReply([text])).toBe('markdown')
+    expect(() => validateRouterReply([text], { worker: true, files: true })).toThrow(/纯文本/)
   }
   expect(validateRouterReply(['路径 /tmp/a_b.md，CPU > 80% 时提醒。'])).toBe('plain')
 })
