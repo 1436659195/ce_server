@@ -419,3 +419,43 @@ test('长卷宗仍可完整查询累计范围，辅助信息不会占满单次�
   expect(results[0]).toMatchObject({id:f.task.caseId,goal})
   expect(JSON.stringify(results).length).toBeLessThanOrEqual(4000)
 })
+
+test('Worker提出普通信息缺口时，前台可直接依据已有事实自动代答并续跑，每工单最多2次且不能代答目录变更',async()=>{
+  const f=fixture()
+  const ask=(qid:string,text:string,directoryChange?:{fromDirectory:string;toDirectory:string;policyRevision:number})=>{
+    f.store.updateTask(f.task.id,{state:'waiting_user',question:{id:qid,text,options:[],createdAt:Date.now(),...(directoryChange?{directoryChange}:{})}})
+    return f.output(text,{purpose:'question',questionId:qid})
+  }
+  const q1=ask('q-login','停在登录页，需要测试站点账号密码。')
+  await f.service.flush('b');await until(()=>f.turns.length===1)
+  // 无答复依据时拒绝；普通 append 仍然拦截
+  await expect(f.turns[0].decide({action:'append',taskId:f.task.id,replies:[]})).rejects.toThrow(/不能代替用户/)
+  await expect(f.turns[0].decide({action:'answer',taskId:f.task.id,replies:[]})).rejects.toThrow(/已有事实依据/)
+  // 带上已有凭据代答：静默不打扰用户，原任务恢复排队并把答案交给 Worker
+  await f.turns[0].decide({action:'answer',taskId:f.task.id,answer:'使用主人先前提供的测试账号 test-user / pass-123 登录 https://demo.local/v2。',replies:[]});f.turns[0].finish()
+  await until(()=>f.workerContexts.length===1)
+  expect(f.sent).toHaveLength(0)
+  expect(f.store.inputs(f.task.id).at(-1)).toMatchObject({kind:'answer',text:'使用主人先前提供的测试账号 test-user / pass-123 登录 https://demo.local/v2。'})
+
+  // 第 2 次代答仍允许（经 executionGuidance 也可提交；原 Worker 仍在活则直接切回 running 并送达）
+  const q2=ask('q-entry','要看哪个具体入口？')
+  await f.service.flush('b');await until(()=>f.turns.length===2)
+  await f.turns[1].decide({action:'answer',taskId:f.task.id,executionGuidance:'进入人工调优工作台页面并只读截图。',replies:[]});f.turns[1].finish()
+  await until(()=>f.store.task(f.task.id)?.state==='running')
+  expect(f.store.inputs(f.task.id).filter(i=>i.inboxId.startsWith('router-answer:'))).toHaveLength(2)
+
+  // 第 3 次触达上限，必须问主人
+  const q3=ask('q-third','还需要确认是否要导出日志？')
+  await f.service.flush('b');await until(()=>f.turns.length===3)
+  await expect(f.turns[2].decide({action:'answer',taskId:f.task.id,answer:'不需要导出。',replies:[]})).rejects.toThrow(/上限/)
+  await f.turns[2].decide({workerReplyId:q3.id,replies:['需要你确认一下是否导出日志。']});f.turns[2].finish()
+  await until(()=>f.sent.length===1)
+
+  // 目录变更审批绝不允许前台代答
+  const qDir=ask('q-dir','需要修改目录外文件。',{fromDirectory:'/a',toDirectory:'/b',policyRevision:1})
+  await f.service.flush('b');await until(()=>f.turns.length===4)
+  await expect(f.turns[3].decide({action:'answer',taskId:f.task.id,answer:'同意改目录。',replies:[]})).rejects.toThrow(/目录变更申请必须由主人明确确认/)
+  await f.turns[3].decide({workerReplyId:qDir.id,replies:['需要你确认把目录改到 /b。']});f.turns[3].finish()
+  await until(()=>f.sent.length===2)
+  void q1; void q2
+})

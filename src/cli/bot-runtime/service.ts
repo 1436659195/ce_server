@@ -1436,13 +1436,15 @@ export class BotRuntimeService {
     if (d.workerReplyId !== workerMessage?.id) throw new Error('必须准确关联本轮Worker结果workerReplyId')
     if (message && workerMessage && !d.workerReplyIndexes) throw new Error('混合处理用户输入和Worker结果时，必须用workerReplyIndexes注明每个气泡的归属')
     if (d.workerReplyIndexes && (!workerMessage || !message && d.workerReplyIndexes.length !== d.replies.length)) throw new Error('没有用户输入时所有气泡都须关联Worker结果')
-    if (!message && !automationEvent && d.action !== 'reply' && d.action !== 'revise') throw new Error('内部Worker结果不能代替用户发起新任务或控制操作')
+    const selfAnswer = !message && !automationEvent && d.action === 'answer' && workerMessage?.purpose === 'question'
+    if (!message && !automationEvent && d.action !== 'reply' && d.action !== 'revise' && !selfAnswer) throw new Error('内部Worker结果不能代替用户发起新任务或控制操作')
     if (automationEvent) {
       if (!this.store.automations.current(automationEvent.occurrence) || !this.automationAuthorized(automationEvent.job)) throw new Error('事件委托或触发已失效')
       if (!['reply', 'start'].includes(d.action) || automationEvent.occurrence.diagnostic && d.action !== 'reply') throw new Error('事件轮只能回复或在原委托内派工')
       if (d.allowedOps.some(op => !automationEvent.job.source.mandate.allowedOps.includes(op))) throw new Error('事件不能扩大原委托权限')
     }
     if (d.action === 'revise' && (!workerMessage || workerMessage.purpose !== 'result' || workerMessage.taskId !== d.taskId || d.workerReplyIndexes?.length)) throw new Error('返工必须准确关联本轮交付结果，不能同时交付旧结果')
+    if (selfAnswer && (workerMessage!.taskId !== d.taskId || workerMessage!.questionId !== d.questionId || d.workerReplyIndexes?.length)) throw new Error('自动代答必须准确关联本轮Worker提问，不能同时把该提问发给用户')
     if (workerMessage && !this.replyCurrent(workerMessage)) throw new Error('Worker结果已失效，请按最新状态处理')
     if (this.stopped || this.quiescing.has(bot.botId) || !this.enabled(bot.botId) || bot.policyRevision !== d.policyRevision) throw new Error('运行模式或权限已改变')
     if (message) this.store.requireBatch(message.id, inputIds)
@@ -1477,6 +1479,13 @@ export class BotRuntimeService {
         addition = this.store.reviseWorkerResult(botId, workerMessage!.id, task.id, d.expectedRevision!, d.feedback!, d.executionGuidance, d.delivery)
         this.store.routerBubbles(userReply, d.replies)
         for (const m of messages) this.store.markInput(m.id, 'routed', { ...d, inputIds })
+      } else if (selfAnswer) {
+        const task = this.requireTask(botId, d.taskId!)
+        if (task.mandate.policyRevision !== bot.policyRevision) throw new Error('原工单授权已失效')
+        const answerText = d.answer ?? d.executionGuidance
+        if (!answerText) throw new Error('前台自动代答必须在 answer 或 executionGuidance 中写明已有事实依据')
+        addition = this.store.answerWorkerQuestion(botId, workerMessage!.id, task.id, d.expectedRevision!, d.questionId!, answerText, d.executionGuidance, d.delivery)
+        this.store.routerBubbles(userReply, d.replies)
       } else if (d.action === 'start') {
         if (d.newCase && messages.some(m => m.targetTaskId)) throw new Error('消息已明确关联原任务，请在其卷宗中继续，不能另建卷宗')
         const assigned=!message||message.groupId===bot.groupId||messages.some(m=>m.executionBotId===botId)
@@ -1517,7 +1526,7 @@ export class BotRuntimeService {
         this.store.setInputExperiences(addition.id, d.experienceRefs)
         addition = this.store.input(addition.id)!
       }
-      if (workerMessage && d.action !== 'revise') {
+      if (workerMessage && d.action !== 'revise' && !selfAnswer) {
         if (this.replyCurrent(workerMessage)) {
           this.store.presentWorkerReply(bot.botId, workerMessage.id, d.replies, d.basis, message ? { indexes: d.workerReplyIndexes!, user: userReply } : undefined)
           if (workerMessage.purpose === 'result' && workerMessage.taskId) {

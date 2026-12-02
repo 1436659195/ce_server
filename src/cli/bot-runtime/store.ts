@@ -654,6 +654,48 @@ export class BotRuntimeStore {
       return input
     })
   }
+  /** 前台在无新用户消息时，仅可依据主人已有事实代答当前等待中的普通 Worker 提问（排除目录变更审批，每工单最多 2 次）。 */
+  answerWorkerQuestion(botId: string, replyId: string, taskId: string, expectedRevision: number, questionId: string, answerText: string, executionGuidance?: string, delivery?: RuntimeTask['delivery']): RuntimeTaskInput {
+    return this.transaction(() => {
+      const source = this.get<RuntimeReply>('outbox', replyId); const task = this.task(taskId)
+      if (!source || source.botId !== botId || source.taskId !== taskId || source.author !== 'worker' || source.purpose !== 'question' || source.state !== 'pending' || source.attemptedAt !== undefined || !task || task.botId !== botId || task.state !== 'waiting_user' || task.revision !== expectedRevision || task.question?.id !== questionId || source.questionId !== questionId) {
+        throw new Error('只能代答当前等待中的Worker普通问题')
+      }
+      if (task.question.directoryChange) throw new Error('目录变更申请必须由主人明确确认，前台不能代答')
+      if (this.inputs(taskId).filter(item => item.inboxId.startsWith('router-answer:')).length >= 2) {
+        throw new Error('同一工单自动代答已达上限（2次），请向主人确认')
+      }
+      const text = answerText.trim()
+      if (!text || text.length > 4000) throw new Error('请提供明确、已核实的代答内容')
+      const revision = task.revision + 1
+      const input: RuntimeTaskInput = {
+        id: id('input'),
+        botId,
+        taskId,
+        inboxId: `router-answer:${source.id}`,
+        kind: 'answer',
+        text,
+        ...(executionGuidance ? { executionGuidance } : {}),
+        revision,
+        delivery: 'pending',
+        createdAt: Date.now(),
+      }
+      this.put('task_inputs', input)
+      this.cancelReplies(botId, taskId)
+      this.put('tasks', {
+        ...task,
+        state: 'queued',
+        queuedAt: this.nextQueueTime(botId),
+        revision,
+        error: undefined,
+        question: undefined,
+        followup: undefined,
+        ...(delivery === 'files' ? { delivery: 'files' } : {}),
+        updatedAt: Date.now(),
+      })
+      return input
+    })
+  }
   chatHistory(botId: string, options: Parameters<typeof queryChatHistory>[2]) { return queryChatHistory(this.db, botId, options) }
   chatMessage(botId: string, options: Parameters<typeof readChatMessage>[2]) { return readChatMessage(this.db, botId, options) }
   saveRun(run: RuntimeRun): void { this.put('runs', run) }

@@ -103,9 +103,9 @@ test('跨 Bot 关联、停止后追加和仍有工具运行时结案均拒绝', 
   expect(() => store.acceptInput({ inputId: input.id, taskId: task.id, expectedRevision: 1, kind: 'append', replyText: '可以。' })).toThrow(/状态/)
 })
 
-test('回复按逻辑 ID 去重，网络确认不改变业务任务，长度按可见字符检查', () => {
+test('回复按逻辑 ID 去重，网络确认不改变业务任务，超原文上限仍拦截', () => {
   const { store } = fixture(); const { task, input } = accepted(store)
-  expect(() => store.reply({ botId: 'bot-a', groupId: 'dm', inputId: input.id, author: 'router', purpose: 'answer', text: '👨‍👩‍👧‍👦'.repeat(101), key: 'too-long', policyRevision: 1 })).toThrow(/100/)
+  expect(() => store.reply({ botId: 'bot-a', groupId: 'dm', inputId: input.id, author: 'router', purpose: 'answer', text: '字'.repeat(8001), key: 'too-long', policyRevision: 1 })).toThrow(/过长/)
   const first = store.reply({ botId: 'bot-a', groupId: 'dm', inputId: input.id, taskId: task.id, author: 'router', purpose: 'answer', text: '回答。', key: 'answer-one', policyRevision: 1 })
   expect(store.reply({ ...first, key: 'answer-one' }).id).toBe(first.id)
   store.markReplySent(first.id)
