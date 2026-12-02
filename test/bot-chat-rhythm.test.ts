@@ -104,9 +104,10 @@ test('插入哈哈不机械清空待发内容，模型可保留后续气泡', as
   await until(() => f.sent.length === 2); expect(f.sent[1].text).toBe('遇到故障可以找我。')
 })
 
-test('多泡总长度仍限制100字，不能分泡绕过；权限拒绝必须交代', () => {
+test('多泡超8000字原文仍受限，常规超100字放行；权限拒绝必须交代', () => {
   const f = fixture()
-  expect(() => parseRouterDecision({ action: 'reply', feasibility: 'can', policyRevision: 1, replies: ['甲'.repeat(60), '乙'.repeat(60)] }, f.bot)).toThrow(/100/)
+  expect(parseRouterDecision({ action: 'reply', feasibility: 'can', policyRevision: 1, replies: ['甲'.repeat(60), '乙'.repeat(60)] }, f.bot).replies).toHaveLength(2)
+  expect(() => parseRouterDecision({ action: 'reply', feasibility: 'can', policyRevision: 1, replies: ['甲'.repeat(4500), '乙'.repeat(4500)] }, f.bot)).toThrow(/过长/)
   expect(() => parseRouterDecision({ action: 'request_access', feasibility: 'needs_access', policyRevision: 1, replies: [] }, f.bot)).toThrow(/回复|说明/)
 })
 

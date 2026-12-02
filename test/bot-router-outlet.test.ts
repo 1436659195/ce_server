@@ -83,7 +83,6 @@ test('文件引用由宿主绑定到前台输出，模型不能用空气泡吞�
   const source=f.output('报告已完成，实际文件已导出。',{purpose:'result',artifactIds:['artifact-a']})
   await f.service.flush('b');await until(()=>f.turns.length===1)
   await expect(f.turns[0].decide({workerReplyId:source.id,replies:[]})).rejects.toThrow(/文件|附件/)
-  await expect(f.turns[0].decide({workerReplyId:source.id,replies:['字'.repeat(101)]})).rejects.toThrow(/100/)
   await expect(f.turns[0].decide({workerReplyId:source.id,replies:['**请查看附件**']})).rejects.toThrow(/纯文本/)
   await f.turns[0].decide({workerReplyId:source.id,replies:['报告好了。','文件在这里。']});f.turns[0].finish()
   await until(()=>f.sent.length===2)
@@ -197,27 +196,25 @@ test('新话不能取消尚未送出的必要问题与文件气泡',async()=>{
   expect(f.store.pendingReplies('b').some(r=>r.id===delivery.id)).toBe(true)
 })
 
-test('内部长结果保留证据，前台Worker文字允许500字Markdown且不能拆泡突破额度',async()=>{
+test('内部长结果保留证据，前台Worker文字允许Markdown且保留原文8000字上限',async()=>{
   const f=fixture();const source=f.output('事实及证据。'.repeat(50))
   await f.service.flush('b');await until(()=>f.turns.length===1)
   expect(f.turns[0].context.workerMessage.text).toBe(source.text)
-  await expect(f.turns[0].decide({workerReplyId:source.id,replies:['字'.repeat(501)]})).rejects.toThrow(/500/)
-  await expect(f.turns[0].decide({workerReplyId:source.id,replies:['字'.repeat(300),'字'.repeat(201)]})).rejects.toThrow(/500/)
+  await expect(f.turns[0].decide({workerReplyId:source.id,replies:['字'.repeat(4500),'字'.repeat(4500)]})).rejects.toThrow(/过长/)
   expect(()=>f.output('字'.repeat(4001))).toThrow(/4000/)
-  const text='**结论**\n\n'+'字'.repeat(450)
+  const text='**结论**\n\n'+'字'.repeat(600)
   await f.turns[0].decide({workerReplyId:source.id,replies:[text]});f.turns[0].finish()
   await until(()=>f.sent.length===1)
   expect(f.sent[0]).toMatchObject({text,format:'markdown',sourceReplyId:source.id})
 })
 
-test('上一轮使用过Worker不会给当前普通聊天放宽字数或Markdown权限',async()=>{
+test('上一轮使用过Worker不会给当前普通聊天放宽Markdown权限',async()=>{
   const f=fixture();const source=f.output()
   await f.service.flush('b');await until(()=>f.turns.length===1)
   await f.turns[0].decide({workerReplyId:source.id,replies:['**结论**\n示例控制台使用示例引擎。']});f.turns[0].finish()
   await until(()=>f.sent.length===1)
   const input=f.send('谢谢，你还在吗');await until(()=>f.turns.length===2)
   expect(f.turns[1].context.workerMessage).toBeNull()
-  await expect(f.turns[1].decide({replies:['字'.repeat(101)]})).rejects.toThrow(/100/)
   await expect(f.turns[1].decide({replies:['**在的**']})).rejects.toThrow(/纯文本/)
   await f.turns[1].decide({replies:['在的。']});f.turns[1].finish()
   await until(()=>f.sent.length===2)

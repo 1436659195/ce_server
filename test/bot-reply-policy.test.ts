@@ -1,22 +1,24 @@
 import { expect, test } from 'bun:test'
 import { validateRouterReply } from '../src/cli/bot-runtime/reply-policy'
 
-test('普通聊天保持100字纯文本，拆泡不能扩额度', () => {
+test('普通聊天保留纯文本与原文上限，不做100字硬拦截（由提示词软约束）', () => {
   expect(validateRouterReply(['收到。'])).toBe('plain')
-  expect(() => validateRouterReply(['字'.repeat(60), '字'.repeat(41)])).toThrow(/100/)
+  expect(validateRouterReply(['字'.repeat(60), '字'.repeat(41)])).toBe('plain')
+  expect(validateRouterReply(['字'.repeat(150)])).toBe('plain')
   expect(() => validateRouterReply(['**收到**'])).toThrow(/纯文本/)
+  expect(() => validateRouterReply(['字'.repeat(8001)])).toThrow(/过长/)
 })
 
-test('真实Worker文字结果允许500字及Markdown', () => {
+test('真实Worker文字结果允许Markdown且不做500字硬拦截（由提示词软约束，保留原文上限）', () => {
   expect(validateRouterReply(['**结论**\n\n' + '字'.repeat(450)], { worker: true })).toBe('markdown')
-  expect(() => validateRouterReply(['字'.repeat(501)], { worker: true })).toThrow(/500/)
-  expect(() => validateRouterReply(['字'.repeat(150)])).toThrow(/100/)
+  expect(validateRouterReply(['字'.repeat(600)], { worker: true })).toBe('markdown')
+  expect(() => validateRouterReply(['x'.repeat(8001)], { worker: true })).toThrow(/过长/)
 })
 
-test('附件交付仍为100字纯文本，按实际附件而非模型自报决定', () => {
+test('附件交付保持纯文本且不做100字硬拦截，按实际附件而非模型自报决定', () => {
   expect(validateRouterReply(['请查看附件。'], { worker: true, files: true })).toBe('plain')
   expect(() => validateRouterReply(['**请查看附件**'], { worker: true, files: true })).toThrow(/纯文本/)
-  expect(() => validateRouterReply(['字'.repeat(101)], { worker: true, files: true })).toThrow(/100/)
+  expect(validateRouterReply(['字'.repeat(101)], { worker: true, files: true })).toBe('plain')
 })
 
 test('Markdown链接按可见文字计数，并限制原文大小', () => {
@@ -24,10 +26,10 @@ test('Markdown链接按可见文字计数，并限制原文大小', () => {
   expect(() => validateRouterReply(['x'.repeat(9000)], { worker: true })).toThrow()
 })
 
-test('中文、组合字形和emoji按可见字符计算，气泡数量仍有限制', () => {
+test('中文、组合字形和emoji在纯文本下放行，气泡数量和非空仍有限制', () => {
   expect(validateRouterReply(['👨‍👩‍👧‍👦'.repeat(100)])).toBe('plain')
   expect(validateRouterReply(['e\u0301'.repeat(100)])).toBe('plain')
-  expect(() => validateRouterReply(['👨‍👩‍👧‍👦'.repeat(101)])).toThrow(/100/)
+  expect(validateRouterReply(['👨‍👩‍👧‍👦'.repeat(101)])).toBe('plain')
   expect(() => validateRouterReply(['一', '二', '三', '四'], { worker: true })).toThrow(/3/)
   expect(() => validateRouterReply(['  '])).toThrow(/不能为空/)
 })
@@ -39,8 +41,8 @@ test('纯文本拒绝常见Markdown，但保留普通路径与比较符号', () 
   expect(validateRouterReply(['路径 /tmp/a_b.md，CPU > 80% 时提醒。'])).toBe('plain')
 })
 
-test('Worker代码内容保留字面量，不用链接语法压低正文计数', () => {
-  expect(() => validateRouterReply(['```text\n[说明](https://example.com/' + 'a'.repeat(600) + ')\n```'], { worker: true })).toThrow(/500/)
-  expect(() => validateRouterReply(['`[说明](https://example.com/' + 'a'.repeat(600) + ')`'], { worker: true })).toThrow(/500/)
-  expect(() => validateRouterReply(['**' + '字'.repeat(260) + '**', '字'.repeat(241)], { worker: true })).toThrow(/500/)
+test('Worker超长多泡仅受8000字原文上限约束', () => {
+  expect(validateRouterReply(['```text\n[说明](https://example.com/' + 'a'.repeat(600) + ')\n```'], { worker: true })).toBe('markdown')
+  expect(validateRouterReply(['**' + '字'.repeat(260) + '**', '字'.repeat(241)], { worker: true })).toBe('markdown')
+  expect(() => validateRouterReply(['字'.repeat(4500), '字'.repeat(4500)], { worker: true })).toThrow(/过长/)
 })
