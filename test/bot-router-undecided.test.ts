@@ -131,6 +131,15 @@ test('通过参数校验但被派工与来源校验拒绝时，记录提交阶�
   expect(f.sent).toHaveLength(0)
 })
 
+test('纯用户轮传空数组 workerReplyIndexes 不会误报关联错误', async () => {
+  const f = fixture(); const message = f.send('测一下连通性'); await until(() => f.turns.length === 1)
+  await f.turns[0].decide({ replies: ['好，这就测。'], workerReplyIndexes: [] })
+  f.turns[0].finish()
+  await until(() => f.sent.length === 1)
+  expect(f.store.inbox(message.id)?.state).toBe('routed')
+  expect(f.sent[0].text).toBe('好，这就测。')
+})
+
 test('一轮反复提交只保留最近八次诊断及丢弃计数，正常回复不产生诊断日志', async () => {
   const f = fixture(); const message = f.send('解释一下'); await until(() => f.turns.length === 1)
   for (let i = 0; i < 12; i++) await expect(f.turns[0].decide({ replies: ['长'.repeat(4500), '长'.repeat(4500)] })).rejects.toThrow(/过长/)

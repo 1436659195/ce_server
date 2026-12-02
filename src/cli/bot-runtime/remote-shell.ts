@@ -143,7 +143,7 @@ export class RemoteShellSession {
     }
     peer.onControl = (msg) => {
       if (msg.op === 'grantRevoked') this.breakOff('对端已撤销授权')
-      else if (msg.op === 'termGone' && msg.name === name) this.breakOff('对端上的终端已不在')
+      else if (msg.op === 'termGone' && msg.name === name) { this.deleted = true; this.breakOff('对端上的终端已不在') }
     }
     peer.onState = () => { this.breakOff('连接中断'); peer.close() }
   }
@@ -221,7 +221,10 @@ export class RemoteShellSession {
   close(): Promise<void> {
     this.closed = true
     this.breakOff('会话已关闭')
-    if (this.deleted) return Promise.resolve()
+    if (this.deleted) {
+      if (this.peer.isOpen) this.peer.close()
+      return Promise.resolve()
+    }
     if (this.closing) return this.closing
     const pending = (async () => {
       if (!this.peer.isOpen && this.reconnect) {

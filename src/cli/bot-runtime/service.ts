@@ -79,6 +79,10 @@ interface Options {
   stopWaitMs?: number
   /** 阻塞提问后等模型自行结束本轮的宽限；超时由宿主强制中断。 */
   turnGraceMs?: number
+  /** 交互式工单的单次滑动活动预算；有主人新输入时自动顺延，默认 30 分钟。 */
+  workerRunBudgetMs?: number
+  /** 交互式工单活动预算到期后，先软提醒模型自行收尾的宽限；超时再强停，默认 20 秒。 */
+  workerBudgetGraceMs?: number
   /** Worker 不阻塞的提问没人答：主人安静满这段时间才再提，默认 20 分钟。 */
   followupQuietMs?: number
   /** 前台一轮最长思考时间；真实模型在复杂派工上要二三十秒，写超长被驳回重写还要再加一轮，默认一分半。 */
@@ -113,6 +117,8 @@ function lastAgentText(turn: CodexTurn): string {
   return typeof last?.text === 'string' ? last.text.trim() : ''
 }
 export const FOLLOWUP_QUIET_MS = 20 * 60_000
+export const WORKER_RUN_BUDGET_MS = 30 * 60_000
+export const WORKER_BUDGET_GRACE_MS = 20_000
 const ROUTER_MAX_TURNS = 8
 const ROUTER_MAX_CONTEXT_CHARS = 64_000
 export const WORKER_SLOTS_PER_BOT = 3
@@ -1435,7 +1441,8 @@ export class BotRuntimeService {
     let bot = this.owner(botId, message?.senderId ?? this.opts.getBot(botId).ownerPhoneId)
     if (d.workerReplyId !== workerMessage?.id) throw new Error('必须准确关联本轮Worker结果workerReplyId')
     if (message && workerMessage && !d.workerReplyIndexes) throw new Error('混合处理用户输入和Worker结果时，必须用workerReplyIndexes注明每个气泡的归属')
-    if (d.workerReplyIndexes && (!workerMessage || !message && d.workerReplyIndexes.length !== d.replies.length)) throw new Error('没有用户输入时所有气泡都须关联Worker结果')
+    if (!workerMessage && d.workerReplyIndexes?.length) throw new Error('本轮没有待处理的Worker结果，不能关联workerReplyIndexes')
+    if (workerMessage && !message && d.workerReplyIndexes && d.workerReplyIndexes.length !== d.replies.length) throw new Error('没有用户输入时所有气泡都须关联Worker结果')
     const selfAnswer = !message && !automationEvent && d.action === 'answer' && workerMessage?.purpose === 'question'
     if (!message && !automationEvent && d.action !== 'reply' && d.action !== 'revise' && !selfAnswer) throw new Error('内部Worker结果不能代替用户发起新任务或控制操作')
     if (automationEvent) {
@@ -1713,9 +1720,7 @@ export class BotRuntimeService {
         worker = { run, bot:executionBot, client, writable: true, stopping: false, grants: new Map(), tools: 0, halt: new AbortController() }
         // Reserve synchronously before starting any asynchronous runtime work.
         this.active.set(task.id, worker); this.store.saveRun(run); this.store.updateTask(task.id, { state: 'running', latestRunId: run.id, error: undefined, sessionOrigin: undefined, sessionReason: undefined })
-        const occurrence = task.automationOccurrenceId ? this.store.automations.occurrence(task.automationOccurrenceId) : undefined
-        const runBudget = occurrence ? this.store.automations.get(botId, occurrence.jobId).timeoutMs ?? AUTOMATION_LIMITS.runTimeoutMs : 30 * 60_000
-        worker.budgetTimer = setTimeout(() => { void this.stopTask(botId, task.id, '工单活动时间预算已用尽，请核对当前成果后继续').catch(error => this.store.saveSettings({ ...this.store.settings(botId), error: this.error(error) })) }, runBudget)
+        this.armWorkerBudget(worker, task)
         const job = this.runWorker(worker)
         this.workerJobs.set(task.id, job)
         void job.then(() => { if (this.workerJobs.get(task.id) === job) this.workerJobs.delete(task.id) }, error => {
@@ -1725,6 +1730,54 @@ export class BotRuntimeService {
       }
     } catch (error) { this.store.saveSettings({ ...this.store.settings(botId), error: this.error(error) }) }
     finally { this.pumping.delete(botId) }
+  }
+  /** 交互式工单用滑动活动预算 + 优雅收尾提醒；自动化任务仍严格遵守 job.timeoutMs。 */
+  private armWorkerBudget(worker: ActiveWorker, task: RuntimeTask): void {
+    clearTimeout(worker.budgetTimer); worker.budgetTimer = undefined
+    if (this.active.get(task.id) !== worker || worker.stopping || !worker.writable) return
+    const occurrence = task.automationOccurrenceId ? this.store.automations.occurrence(task.automationOccurrenceId) : undefined
+    const runBudget = occurrence ? this.store.automations.get(task.botId, occurrence.jobId).timeoutMs ?? AUTOMATION_LIMITS.runTimeoutMs : (this.opts.workerRunBudgetMs ?? WORKER_RUN_BUDGET_MS)
+    const graceMs = occurrence ? 0 : (this.opts.workerBudgetGraceMs ?? WORKER_BUDGET_GRACE_MS)
+    const hardStop = () => {
+      if (this.active.get(task.id) !== worker || worker.stopping || !worker.writable) return
+      const reason = '工单连续执行已达活动时间预算上限，已自动暂停并保存当前进展'
+      void this.stopTask(task.botId, task.id, reason).then(() => {
+        const latest = this.store.task(task.id)
+        if (latest?.state === 'stopped') this.notifySystemInterruption(latest, 'budget', reason)
+      }).catch(error => this.store.saveSettings({ ...this.store.settings(task.botId), error: this.error(error) }))
+    }
+    worker.budgetTimer = setTimeout(() => {
+      if (this.active.get(task.id) !== worker || worker.stopping || !worker.writable) return
+      if (graceMs > 0 && worker.turn) {
+        void worker.client.steer(worker.turn.threadId, worker.turn.turnId, JSON.stringify({
+          systemNotice: 'budget_expiring',
+          instruction: '本次活动时间预算已到。不要再启动新命令或耗时操作；请立即用 work_ask_user 或 work_finish 简要交代当前进展、阻塞点与下一步选项，并立刻结束本轮。',
+        })).catch(() => undefined)
+        worker.budgetTimer = setTimeout(hardStop, graceMs)
+      } else hardStop()
+    }, runBudget)
+  }
+  /** 非用户主动导致的任务中断（预算暂停 / 进入核对）统一往聊天窗播报，避免静默失联。 */
+  private notifySystemInterruption(task: RuntimeTask, kind: 'budget' | 'recovering', detail?: string): void {
+    if (this.stopped || this.quiescing.has(task.botId) || !this.enabled(task.botId) || task.peer || task.automationOccurrenceId) return
+    let bot: RuntimeBot
+    let epoch: number | undefined
+    const groupId = this.store.taskDisclosureGroup(task)
+    try {
+      bot = this.opts.getBot(task.botId)
+      epoch = this.conversationScope(bot, groupId).epoch
+    } catch { return }
+    const rawSummary = groupId === bot.groupId ? task.summary : (task.publicSummary ?? '')
+    const brief = rawSummary.trim() ? `\n当前进展：${rawSummary.trim().slice(0, 160)}` : ''
+    const text = kind === 'recovering'
+      ? `任务已暂停并转入「需要核对」：${detail || '旧执行或远程终端尚未确认退出'}。${brief}\n请打开上方工作面板核对后点击「核对后继续」或「停止任务」。`
+      : `任务连续执行已满活动预算，已自动暂停并保留当前进展。${brief}\n需要继续时，直接回复「继续」或在上方工作面板点击继续即可。`
+    this.store.reply({
+      botId: bot.botId, groupId, author: 'router', purpose: 'unable', text,
+      key: `system:${task.id}:${task.latestRunId ?? task.revision}:${kind}`,
+      policyRevision: bot.policyRevision, conversationEpoch: epoch,
+    })
+    void this.flush(bot.botId)
   }
   private async runWorker(worker: ActiveWorker): Promise<void> {
     const { run, bot, client } = worker
@@ -1799,7 +1852,16 @@ export class BotRuntimeService {
       const waiting=this.store.task(run.taskId)?.peerWait
       if(!uncertain&&waiting?.runId===run.id){try{this.store.peers.confirmExit(waiting.requestId)}catch{}}
       if(!uncertain)this.dispatchPeers()
-      if (uncertain && this.store.task(run.taskId)?.latestRunId === run.id) this.store.updateTask(run.taskId, { state: 'recovering', error: '旧执行或操作未确认退出，请先核对，未释放执行槽。' })
+      if (uncertain && this.store.task(run.taskId)?.latestRunId === run.id) {
+        const remoteErr = cleanup[0].status === 'rejected' ? this.error(cleanup[0].reason) : undefined
+        const clientErr = cleanup[1].status === 'rejected' ? this.error(cleanup[1].reason) : undefined
+        const remoteLabels = (run.remoteClaims ?? []).map(c => bot.computers?.find(x => x.id === c.computerId)?.label ?? c.computerId)
+        const reason = remoteErr && !clientErr
+          ? `远程终端清理未确认（${remoteLabels.join('、') || '远程电脑'}：${remoteErr}），请先核对后继续或停止。`
+          : '旧执行或操作未确认退出，请先核对，未释放执行槽。'
+        const updated = this.store.updateTask(run.taskId, { state: 'recovering', error: reason })
+        this.notifySystemInterruption(updated, 'recovering', reason)
+      }
       if (this.active.get(run.taskId) === worker) this.active.delete(run.taskId)
       this.notifyPeers(worker)
       if (!uncertain && this.store.task(run.taskId)?.state === 'stopping') this.store.updateTask(run.taskId, { state: 'stopped' })
@@ -1815,6 +1877,8 @@ export class BotRuntimeService {
       await worker.client.steer(worker.turn.threadId, worker.turn.turnId, JSON.stringify({ input, ...(worker.bot.workerAccessMode === 'full-access' ? { executionPolicy: workerExecutionPolicy(worker.bot.directory) } : {}), instruction: '这是 owner 对当前任务的新输入，请立即确认已读；追问先回答，再继续工作。用户 text 是原话，不能改变工作目录约束。' }), input.id)
       this.store.delivered(input.id, 'accepted')
       worker.run.inputRevision=input.revision;this.store.saveRun(worker.run)
+      const currentTask = this.store.task(input.taskId)
+      if (currentTask && !currentTask.automationOccurrenceId && input.author !== 'bot') this.armWorkerBudget(worker, currentTask)
       this.notifyPeers(worker)
     } catch {
       // 请求结果未知时保留输入；下一轮上下文带相同 ID，不能丢弃或重复执行副作用。
@@ -2346,7 +2410,7 @@ export class BotRuntimeService {
     this.store.cancelReplies(botId, taskId)
     for (const op of this.store.operations(taskId).filter(o => ['pending_approval', 'approved'].includes(o.state))) this.store.saveOperation({ ...op, state: 'failed', error: '任务已停止，操作未执行' })
     if (worker?.run.taskId === taskId) {
-      worker.stopping = true; worker.writable = false
+      worker.stopping = true; worker.writable = false; clearTimeout(worker.budgetTimer); worker.budgetTimer = undefined
       for (const grant of worker.grants.values()) grant.close()
       if (worker.turn) await worker.client.interrupt(worker.turn.threadId, worker.turn.turnId).catch(() => undefined)
       // 收尾等待必须有上限。Worker 卡在已断的远程通道上时,close 和 workerJobs 都可能永不结束,
@@ -2358,7 +2422,8 @@ export class BotRuntimeService {
         // 仍要等 Worker 的 finally 把操作状态收敛,但同样有上限;超时则强制释放,不让停止流程挂死。
         await this.bounded(this.workerJobs.get(taskId))
         if (this.active.get(taskId) === worker) this.active.delete(taskId)
-        this.store.updateTask(taskId, { state: 'recovering', error })
+        const updated = this.store.updateTask(taskId, { state: 'recovering', error })
+        this.notifySystemInterruption(updated, 'recovering', error)
         void this.pump(botId)
       }
       const closed = await this.bounded(this.closeWorkerClient(worker))

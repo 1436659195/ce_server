@@ -237,6 +237,17 @@ describe('连接出状况', () => {
     f.channel.onControl({ op: 'grantRevoked', grantId: 'grant_abc' })
     await expect(session.run('echo hi')).rejects.toThrow(/撤销/)
   })
+
+  test('对端通知 termGone 后视为终端已删除，关闭不再重试 deleteTerminal', async () => {
+    const { f, pool, session } = await open()
+    const rpcBefore = f.calls.filter(c => c.kind === 'rpc' && c.op === 'deleteTerminal').length
+    f.channel.onControl({ op: 'termGone', name: '3' })
+    await expect(session.run('echo hi')).rejects.toThrow(/不在/)
+    await pool.close('bot-1')
+    expect(f.calls.filter(c => c.kind === 'rpc' && c.op === 'deleteTerminal')).toHaveLength(rpcBefore)
+    expect(f.calls.at(-1)).toEqual({ kind: 'close' })
+    expect(pool.get('bot-1', COMPUTER.id)).toBeUndefined()
+  })
 })
 
 describe('纯函数', () => {

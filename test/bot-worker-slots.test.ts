@@ -13,7 +13,7 @@ const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const clean of cleanups.splice(0)) await clean() })
 const until = async (f: () => boolean) => { for (let i = 0; i < 150 && !f(); i++) await Bun.sleep(5); expect(f()).toBe(true) }
 function gate() { let release!: () => void; const promise = new Promise<void>(r => { release = r }); return { release, promise } }
-function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boolean; closeHangs?: boolean; interrupted?: number; routerDecision?: Record<string, unknown> } = {}) {
+function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boolean; closeHangs?: boolean; interrupted?: number; routerDecision?: Record<string, unknown>; workerRunBudgetMs?: number; workerBudgetGraceMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-three-slots-'))
   let store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
   const bot: RuntimeBot = { botId: 'b', name: 'test', groupId: 'g', ownerPhoneId: 'owner', sourceCwd: dir, directory: dir, platform: 'codex', workerAccessMode: 'full-access', commandSandbox: false, policyRevision: 1, computers: [{id:'remote',label:'test remote',directory:'/work',directoryAbs:'/work'}], permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'allow', execute: 'allow', commanders: 'members', allowedPhoneIds: [] } }
@@ -31,7 +31,8 @@ function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boo
   const workers = new Map<string, { call: RuntimeClientOptions['onToolCall']; done: (t: CodexTurn) => void; thread: string; method: string; closes: number; closeGate?: ReturnType<typeof gate> }>()
   let next = 0, seq = 0
   const routerPayloads: any[] = []
-  const service = new BotRuntimeService({ store, rootDir: dir, getBot: id => { const found = bots.get(id); if(!found) throw new Error('missing bot'); return found }, tickMs: 100000, routerQuietMs: 0, stopWaitMs: 200, turnGraceMs: 200, sendReply: async () => {}, checkAccess: async () => ({ directory: bot.directory, permissions: bot.permissions, revision: bot.policyRevision }), openTools: () => ({ call: async () => '', close() {} }),
+  const sent: Array<{ text: string; purpose: string; groupId: string }> = []
+  const service = new BotRuntimeService({ store, rootDir: dir, getBot: id => { const found = bots.get(id); if(!found) throw new Error('missing bot'); return found }, tickMs: 100000, routerQuietMs: 0, stopWaitMs: 200, turnGraceMs: 200, ...(options.workerRunBudgetMs !== undefined ? { workerRunBudgetMs: options.workerRunBudgetMs } : {}), ...(options.workerBudgetGraceMs !== undefined ? { workerBudgetGraceMs: options.workerBudgetGraceMs } : {}), sendReply: async r => { sent.push({ text: r.text, purpose: r.purpose, groupId: r.groupId }) }, checkAccess: async () => ({ directory: bot.directory, permissions: bot.permissions, revision: bot.policyRevision }), openTools: () => ({ call: async () => '', close() {} }),
     remoteTicket: () => ({grantId:'remote',key:'test-only',peerId:'peer',relayUrl:'ws://test',sid:'sid',cliPub:'pub',token:'token'}),
     createClient: (role, opts) => {
       if (role === 'router' && options.routerDecision) return { ...silentMemoryClient(), startTurn: async (threadId, text) => {
@@ -58,7 +59,7 @@ function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boo
   const pump = () => (service as any).pump('b') as Promise<void>
   const finish = async (task: RuntimeTask) => { const w = workers.get(task.id)!; await w.call({ threadId: w.thread, turnId: '', callId: 'finish', tool: 'work_finish', arguments: { revision: task.revision, text: 'done', artifactIds: [], checks: ['verified'] } }); w.done({ id: '', status: 'completed' }) }
   cleanups.push(async () => { closeGate.release(); for (const w of workers.values()) { w.closeGate?.release(); w.done({id:'cleanup',status:'interrupted'}) }; options.closeFailure = false; await service.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
-  return { store, service, workers, enqueue, pump, finish, deliveries, bot, addBot, payloads, routerPayloads, setCloseFailure: (value:boolean)=>{options.closeFailure=value} }
+  return { store, service, workers, enqueue, pump, finish, deliveries, bot, addBot, payloads, routerPayloads, sent, setCloseFailure: (value:boolean)=>{options.closeFailure=value} }
 }
 
 test('three slots, fourth persists queued, exit confirmation precedes FIFO replacement', async () => {
@@ -430,4 +431,31 @@ test('stop without a stop-confirmation still refuses to release an unconfirmed e
  expect(f.store.task(a.id)?.state).toBe('recovering')
  expect(f.store.task(a.id)?.error).toContain('核对')
  expect(f.store.runs('b').find(r=>r.taskId===a.id)?.state).toBe('unknown')
+})
+
+test('interactive budget slides on new owner input, warns before hard stop, and notifies chat on pause', async () => {
+  const f = fixture({ workerRunBudgetMs: 90, workerBudgetGraceMs: 40 })
+  const task = f.enqueue(); await f.pump(); await until(() => f.workers.has(task.id))
+  // 55ms 时主人追问一次：预算窗口顺延，原 90ms 到点时不该被掐断。
+  await Bun.sleep(55)
+  const msg = f.store.receive({ botId: 'b', groupId: 'g', seq: 9991, senderId: 'owner', memberId: 'owner-member', text: '顺便测一下 scp', createdAt: Date.now() })
+  const added = f.store.acceptInput({ inputId: msg.id, taskId: task.id, expectedRevision: task.revision, kind: 'ask_worker', replies: [] })
+  await (f.service as any).deliver(added)
+  await Bun.sleep(55)
+  expect(f.store.task(task.id)?.state).toBe('running')
+  expect(f.deliveries.some(d => d.text.includes('budget_expiring'))).toBe(false)
+  // 无人继续交互后，先收到优雅收尾 steer，再自动暂停并往聊天窗发一条清晰播报。
+  await until(() => f.deliveries.some(d => d.text.includes('budget_expiring')))
+  await until(() => f.store.task(task.id)?.state === 'stopped')
+  await until(() => f.sent.some(r => r.text.includes('活动预算') && r.text.includes('继续')))
+  expect(f.sent.filter(r => r.text.includes('活动预算'))).toHaveLength(1)
+})
+
+test('entering recovering emits a single chat notice instead of silently stalling', async () => {
+  const f = fixture({ closeHangs: true })
+  const task = f.enqueue(); await f.pump(); await until(() => f.workers.has(task.id))
+  await (f.service as any).stopTask('b', task.id, '活动时间预算已用尽')
+  expect(f.store.task(task.id)?.state).toBe('recovering')
+  await until(() => f.sent.some(r => r.text.includes('需要核对')))
+  expect(f.sent.filter(r => r.text.includes('需要核对'))).toHaveLength(1)
 })
