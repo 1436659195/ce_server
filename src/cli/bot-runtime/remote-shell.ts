@@ -206,6 +206,10 @@ export class RemoteShellSession {
     return this.settle(op, opts.waitMs ?? 0, opts.offset ?? 0)
   }
 
+  hasOp(opId: string): boolean {
+    return this.ops.has(opId)
+  }
+
   /** 直接往终端里敲字:应答提示、密码、Ctrl-C 中断。 */
   input(text: string): void {
     if (this.closed) throw new Error('远程会话已关闭')
@@ -360,6 +364,13 @@ export class RemoteShellPool {
 
   get(botId: string, computerId: string): RemoteShellSession | undefined {
     return this.sessions.get(botId)?.get(computerId)
+  }
+
+  findByOp(botId: string, opId: string): { computerId: string; session: RemoteShellSession } | undefined {
+    for (const [computerId, session] of this.sessions.get(botId) ?? []) {
+      if (session.hasOp(opId)) return { computerId, session }
+    }
+    return undefined
   }
 
   /** 关掉某个数字人在某台(或全部)电脑上的会话。 */

@@ -153,6 +153,21 @@ test('没挂电脑的数字人拿不到远程工具;运行时拿不到票据也�
   await expect(f.call('remote_run', { computerId: COMPUTER.id, command: 'x' })).rejects.toThrow(/未授权|票据/)
 })
 
+test('remote_poll 声明 computerId 且仅传 opId 也能按会话反查，不会误报电脑未授权', async () => {
+  const pollSpec = REMOTE_WORKER_TOOLS.find(t => t.name === 'remote_poll')
+  const props = (pollSpec?.inputSchema as { properties?: Record<string, unknown> })?.properties ?? {}
+  expect(props).toHaveProperty('computerId')
+  expect(props).toHaveProperty('opId')
+
+  const f = fixture(true)
+  f.send('检查远程电脑')
+  f.replies.set('echo slow', ['slow-output'])
+  const original = await f.call('remote_run', { computerId: COMPUTER.id, command: 'echo slow' }) as RemoteRunResult
+  expect(await f.call('remote_poll', { opId: original.opId, waitMs: 100 })).toMatchObject({ state: 'done', output: 'slow-output\n' })
+  await expect(f.call('remote_poll', { opId: 'op_missing', waitMs: 100 })).rejects.toThrow(/没有这条命令/)
+  await expect(f.call('remote_poll', { computerId: 'grant_other', opId: original.opId })).rejects.toThrow(/未授权/)
+})
+
 test('移除电脑会关掉它的远程会话;进行中的命令在重启后标 unknown', async () => {
   const f = fixture(true)
   f.send('在另一台电脑上看看目录')
