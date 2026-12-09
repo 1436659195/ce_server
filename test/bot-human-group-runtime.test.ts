@@ -1,0 +1,65 @@
+import {afterEach,expect,test} from 'bun:test'
+import {mkdtempSync,rmSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {BotRuntimeService} from '../src/cli/bot-runtime/service'
+import {BotRuntimeStore} from '../src/cli/bot-runtime/store'
+import {ROUTER_INSTRUCTIONS,ROUTER_TOOLS} from '../src/cli/bot-runtime/router'
+import type {RuntimeBot,RuntimeInbox} from '../src/cli/bot-runtime/types'
+const cleanups:Array<()=>Promise<void>>=[]
+afterEach(async()=>{for(const fn of cleanups.splice(0))await fn()})
+function fixture(){
+ const directory=mkdtempSync(join(tmpdir(),'human-group-')),store=new BotRuntimeStore(join(directory,'runtime.sqlite'))
+ const bot:RuntimeBot={botId:'b',name:'Bot',groupId:'dm',ownerPhoneId:'owner',directory,sourceCwd:directory,platform:'codex',policyRevision:1,commandSandbox:true,workerAccessMode:'full-access',permissions:{version:1,directory:'.',read:'allow',create:'allow',edit:'allow',delete:'allow',execute:'allow',commanders:'owner',allowedPhoneIds:[]}}
+ const runtime=new BotRuntimeService({store,rootDir:directory,getBot:()=>bot,tickMs:100000,sendReply:async()=>{},checkAccess:async()=>{throw Error('no project work in admission tests')},openTools(){throw Error('no project work in admission tests')}})
+ ;(runtime as any).pump=async()=>{};(runtime as any).flush=async()=>{};(runtime as any).route=async()=>{}
+ store.saveSettings({...store.settings('b'),mode:'router-worker',revision:1})
+ runtime.registerConversation('b',{id:'g',botId:'b',kind:'group',name:'群',ownerPhoneId:'owner',epoch:2,revision:1,active:true,fromSeq:0,roles:[]});runtime.view('b','owner')
+ let current=true,seq=0;const published:any[]=[]
+ runtime.configureGroupChat({verifyGroupObservation:()=>current,publishActivity:async(...args:any[])=>{published.push(args)},readBlackboard:()=>({activities:[],agents:[]})})
+ const input=(extra:Partial<RuntimeInbox>={})=>{const source=store.receive({botId:'b',groupId:'g',seq:++seq,senderId:'owner',memberId:'human',author:'human',text:'自然语言要求',createdAt:seq,conversationEpoch:2,sourceMessageRef:`source-${seq}`,groupAddressing:{botIds:[],all:false},...extra});store.conversations.source({id:source.id,botId:'b',version:1,valid:true,audiences:['owner','g@2'],dependencies:[]});return source}
+ const decision=(action='start',extra:Record<string,unknown>={})=>({action,feasibility:'can',replies:[],replyText:'',cancelReplyIds:[],basis:'',policyRevision:1,allowedOps:['read'],acceptance:[],exclusions:[],newCase:{title:'独立事项',object:'对象',goal:'目标'},goal:'本轮工作',delivery:'chat',...extra})
+ const decide=(source:RuntimeInbox,d:any)=>(runtime as any).decide([source],d)
+ const start=async(extra:Partial<RuntimeInbox>={})=>{const source=input(extra);await decide(source,decision());return store.tasks('b').at(-1)!}
+ cleanups.push(async()=>{await runtime.close();store.close();rmSync(directory,{recursive:true,force:true})})
+ return{runtime,store,bot,input,decision,decide,start,published,current:(value:boolean)=>current=value}
+}
+test('ordinary chat installs no automatic group scheduler',()=>{const f=fixture();f.runtime.configureGroupCollaboration({context:()=>undefined,send:async()=>{},verifySource:()=>false});expect(f.runtime.groups).toBeUndefined()})
+for(const groupAddressing of [{botIds:[],all:false},{botIds:['b'],all:false},{botIds:['other'],all:false},{botIds:[],all:true}])test(`Router can start independent work with any addressing hint: ${JSON.stringify(groupAddressing)}`,async()=>{const f=fixture(),task=await f.start({groupAddressing});expect(task.mandate.mode).toBe('execute');expect(task.requesterMemberId).toBe('human');expect((f.runtime as any).taskExecutionCurrent(task)).toBe(true)})
+for(const author of ['human','bot'] as const)test(`a current group ${author} can trigger reply or work while retaining its actual identity`,async()=>{const f=fixture(),source=f.input({author,senderId:'other',memberId:'other-member'});await f.decide(source,f.decision('reply',{replies:['可以讨论。']}));expect(f.store.tasks('b')).toHaveLength(0);const task=await f.start({author,senderId:'other',memberId:'other-member'});expect(task.requesterMemberId).toBe('other-member');expect(f.store.inbox(task.originInputId)).toMatchObject({author,senderId:'other'});expect(task.mandate.ownerPhoneId).toBe('owner')})
+test('a valid observed Bot message enters Runtime with its actual author',()=>{const f=fixture(),source=f.runtime.receive('b',{groupId:'g',seq:500,senderId:'other-bot',memberId:'other-member',author:'bot',text:'我的建议',createdAt:500,conversationEpoch:2,sourceMessageRef:'observation'});expect(source).toMatchObject({senderId:'other-bot',author:'bot',state:'pending'})})
+test('invalid source or expired membership prevents both a turn and further task execution',async()=>{const f=fixture(),task=await f.start();f.current(false);expect((f.runtime as any).taskExecutionCurrent(task)).toBe(false);await expect(f.decide(f.input(),f.decision())).rejects.toThrow();expect(f.store.tasks('b')).toHaveLength(1)})
+for(const author of ['human','bot'] as const)test(`Router can answer an existing question from a group ${author} without an @ or host focus`,async()=>{const f=fixture(),task=await f.start();f.store.updateTask(task.id,{state:'waiting_user',question:{id:'q1',text:'请选',options:[],createdAt:1}});const source=f.input({author,senderId:'other',memberId:'other-member'});await f.decide(source,f.decision('answer',{taskId:task.id,expectedRevision:1,questionId:'q1'}));expect(f.store.task(task.id)).toMatchObject({state:'queued',revision:2});expect(f.store.inputs(task.id)[0]).toMatchObject({inboxId:source.id,author});expect(f.store.tasks('b')).toHaveLength(1)})
+test('a stale task revision still rejects a Router continuation',async()=>{const f=fixture(),task=await f.start();const source=f.input();await expect(f.decide(source,f.decision('append',{taskId:task.id,expectedRevision:5}))).rejects.toThrow(/版本/);expect(f.store.task(task.id)?.revision).toBe(1)})
+test('Router can stop and resume an existing task in response to another group Bot',async()=>{const f=fixture(),task=await f.start();await f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member'}),f.decision('stop',{taskId:task.id,expectedRevision:1}));expect(f.store.task(task.id)?.state).toBe('stopped');await f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member'}),f.decision('resume',{taskId:task.id,expectedRevision:1}));expect(f.store.task(task.id)?.state).toBe('queued')})
+test('ordinary group Worker questions can use the existing Router fact answer mechanism',async()=>{const f=fixture(),task=await f.start();f.store.updateTask(task.id,{state:'waiting_user',question:{id:'q1',text:'请选',options:[],createdAt:1}});const reply=f.store.reply({botId:'b',groupId:'g',taskId:task.id,taskRevision:1,inputId:task.originInputId,author:'worker',purpose:'question',questionId:'q1',text:'请选',key:'question',policyRevision:1});f.store.answerWorkerQuestion('b',reply.id,task.id,1,'q1','历史中已有事实');expect(f.store.task(task.id)).toMatchObject({state:'queued',revision:2})})
+test('automation preserves real group sources without adding a directed-approval ticket',async()=>{const f=fixture(),source=f.input({author:'bot',senderId:'other',memberId:'other-member'});const receipt=await (f.runtime as any).automationTool(f.bot,{action:'create',slot:1,definition:{name:'检查',payload:'调查目录',schedule:{kind:'at',at:new Date(Date.now()+60000).toISOString()}}},[source]);const job=f.store.automations.get('b',receipt.job.id);expect(job.source).toMatchObject({groupId:'g',memberId:'other-member',inputIds:[source.id]});expect((f.runtime as any).automationAuthorized(job)).toBe(true);f.current(false);expect((f.runtime as any).automationAuthorized(job)).toBe(false)})
+test('normal task progress is shared without publishing private additions',async()=>{const f=fixture(),task=await f.start();await (f.runtime as any).syncGroupActivities();expect(f.published).toHaveLength(1);expect(f.published[0][2]).toMatchObject({taskId:task.id,state:'running',sourceMessageRef:f.store.inbox(task.originInputId)?.sourceMessageRef});f.store.updateTask(task.id,{summary:'PRIVATE SECRET'});const source=f.store.receive({botId:'b',groupId:'dm',seq:700,senderId:'owner',memberId:'human',author:'human',text:'PRIVATE SECRET',createdAt:700});f.store.acceptInput({inputId:source.id,taskId:task.id,expectedRevision:1,kind:'append',replies:[]});await (f.runtime as any).syncGroupActivities();expect(JSON.stringify(f.published)).not.toContain('PRIVATE SECRET')})
+test('Router policy delegates chat and work choices and exposes a readonly shared board',()=>{expect(ROUTER_INSTRUCTIONS).toContain('decides on its own whether to reply, stay silent, start work, or continue existing work');expect(ROUTER_INSTRUCTIONS).not.toContain('requiresOwnerAnswer');expect(ROUTER_TOOLS.some(tool=>tool.name==='work_group_board')).toBe(true)})
+
+test('a group Bot source starts a real bounded Worker and reads under the digital person policy',async()=>{
+ const {writeFileSync,readFileSync}=await import('node:fs')
+ const directory=mkdtempSync(join(tmpdir(),'group-worker-policy-')),store=new BotRuntimeStore(join(directory,'runtime.sqlite'))
+ writeFileSync(join(directory,'public.txt'),'actual public project data')
+ const bot:RuntimeBot={botId:'b',name:'Bot',groupId:'dm',ownerPhoneId:'owner',directory,sourceCwd:directory,platform:'codex',policyRevision:1,commandSandbox:true,permissions:{version:1,directory:'.',read:'allow',create:'deny',edit:'deny',delete:'deny',execute:'deny',commanders:'owner',allowedPhoneIds:[]}}
+ let invoke:((tool:string,args:Record<string,unknown>)=>Promise<any>)|undefined,finish=()=>{},payload:any,toolMember=''
+ const runtime=new BotRuntimeService({store,rootDir:directory,getBot:()=>bot,tickMs:100000,sendReply:async()=>{},checkAccess:async()=>{throw Error('group author is not the tool authority')},openTools:(current,member,authorize)=>{toolMember=member;return{call:async(tool,args)=>{expect(tool).toBe('read_file');const granted=await authorize('read','read public file');expect(granted.directory).toBe(directory);return readFileSync(join(current.directory,String(args.path)),'utf8')},close(){}}},createClient:(role,options)=>{
+  expect(role).toBe('worker');const done=new Promise<any>(resolve=>{finish=()=>resolve({id:'turn',status:'completed'})})
+  return{initialize:async()=>{},startThread:async options=>{expect(options.tools.some(tool=>tool.name==='work_group_board')).toBe(true);expect(options.tools.some(tool=>tool.name==='work_group_review')).toBe(false);return 'thread'},resumeThread:async id=>id,startTurn:async(threadId,text)=>{payload=JSON.parse(text);invoke=(tool,args)=>options.onToolCall({threadId,turnId:'turn',callId:crypto.randomUUID(),tool,arguments:args});return{threadId,turnId:'turn',done}},steer:async()=>'',interrupt:async()=>finish(),close:async()=>finish()}
+ }})
+ ;(runtime as any).route=async()=>{}
+ cleanups.push(async()=>{await runtime.close();store.close();rmSync(directory,{recursive:true,force:true})})
+ store.saveSettings({...store.settings('b'),mode:'router-worker'})
+ runtime.configureGroupChat({verifyGroupObservation:()=>true,publishActivity:async()=>{},readBlackboard:()=>({activities:[],announcement:{text:'公开约定'}})})
+ runtime.registerConversation('b',{id:'g',botId:'b',kind:'group',name:'群',ownerPhoneId:'owner',epoch:1,revision:1,active:true,fromSeq:0,roles:[]})
+ const source=runtime.receive('b',{groupId:'g',seq:1,senderId:'other-bot',memberId:'peer-member',author:'bot',text:'核对公开文件',createdAt:1,conversationEpoch:1,sourceMessageRef:'real-bot-source'})
+ await (runtime as any).decide([source],{action:'start',feasibility:'can',replies:[],replyText:'',cancelReplyIds:[],basis:'',policyRevision:1,allowedOps:['read'],acceptance:[],exclusions:[],newCase:{title:'核对',object:'公开文件',goal:'核对'},goal:'核对公开文件',delivery:'chat'})
+ for(let i=0;i<200&&!invoke;i++)await Bun.sleep(5)
+ expect(invoke).toBeDefined();expect(payload.originalMessage).toMatchObject({author:'bot',senderId:'other-bot',memberId:'peer-member'})
+ expect(await invoke!('work_group_board',{})).toMatchObject({announcement:{text:'公开约定'}})
+ const receipt=await invoke!('project_read_file',{path:'public.txt'})
+ for(let i=0;i<200&&store.operation(receipt.operationId)?.state!=='completed';i++)await Bun.sleep(5)
+ expect(store.operation(receipt.operationId)).toMatchObject({state:'completed',result:'actual public project data'});expect(toolMember).toBe('peer-member')
+ await expect(invoke!('project_edit_file',{path:'public.txt',old_text:'actual',new_text:'changed'})).rejects.toThrow(/授权范围/)
+ expect(readFileSync(join(directory,'public.txt'),'utf8')).toBe('actual public project data')
+})

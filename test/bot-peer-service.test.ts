@@ -24,7 +24,7 @@ function setup(hostIds = ['a', 'b']) {
   const makeHost = (botId: string) => {
     const rootDir = join(dir, botId), store = new BotRuntimeStore(join(rootDir, 'db.sqlite'))
     const bot: RuntimeBot = { botId, name: botId, groupId: `dm-${botId}`, ownerPhoneId: 'owner', sourceCwd: rootDir, directory: rootDir, platform: 'codex', workerAccessMode: 'full-access', policyRevision: 1, commandSandbox: false, permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'allow', execute: 'allow', commanders: 'owner', allowedPhoneIds: [] } }
-    const workers: Worker[] = []; let sequence = 0, openToolsCalls = 0
+    const workers: Worker[] = []; let sequence = 0, openToolsCalls = 0, groupSourcesCurrent = true
     const service = new BotRuntimeService({ store, rootDir, tickMs: 100000, routerQuietMs: 0, getBot: id => { if (id !== botId) throw Error('Bot belongs to another host'); return bot }, sendReply: async () => {}, sendPeer: async (from, groupId, target, event) => { bus.push({ from, target, groupId, event }) }, checkAccess: async () => ({ directory: bot.directory, permissions: bot.permissions, revision: 1 }), openTools: () => { openToolsCalls++; return { call: async () => '', close() {} } }, createClient: (role, options) => {
       if (role !== 'worker') return silentMemoryClient()
       const n = ++sequence, worker: Worker = { options, tools: [], payload: undefined, threadId: `thread-${botId}-${n}`, turnId: `turn-${n}`, done: deferred<CodexTurn>(), closed: false, closing: false, call: async () => undefined }
@@ -33,10 +33,11 @@ function setup(hostIds = ['a', 'b']) {
     } })
     store.saveSettings({ ...store.settings(botId), mode: 'router-worker', revision: 1 })
     service.registerConversation(botId, { id: 'g', botId, kind: 'group', name: '产品群', ownerPhoneId: 'owner', epoch: 1, revision: 1, active: true, fromSeq: 0, roles, recipientIds: ['owner-member', 'member-a', 'member-b'], rolesReady: true })
-    const source = store.receive({ botId, groupId: 'g', seq: 10, senderId: 'owner', memberId: 'owner-member', text: '请评审这份公开页面说明', createdAt: Date.now(), conversationEpoch: 1 })
+    service.configureGroupChat({ verifyGroupObservation: (id, message) => groupSourcesCurrent && id === botId && message.botId === botId && message.groupId === 'g' && message.conversationEpoch === 1 && message.author === 'human' && message.senderId === 'owner' && message.memberId === 'owner-member' && [10, 12].includes(message.seq) && message.sourceMessageRef === `im-source:${botId}:${message.seq}`, publishActivity: async () => {} })
+    const source = store.receive({ botId, groupId: 'g', seq: 10, sourceMessageRef: `im-source:${botId}:10`, author: 'human', senderId: 'owner', memberId: 'owner-member', text: '请评审这份公开页面说明', createdAt: Date.now(), conversationEpoch: 1 })
     store.conversations.source({ id: source.id, botId, version: 1, audiences: ['owner', 'g@1'], dependencies: [], valid: true, conversationId: 'g', epoch: 1 })
     if (botId === 'b') store.markInput(source.id, 'routed', { action: 'observed' })
-    return { store, service, bot, source, workers, openToolsCalls: () => openToolsCalls }
+    return { store, service, bot, source, workers, openToolsCalls: () => openToolsCalls, setGroupSourcesCurrent: (current: boolean) => { groupSourcesCurrent = current } }
   }
   const root = makeHost('a'), helper = makeHost('b'), third = hostIds.includes('c') ? makeHost('c') : undefined
   const hosts = [root, helper, ...(third ? [third] : [])]
@@ -59,6 +60,7 @@ function setup(hostIds = ['a', 'b']) {
 }
 async function requestAndWait(f: ReturnType<typeof setup>, delayExit = false) {
   await (f.root.service as any).pump('a')
+  expect(f.root.store.task(f.task.id)?.state).toBe('running')
   await until(() => f.root.workers.length === 1)
   const worker = f.root.workers[0]
   if (delayExit) worker.closeGate = deferred<void>()
@@ -67,9 +69,28 @@ async function requestAndWait(f: ReturnType<typeof setup>, delayExit = false) {
   worker.done.resolve({ id: worker.turnId, status: 'completed' })
   await until(() => worker.closing)
   await f.deliver()
+  const helperTask = f.helper.store.tasks('b').find(task => task.peer?.requestId === 'request')!
+  expect(helperTask).toBeDefined()
+  expect((f.helper.service as any).peerTransport.current(helperTask.id)).toBe(true)
+  const helperOrigin = f.helper.store.inbox(helperTask.originInputId)!
+  expect(helperOrigin).toMatchObject({ author: 'bot', peerRequestId: 'request', rootSourceId: f.helper.source.id })
+  expect(helperOrigin.sourceMessageRef).toBeUndefined()
+  expect(helperTask.state).toBe('running')
   await until(() => f.helper.workers.length === 1)
   return worker
 }
+
+for (const invalidation of ['revoked', 'unverified']) test(`remote helper cannot continue when its real human source is ${invalidation} despite a valid lease`, async () => {
+  const f = setup(); await requestAndWait(f)
+  const worker = f.helper.workers[0], task = worker.payload.task as RuntimeTask
+  expect((f.helper.service as any).taskExecutionCurrent(task)).toBe(true)
+  if (invalidation === 'revoked') f.helper.store.revokeInbox(f.helper.source.id, Date.now())
+  else f.helper.setGroupSourcesCurrent(false)
+  expect((f.helper.service as any).peerTransport.current(task.id)).toBe(true)
+  expect((f.helper.service as any).taskExecutionCurrent(task)).toBe(false)
+  await expect(worker.call('work_report', { summary: '不应接受来源失效后的进展' })).rejects.toThrow(/来源|失效/)
+  expect(f.helper.store.task(task.id)?.summary).not.toBe('不应接受来源失效后的进展')
+})
 
 test('two runtime hosts release await slot only after actual exit and resume one original task from readonly helper', async () => {
   const f = setup(), rootWorker = await requestAndWait(f, true)
@@ -83,7 +104,7 @@ test('two runtime hosts release await slot only after actual exit and resume one
   expect(helperWorker.tools.map(tool => tool.name)).not.toContain('run_command')
   await expect(helperWorker.call('project_read_file', { path: 'private.txt' })).rejects.toThrow(/授权|权限|操作/)
   expect(f.helper.openToolsCalls()).toBe(0)
-  await helperWorker.call('work_finish', { revision: helperTask.revision, text: '公开按钮名称建议改为“提交订单”。', artifactIds: [], artifactSummaries: [], checks: ['核对公开说明'] })
+  await helperWorker.call('work_finish', { noLessonReason: '本次仅评审公开说明，没有新增可复用方法。', revision: helperTask.revision, text: '公开按钮名称建议改为“提交订单”。', artifactIds: [], artifactSummaries: [], checks: ['核对公开说明'] })
   helperWorker.done.resolve({ id: helperWorker.turnId, status: 'completed' })
   await f.deliver()
   expect(f.root.store.inputs(f.task.id)).toHaveLength(0)
@@ -111,7 +132,7 @@ test('stopped original task rejects a late authenticated cross-host result witho
   await f.root.service.control('a', 'owner', { action: 'stop', taskId: f.task.id, expectedRevision: f.root.store.task(f.task.id)!.revision, requestId: 'stop-root' })
   f.bus.length = 0 // Simulate cancellation still in transit to the helper.
   const helperWorker = f.helper.workers[0], helperTask = helperWorker.payload.task as RuntimeTask
-  await helperWorker.call('work_finish', { revision: helperTask.revision, text: '迟到公开结论', artifactIds: [], artifactSummaries: [], checks: ['公开说明评审'] })
+  await helperWorker.call('work_finish', { noLessonReason: '本次仅评审公开说明，没有新增可复用方法。', revision: helperTask.revision, text: '迟到公开结论', artifactIds: [], artifactSummaries: [], checks: ['公开说明评审'] })
   helperWorker.done.resolve({ id: helperWorker.turnId, status: 'completed' })
   await f.deliver()
   expect(f.root.store.task(f.task.id)?.state).toBe('stopped')
@@ -135,7 +156,7 @@ test('two actual services read an owner-approved selected private file through w
  expect(f.root.service.replyAttachments(delivery).map(file=>file.id)).toEqual([ref.id])
  for(const h of [f.root,f.helper])h.service.observeConversationMessage(h.bot.botId,{id:'g:11',botId:h.bot.botId,conversationId:'g',epoch:1,seq:11,senderId:'a',author:'bot',text:'公开报告',createdAt:1,activity:'work',sourceReplyId:delivery.id,attachmentIds:[ref.id],attachments:[ref]})
  expect(f.root.store.conversations.canUse('a',original.id,'g@1')).toBe(false)
- const input=f.helper.store.receive({botId:'b',groupId:'g',seq:12,senderId:'owner',memberId:'owner-member',text:'read the group file',createdAt:Date.now(),conversationEpoch:1})
+ const input=f.helper.store.receive({botId:'b',groupId:'g',seq:12,sourceMessageRef:'im-source:b:12',author:'human',senderId:'owner',memberId:'owner-member',text:'read the group file',createdAt:Date.now(),conversationEpoch:1})
  f.helper.store.conversations.source({id:input.id,botId:'b',version:1,valid:true,audiences:['owner','g@1'],dependencies:[],conversationId:'g',epoch:1})
  const helperTask=f.helper.store.acceptWork({inputId:input.id,newCase:{title:'read file',object:'public file',goal:'read'},goal:'read',acceptance:[],replies:[],mandate:{ownerPhoneId:'owner',policyRevision:1,directory:f.helper.bot.directory,allowedOps:['read'],exclusions:[],mode:'assess'}})
  await (f.helper.service as any).pump('b');await until(()=>f.helper.workers.length===1)
@@ -164,14 +185,14 @@ test('three separate hosts run A to B to C under one root budget and return C fa
  expect(cTask.peer).toMatchObject({rootBotId:'a',rootTaskId:f.task.id,parentRequestId:'request',external:true})
  expect(c.options.accessMode).toBeUndefined();expect(f.helper.store.peers.list()).toEqual([]);expect(f.third!.store.peers.list()).toEqual([])
  expect(f.root.store.peers.root(bTask.peer!.rootId)?.used).toBe(2)
- await c.call('work_finish',{revision:cTask.revision,text:'C已核对公开按钮名称。',artifactIds:[],artifactSummaries:[],checks:['公开材料']});c.done.resolve({id:c.turnId,status:'completed'})
+ await c.call('work_finish',{noLessonReason:'本次仅评审公开说明，没有新增可复用方法。',revision:cTask.revision,text:'C已核对公开按钮名称。',artifactIds:[],artifactSummaries:[],checks:['公开材料']});c.done.resolve({id:c.turnId,status:'completed'})
  await f.deliver();await until(()=>f.helper.workers.length===2)
  const resumed=f.helper.workers[1]!
  expect(resumed.payload.task.id).toBe(bTask.id)
  expect(resumed.payload.pendingInputs).toEqual(expect.arrayContaining([expect.objectContaining({text:'C已核对公开按钮名称。',author:'bot',taskId:bTask.id})]))
  expect(f.root.store.inputs(f.task.id)).toHaveLength(0)
  for(const input of resumed.payload.pendingInputs){await resumed.call('work_consume_input',{inputId:input.id});await resumed.call('work_report',{summary:'已核对C公开结果',resolutions:[{inputId:input.id,resolution:'已采用公开检查结果'}]})}
- await resumed.call('work_finish',{revision:bTask.revision,text:'B整合C后完成。',artifactIds:[],artifactSummaries:[],checks:['协作结果']});resumed.done.resolve({id:resumed.turnId,status:'completed'})
+ await resumed.call('work_finish',{noLessonReason:'本次仅评审公开说明，没有新增可复用方法。',revision:bTask.revision,text:'B整合C后完成。',artifactIds:[],artifactSummaries:[],checks:['协作结果']});resumed.done.resolve({id:resumed.turnId,status:'completed'})
  await f.deliver();await until(()=>f.root.workers.length===2)
  expect(f.root.workers[1]!.payload.task.id).toBe(f.task.id)
  expect(f.root.store.inputs(f.task.id)).toHaveLength(1)
@@ -209,7 +230,7 @@ test('remote delegated result cannot refill B until the old process really exits
  await b.call('work_await_peer',{requestId:child.id});b.done.resolve({id:b.turnId,status:'completed'});await until(()=>b.closing)
  await f.deliver();await until(()=>f.third!.workers.length===1)
  const c=f.third!.workers[0]!,cTask=c.payload.task as RuntimeTask
- await c.call('work_finish',{revision:cTask.revision,text:'C公开结果',artifactIds:[],artifactSummaries:[],checks:['标题']});c.done.resolve({id:c.turnId,status:'completed'})
+ await c.call('work_finish',{noLessonReason:'本次仅评审公开说明，没有新增可复用方法。',revision:cTask.revision,text:'C公开结果',artifactIds:[],artifactSummaries:[],checks:['标题']});c.done.resolve({id:c.turnId,status:'completed'})
  await f.deliver()
  expect(f.helper.workers).toHaveLength(1);expect(f.helper.store.inputs(bTask.id)).toHaveLength(0)
  const late=f.rejected.find(item=>item.event.kind==='delegated_result')!.event
@@ -231,7 +252,7 @@ test('root stop fences second-layer late results and cancels the actual C task',
  const c=f.third!.workers[0]!,cTask=c.payload.task as RuntimeTask
  await f.root.service.control('a','owner',{action:'stop',taskId:f.task.id,expectedRevision:f.root.store.task(f.task.id)!.revision,requestId:'stop-depth-two'})
  const cancellations=f.bus.splice(0)
- await c.call('work_finish',{revision:cTask.revision,text:'迟到C结果',artifactIds:[],artifactSummaries:[],checks:['公开评审']});c.done.resolve({id:c.turnId,status:'completed'})
+ await c.call('work_finish',{noLessonReason:'本次仅评审公开说明，没有新增可复用方法。',revision:cTask.revision,text:'迟到C结果',artifactIds:[],artifactSummaries:[],checks:['公开评审']});c.done.resolve({id:c.turnId,status:'completed'})
  await f.deliver()
  expect(f.root.store.task(f.task.id)?.state).toBe('stopped');expect(f.helper.store.inputs(bTask.id)).toHaveLength(0)
  expect(f.rejected.some(item=>item.event.kind==='result')).toBe(true)

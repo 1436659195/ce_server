@@ -93,15 +93,15 @@ function chatFixture() {
   const dir = mkdtempSync(resolve('.task-unified/chat-peer-'))
   const keys = generateKeyPair(), groupKey = new Uint8Array(32).fill(7)
   const hub = new ChatHub({ cid: 'machine-b', privKey: keys.privateKey, pubKey: keys.publicKey, statePath: join(dir, 'chat.json'), sendEnvelope: () => {} }) as any
-  hub.state.keys.g = Buffer.from(groupKey).toString('base64')
-  hub.state.keyEpochs = { g: 1 }
   const members = [{ memberId: 'owner-seat', human: true, phoneId: 'owner', name: '主人' }, { memberId: 'a-seat', botId: 'a', machineId: 'machine-a', name: 'A', protocol: 2 }, { memberId: 'b-seat', botId: 'b', machineId: 'machine-b', name: 'B', protocol: 2 }]
   hub.state.agents.B = { cwd: dir, joinedAt: 1, bot: { id: 'b', dmGroupId: 'dm-b', policy: { ownerPhoneId: 'owner', revision: 1 } }, groups: { g: { memberId: 'b-seat', groupName: '群', lastReadSeq: 0, botMembers: members, meta: { protocol: 2, name: '群', membershipEpoch: 1, keyEpoch: 1, roleRevision: 0, keyRotationRequired: false, createdBy: 'owner' } } } }
+  hub.messenger.importIdentity({ account: { id: 'b', name: 'B', ownerId: 'owner', deviceId: 'machine-b', createdAt: 1 }, groups: { g: { memberId: 'b-seat', groupName: '群', members, meta: hub.state.agents.B.groups.g.meta, active: true } } })
+  hub.messenger.setKey('g', groupKey, 1)
   const received: any[] = []
   hub.runtime = { enabled: () => true, receivePeerFrame: async (auth: any, event: any) => { received.push({ auth, event }) } }
   const event: PeerWire = { id: 'probe', rootId: 'root', kind: 'probe', requestId: 'request', challenge: 'challenge' }
   const message = { protocol: 2, membershipEpoch: 1, keyEpoch: 1, seq: 1, ts: 1, from: { memberId: 'a-seat', botId: 'a', machineId: 'machine-a', name: 'A' }, targetMemberIds: ['b-seat'], eventKind: 'peer_request', cooperation: { rootId: 'root', requestId: 'request' }, ct: Buffer.from(seal(groupKey, new TextEncoder().encode(JSON.stringify({ kind: 'peer_event', event })))).toString('base64') }
-  return { hub, dir, groupKey, event, message, received, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+  return { hub, dir, groupKey, event, message, received, cleanup: async () => { await hub.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
 
 test('ChatHub decrypts targeted peer protocol with relay identities and never relabels it human', async () => {
@@ -115,7 +115,7 @@ test('ChatHub decrypts targeted peer protocol with relay identities and never re
     f.hub.onEnvelope({ op: 'group-msg', groupId: 'g', payload: { ...f.message, seq: 2, from: { ...f.message.from, machineId: 'evil' } } })
     await f.hub.drainPeers('B', 'g')
     expect(f.received).toHaveLength(1)
-  } finally { f.cleanup() }
+  } finally { await f.cleanup() }
 })
 test('ChatHub keeps a failed authenticated peer handoff for offline retry', async () => {
   const f = chatFixture()
@@ -128,12 +128,50 @@ test('ChatHub keeps a failed authenticated peer handoff for offline retry', asyn
     await f.hub.drainPeers('B', 'g')
     expect(f.received).toHaveLength(1)
     expect(f.hub.state.agents.B.groups.g.peerQueue).toHaveLength(0)
-  } finally { f.cleanup() }
+  } finally { await f.cleanup() }
+})
+test('peer delivery uses canonical membership when no application group cache exists', async () => {
+  const f = chatFixture()
+  try {
+    f.hub.state.agents.B.groups = {}
+    f.hub.onEnvelope({ op: 'group-msg', groupId: 'g', payload: f.message })
+    await f.hub.drainPeers('B', 'g')
+    expect(f.received).toEqual([{ auth: { botId: 'a', machineId: 'machine-a', groupId: 'g', epoch: 1, targetBotId: 'b' }, event: f.event }])
+  } finally { await f.cleanup() }
+})
+test('stale application membership cannot authorize peer delivery after communication membership ends', async () => {
+  const f = chatFixture()
+  try {
+    const identity = f.hub.messenger.identity('b')
+    f.hub.messenger.importIdentity({ account: identity.account, groups: { g: { ...identity.groups.g, active: false } } })
+    f.hub.onEnvelope({ op: 'group-msg', groupId: 'g', payload: f.message })
+    await f.hub.drainPeers('B', 'g')
+    expect(f.received).toHaveLength(0)
+  } finally { await f.cleanup() }
+})
+test('verified signed cooperation is durably queued while Runtime is absent or disabled', async () => {
+  const f = chatFixture(), runtime = f.hub.runtime
+  try {
+    f.hub.runtime = undefined
+    const event = { version: 1, roomId: 'g', eventId: 'evt_peer_1', authorAccountId: 'a-seat', routes: ['b-seat'], membershipEpoch: 1, keyEpoch: 1, ciphertext: f.message.ct }
+    f.hub.onSignedPeer('g', { kind: 'peer_event', event: f.event }, event)
+    f.hub.onSignedPeer('g', { kind: 'peer_event', event: f.event }, event)
+    f.hub.onSignedPeer('g', { kind: 'peer_event', event: { ...f.event, id: 'probe2' } }, { ...event, eventId: 'evt_peer_2' })
+    expect(f.hub.state.agents.B.groups.g.peerQueue.map((item: any) => item.messageRef)).toEqual(['evt_peer_1', 'evt_peer_2'])
+    f.hub.runtime = { ...runtime, enabled: () => false }
+    await f.hub.drainPeers('B', 'g')
+    expect(f.received).toHaveLength(0)
+    f.hub.runtime = runtime
+    await f.hub.drainPeers('B', 'g')
+    expect(f.received).toHaveLength(2)
+    expect(f.hub.state.agents.B.groups.g.peerQueue).toHaveLength(0)
+  } finally { await f.cleanup() }
 })
 test('ChatHub sends encrypted structured peer frames with a single verified target and stable opKey', async () => {
   const f = chatFixture()
   try {
     f.hub.opSync = async () => ({ ok: true })
+    f.hub.messenger.sync = async () => undefined
     const sent: any[] = []
     f.hub.rpc = async (op: string, gid: string, body: any) => { sent.push({ op, gid, body }); return { ok: true, data: { seq: 5 } } }
     await f.hub.sendPeer('b', 'g', 'a', f.event)
@@ -141,7 +179,7 @@ test('ChatHub sends encrypted structured peer frames with a single verified targ
     expect(JSON.parse(new TextDecoder().decode(open(f.groupKey, new Uint8Array(Buffer.from(sent[0].body.ct, 'base64')))))).toEqual({ kind: 'peer_event', event: f.event })
     await f.hub.sendPeer('b', 'g', 'a', f.event)
     expect(sent[0].body.opKey).toBe(sent[1].body.opKey)
-  } finally { f.cleanup() }
+  } finally { await f.cleanup() }
 })
 
 test('a lost admission acknowledgement retries the identical offer without extending its deadline', async () => {

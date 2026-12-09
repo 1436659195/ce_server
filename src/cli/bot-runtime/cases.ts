@@ -47,8 +47,8 @@ export function selectTasks(tasks: RuntimeTask[], relatedTaskIds: string[] = [],
 /** 对前台只披露归属和摘要，不包含附件本机路径或 Session 内部标识。 */
 export function caseSummary(dossier: RuntimeCase, tasks: RuntimeTask[], artifacts: RuntimeArtifact[]) {
   return {
-    id: dossier.id, title: dossier.title, aliases: (dossier.aliases ?? []).slice(-5), object: dossier.object.slice(0, 200), goal: dossier.goal, summary: dossier.summary.slice(0, 300), revision: dossier.revision ?? 1,
-    tasks: selectTasks(tasks.filter(t => t.caseId === dossier.id && t.botId === dossier.botId), [], 2).map(t => ({ id: t.id, caseId: t.caseId, goal: t.goal.slice(0, 200), state: t.state })),
+    id: dossier.id, title: dossier.title, aliases: (dossier.aliases ?? []).slice(-5), object: dossier.object.slice(0, 160), goal: dossier.goal, summary: dossier.summary.slice(0, 200), revision: dossier.revision ?? 1,
+    tasks: selectTasks(tasks.filter(t => t.caseId === dossier.id && t.botId === dossier.botId), [], 2).map(t => ({ id: t.id, caseId: t.caseId, goal: t.goal.slice(0, 120), state: t.state })),
     artifacts: artifacts.filter(a => a.caseId === dossier.id && a.botId === dossier.botId).slice(-3).map(a => ({ id: a.id, caseId: a.caseId, taskId: a.taskId, title: a.title.slice(0, 120), name: a.name?.slice(0, 120) })),
   }
 }

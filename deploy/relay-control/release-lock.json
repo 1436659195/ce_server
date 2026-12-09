@@ -1,0 +1,10 @@
+{
+  "version": "v10.8.1",
+  "platform": "linux-amd64",
+  "asset": "rqlite-v10.8.1-linux-amd64.tar.gz",
+  "url": "https://github.com/rqlite/rqlite/releases/download/v10.8.1/rqlite-v10.8.1-linux-amd64.tar.gz",
+  "sha256": "74071c12c41e7cbb83c844fcbcd2f1adde578bbb9549be0cf18c0a3616e8b4ea",
+  "license": "MIT",
+  "readConsistency": "strong",
+  "queuedWrites": false
+}

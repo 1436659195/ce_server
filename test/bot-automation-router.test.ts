@@ -58,20 +58,20 @@ test('Router工具创建后保存回执，重复同槽不重复；普通上下�
   await expect(f.turns[0].call('automation', { ...args, ownerId: 'other' })).rejects.toThrow()
 })
 
-test('到期回到同一个Router，保持独立事件来源和100字纯文本规则', async () => {
+test('到期回到同一个Router，保持独立事件来源并遵守当前回复长度和格式规则', async () => {
   const f = fixture(); const { receipt } = await create(f)
   f.advance(60_000); await f.service.pollAutomations(); await until(() => f.turns.length === 2)
   const turn = f.turns[1]
   expect(turn.context.trigger).toBe('automation_event'); expect(turn.context.currentMessages).toEqual([])
   expect(turn.context.automationEvent.jobId).toBe(receipt.job.id)
   expect(f.store.messages('b')).toHaveLength(1)
-  await expect(turn.decide({ replies: ['字'.repeat(101)] })).rejects.toThrow(/100/)
-  await expect(turn.decide({ replies: ['**开会了**'] })).rejects.toThrow(/纯文本/)
-  await turn.decide({ replies: ['到开会时间了。'] }); turn.finish()
+  await expect(turn.decide({ replies: ['字'.repeat(8001)] })).rejects.toThrow(/8000/)
+  await turn.decide({ replies: ['**到开会时间了。**' + '字'.repeat(101)] }); turn.finish()
   await until(() => f.sent.length === 2)
   await f.service.pollAutomations()
   expect(f.store.automations.get('b', receipt.job.id).status).toBe('completed')
   expect(f.sent[1].groupId).toBe('dm'); expect(f.sent[1].automationOccurrenceId).toBeDefined()
+  expect(f.sent[1].format).toBe('markdown')
 })
 
 test('事件可发起Worker，结果仍走Router验收与500字规则', async () => {
@@ -80,7 +80,7 @@ test('事件可发起Worker，结果仍走Router验收与500字规则', async ()
   await f.turns[1].decide({ action: 'start', replies: [], delivery: 'chat', goal: '查询天气', newCase: { title: '天气', object: '上海天气', goal: '每日预报' }, allowedOps: ['read'] }); f.turns[1].finish()
   await until(() => f.workers() === 1)
   const task = f.store.tasks('b')[0]; expect(task.automationOccurrenceId).toBeDefined()
-  await f.workerCalls[0]('work_finish', { revision: 1, text: '天气晴朗。', artifactIds: [], checks: ['已核对'] })
+  await f.workerCalls[0]('work_finish', { noLessonReason: '本次仅查询当前天气，没有新增可复用方法。', revision: 1, text: '天气晴朗。', artifactIds: [], checks: ['已核对'] })
   await until(() => f.turns.length === 3)
   await f.turns[2].decide({ replies: ['**天气预报**\n' + '晴'.repeat(150)] }); f.turns[2].finish()
   await until(() => f.sent.length === 2)

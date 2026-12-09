@@ -11,45 +11,57 @@ import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import type { GroupEnvelope } from '../src/shared/group'
 import type { RuntimeMemory } from '../src/cli/bot-runtime/types'
-import type { BotTurn, BotTurnResult } from '../src/cli/bot-runtime'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const f of cleanups.splice(0)) await f() })
-async function fixture(overrides: Partial<ConstructorParameters<typeof BotRuntimeService>[0]> = {}, runLegacy?: (turn: BotTurn) => Promise<BotTurnResult>) {
+async function fixture(overrides: Partial<ConstructorParameters<typeof BotRuntimeService>[0]> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-runtime-rpc-'))
-  const key = new Uint8Array(32).fill(7); let legacyRuns = 0
+  const key = new Uint8Array(32).fill(7)
   const posted: any[] = []
   let chat: ChatHub
   const members = [{ memberId: 'owner-member', phoneId: 'owner', name: 'Owner', human: true }, { memberId: 'other-member', phoneId: 'other', name: 'Other', human: true }]
-  chat = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), statePath: join(dir, 'chat.json'), rootDir: dir, procLister: () => [], botCliAvailable: async () => true, rosterSessions: async () => ({ terminals: [{ name: 'term-source', cwd: dir }], agentSessions: [] }), runBot: runLegacy ?? (async () => { legacyRuns++; return { text: 'legacy' } }), commandSandbox: () => true,
+  const seats = new Map<string, object>()
+  chat = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), statePath: join(dir, 'chat.json'), rootDir: dir, procLister: () => [], botCliAvailable: async () => true, rosterSessions: async () => ({ terminals: [{ name: 'term-source', cwd: dir }], agentSessions: [] }), commandSandbox: () => true,
     sendEnvelope: (env: GroupEnvelope) => queueMicrotask(() => {
       if (env.op === 'group-post') posted.push(JSON.parse(new TextDecoder().decode(open(key, Buffer.from((env.payload as any).ct, 'base64')))))
       const p = env.payload as Record<string, unknown>; const gid = String(env.groupId ?? p.inviteCode)
-      chat.onEnvelope({ op: 'group-result', payload: { reqId: env.reqId, ok: true, data: env.op === 'group-join' ? { groupId: gid, snapshot: { seq: 0, meta: { name: '私聊·Test', createdBy: 'owner', createdAt: 0 }, members: [...members, { memberId: 'bot', ...(p.member as object) }] } } : { meta: { createdBy: 'owner', createdAt: 0 }, members, msgs: [], seq: 0 } } })
+      if (env.op === 'group-join') seats.set(gid, { memberId: 'bot', ...(p.member as object) })
+      const roomMembers = [...members, ...(seats.has(gid) ? [seats.get(gid)!] : [])]
+      chat.onEnvelope({ op: 'group-result', payload: { reqId: env.reqId, ok: true, data: env.op === 'group-join' ? { groupId: gid, snapshot: { seq: 0, meta: { name: '私聊·Test', createdBy: 'owner', createdAt: 0 }, members: roomMembers } } : { messengerApiVersion: 1, meta: { name: gid, createdBy: 'owner', createdAt: 0 }, members: roomMembers, msgs: [], seq: 0 } } })
     }),
   })
   chat.setKey('dm', Buffer.from(key).toString('base64')); chat.setKey('team', Buffer.from(key).toString('base64'))
   await chat.addAgent({ code: 'dm', name: 'Test', groupId: 'dm', platform: 'codex', sourceSessionId: 'term-source', botProtocol: 1, botPolicyProtocol: 1, permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'allow', execute: 'allow', commanders: 'members', allowedPhoneIds: [] } }, 'owner')
   await chat.addAgent({ code: 'team', name: 'Test', groupId: 'team', platform: 'codex', sourceSessionId: 'term-source', botProtocol: 1 }, 'owner')
   const store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
-  const runtime = new BotRuntimeService({ routerQuietMs: 0, store, rootDir: dir, getBot: name => chat.runtimeBot(name), sendReply: reply => chat.sendRuntimeReply(reply), checkAccess: (bot, memberId, op) => chat.checkRuntimeAccess(bot.botId, memberId, op), openTools: () => { throw new Error('not used') }, createClient: role => role === 'memory' ? silentMemoryClient() : ({ initialize: async () => {}, startThread: async () => { throw new Error('model disabled in RPC test') }, resumeThread: async () => 'x', startTurn: async () => { throw new Error('not used') }, steer: async () => 'x', interrupt: async () => {}, close: async () => {} }), purgeSessions: () => {}, ...overrides })
+  const runtime = new BotRuntimeService({ routerQuietMs: 0, store, blobService: chat.blobs, rootDir: dir, getBot: name => chat.runtimeBot(name), sendReply: reply => chat.sendRuntimeReply(reply), checkAccess: (bot, memberId, op) => chat.checkRuntimeAccess(bot.botId, memberId, op), openTools: () => { throw new Error('not used') }, createClient: role => role === 'memory' ? silentMemoryClient() : ({ initialize: async () => {}, startThread: async () => { throw new Error('model disabled in RPC test') }, resumeThread: async () => 'x', startTurn: async () => { throw new Error('not used') }, steer: async () => 'x', interrupt: async () => {}, close: async () => {} }), purgeSessions: () => {}, ...overrides })
   await chat.attachBotRuntime(runtime)
-  cleanups.push(async () => { await runtime.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
+  cleanups.push(async () => { await runtime.close(); await chat.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
   const message = (seq: number, groupId = 'dm', memberId = 'owner-member', body: object = { text: '你好' }) => chat.onEnvelope({ op: 'group-msg', groupId, payload: { seq, ts: Date.now(), from: { memberId, name: 'Owner', human: true }, ct: Buffer.from(seal(key, new TextEncoder().encode(JSON.stringify({ kind: 'text', ...body })))).toString('base64') } })
-  return { chat, runtime, store, message, dir, posted, legacyRuns: () => legacyRuns }
+  return { chat, runtime, store, message, dir, posted }
 }
 test('runtime 管理只允许真实 owner，Bot ID 持久且切换后群入口不能走旧执行链', async () => {
   const f = await fixture()
   expect((await f.chat.botRuntime('Test', 'other')).ok).toBe(false)
   const before = await f.chat.botRuntime('Test', 'owner')
-  expect(before).toMatchObject({ ok: true, data: { settings: { mode: 'legacy', revision: 0 } } })
+  expect(before).toMatchObject({ ok: true, data: { settings: { mode: 'disabled', revision: 0 } } })
   expect((await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })).ok).toBe(true)
   const botId = f.chat.runtimeBot('Test').botId
   expect(f.chat.runtimeBot(botId).botId).toBe(botId)
   f.message(1, 'dm'); f.message(1, 'team'); f.message(2, 'dm', 'other-member')
   await Bun.sleep(50)
-  expect(f.legacyRuns()).toBe(0)
   expect(f.store.messages(botId)).toHaveLength(1)
+})
+
+test('停用期间消息留在IM，重新启用不会被遗留接收队列阻塞', async () => {
+  const f = await fixture()
+  const botId = f.chat.runtimeBot('Test').botId
+  f.message(90)
+  await Bun.sleep(20)
+  expect(f.store.messages(botId)).toHaveLength(0)
+  expect(await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })).toMatchObject({ ok: true })
+  expect(f.runtime.enabled(botId)).toBe(true)
+  expect(f.posted).toEqual([])
 })
 
 test('附件 RPC 校验连接 owner；无文字的附件消息也持久进入 Runtime', async () => {
@@ -82,9 +94,47 @@ test('Router 整理后的成果引用与正文一起加密发送，不把本地�
   await expect(f.chat.sendRuntimeReply(source)).rejects.toThrow()
   f.store.presentWorkerReply(bot.botId, source.id, ['报告在附件中。'], '')
   await f.chat.sendRuntimeReply(f.store.pendingReplies(bot.botId)[0])
-  expect(f.posted[0]).toMatchObject({ text: '报告在附件中。', attachments: [{ id: 'artifact-report', kind: 'artifact', name: 'report.html' }] })
+  expect(f.posted[0]).toMatchObject({ text: '报告在附件中。', attachments: [{ v: 2, kind: 'blob', name: 'report.html', hosts: [{ deviceId: 'machine', locatorVersion: 1 }] }] })
   expect(JSON.stringify(f.posted)).not.toContain(path)
   expect(JSON.stringify(f.posted)).not.toContain(content)
+})
+
+test('数字人通过统一IM接口读取v2附件，托管密文与Runtime材料分开', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const bot = f.chat.runtimeBot('Test')
+  const manifest = f.chat.attachmentTransport.encrypt({ accountId: bot.botId, roomId: 'dm', ownerId: 'owner' }, Buffer.from('v2 input'), 'v2.txt', 'text/plain', 'input-v2')
+  f.message(42, 'dm', 'owner-member', { text: '', attachments: [manifest] })
+  for (let i = 0; !f.store.inboxBySeq(bot.botId, 'dm', 42) && i < 100; i++) await Bun.sleep(5)
+  const received = f.store.inboxBySeq(bot.botId, 'dm', 42)!
+  expect(received.attachments?.[0]).toMatchObject({ kind: 'upload', name: 'v2.txt', size: 8 })
+  expect(f.chat.vaultApi.vault.inventory('owner')[0].cipherSize).toBe(48)
+  expect(f.runtime.readAttachment(bot.botId, 'owner', received.attachments![0], 0, 8, 'dm').data).toBe(Buffer.from('v2 input').toString('base64'))
+})
+
+test('失效附件不能阻断后续正文和其他会话的Runtime投递', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const bot = f.chat.runtimeBot('Test')
+  const manifest = f.chat.attachmentTransport.encrypt({ accountId: bot.botId, roomId: 'dm', ownerId: 'owner' }, Buffer.from('old'), 'old.txt', 'text/plain', 'expired')
+  manifest.access = []
+  f.message(51, 'dm', 'owner-member', { text: '先看这条正文', attachments: [manifest] })
+  f.message(52, 'dm', 'owner-member', { text: '后续消息' })
+  for (let i = 0; !f.store.inboxBySeq(bot.botId, 'dm', 52) && i < 100; i++) await Bun.sleep(5)
+  expect(f.store.inboxBySeq(bot.botId, 'dm', 51)?.text).toContain('先看这条正文')
+  expect(f.store.inboxBySeq(bot.botId, 'dm', 52)?.text).toBe('后续消息')
+})
+
+test('解绑执行器保留通信账号、加密历史和收消息能力', async () => {
+  const f = await fixture()
+  await f.chat.botRuntimeUpdate('Test', 'owner', 0, { mode: 'router-worker' })
+  const bot = f.chat.runtimeBot('Test')
+  expect(await f.chat.messageOperation({ op: 'executorUnbind', accountId: bot.botId }, 'owner')).toMatchObject({ ok: true, data: { unbound: true } })
+  f.message(71, 'dm', 'owner-member', { text: '执行器解绑后仍然收到' })
+  await Bun.sleep(30)
+  expect(f.store.inboxBySeq(bot.botId, 'dm', 71)).toBeUndefined()
+  expect(f.chat.messenger.store.account(bot.botId)?.disabled).not.toBe(true)
+  expect(f.chat.messenger.store.search(bot.botId, { roomId: 'dm', query: '仍然收到' }).items).toHaveLength(1)
 })
 
 test('Router 的显式 Markdown 格式随正文一起进入群消息密文', async () => {
@@ -181,7 +231,7 @@ test('挂载 Runtime 时清理旧版本已注销却仍启用的后台配置，�
   const restored = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), rootDir: f.dir, statePath: join(f.dir, 'chat.json'), sendEnvelope: () => {} })
   await restored.attachBotRuntime(f.runtime)
   expect(f.store.enabledBots()).not.toContain(botId)
-  expect(f.store.settings(botId)).toMatchObject({ mode: 'legacy', revision: 11 })
+  expect(f.store.settings(botId)).toMatchObject({ mode: 'disabled', revision: 11 })
   await restored.attachBotRuntime(f.runtime)
   expect(f.store.settings(botId).revision).toBe(11)
 })
@@ -266,8 +316,9 @@ test('重启后拒收已清理私聊的迟到密钥，仍有本机成员的共�
   state.agents.shared = { joinedAt: 1, groups: { dm: { memberId: 'shared-member', groupName: 'shared', lastReadSeq: 0 } } }
   writeFileSync(join(f.dir, 'chat.json'), JSON.stringify(state))
   const shared = new ChatHub(options)
-  shared.setKey('dm', 'shared-key')
-  expect(JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8')).keys.dm).toBe('shared-key')
+  const sharedKey = Buffer.from(new Uint8Array(32).fill(11)).toString('base64')
+  shared.setKey('dm', sharedKey)
+  expect(JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8')).keys.dm).toBe(sharedKey)
 })
 
 test('永久清理失败后重启，只继续明确发起过的清理，并保留可重复领取的回执', async () => {
@@ -298,28 +349,27 @@ test('升级不会把旧的保留型注销静默变成永久删除', async () =>
   expect(f.store.isPurged(bot.botId)).toBe(false)
 })
 
-test('永久注销等待旧 CLI 执行退出，并把执行中新建的专属会话交给清理器', async () => {
+test('永久注销清理升级前留存的专属会话，但不重新执行旧输入或发送旧回复', async () => {
   const id = '11111111-1111-4111-8111-111111111111'
-  let finish!: () => void; let signal: AbortSignal | undefined; let cleaned = false
-  const exited = new Promise<void>(resolve => { finish = resolve })
+  let cleaned = false
   const f = await fixture({ purgeSessions: (sessions, options) => {
     cleaned = true
     expect(sessions).toContainEqual({ platform: 'codex', id })
     expect(options?.protectedIds).toContain('term-source')
-  } }, async turn => { signal = turn.signal; turn.onSessionId?.(id); await exited; return { text: '旧回复', sessionId: id } })
-  f.message(1)
-  for (let i = 0; !signal && i < 100; i++) await Bun.sleep(5)
-  expect(signal).toBeDefined()
-  const pending = f.chat.botRetire('Test', 'owner', true)
+  } })
+  const path = join(f.dir, 'chat.json')
+  const state = JSON.parse(readFileSync(path, 'utf8'))
+  state.agents.Test.bot.executionSessions = [{ platform: 'codex', id }]
+  writeFileSync(path, JSON.stringify(state))
+  const restored = new ChatHub({ cid: 'machine', privKey: new Uint8Array(32), pubKey: new Uint8Array(32), rootDir: f.dir, statePath: path,
+    sendEnvelope: env => queueMicrotask(() => restored.onEnvelope({ op: 'group-result', payload: { reqId: env.reqId, ok: true, data: {} } })) })
   try {
-    await Bun.sleep(20)
-    expect(signal?.aborted).toBe(true)
-    expect(cleaned).toBe(false)
-  } finally { finish() }
-  expect(await pending).toMatchObject({ ok: true, data: { purged: true } })
-  expect(cleaned).toBe(true)
-  expect(f.posted).toEqual([])
-  expect(JSON.stringify(JSON.parse(readFileSync(join(f.dir, 'chat.json'), 'utf8')))).not.toContain(id)
+    await restored.attachBotRuntime(f.runtime)
+    expect(await restored.botRetire('Test', 'owner', true)).toMatchObject({ ok: true, data: { purged: true } })
+    expect(cleaned).toBe(true)
+    expect(f.posted).toEqual([])
+    expect(readFileSync(path, 'utf8')).not.toContain(id)
+  } finally { await restored.close() }
 })
 
 test('专属执行记录清理失败不返回成功，保留线程归属供重试且保护其他数字人', async () => {
@@ -359,6 +409,7 @@ test('撤回消息重播到本机：以它为原话的规矩作废，本地原�
   const stored = f.store.messages(bot.botId)[0]
   f.store.saveMemory(memory({ id: 'rule', botId: bot.botId, prompt: '回复保持简短', source: { inboxId: stored.id, quote: '以后都简短点' } }))
   f.chat.onEnvelope({ op: 'group-msg', groupId: 'dm', payload: { seq: 1, ts: Date.now(), revokedAt: Date.now(), from: { memberId: 'owner-member', name: 'Owner', human: true }, ct: '' } })
+  for (let i = 0; f.store.memory('rule')?.status !== 'revoked' && i < 100; i++) await Bun.sleep(5)
   expect(f.store.memory('rule')?.status).toBe('revoked')
   expect(f.store.inbox(stored.id)).toMatchObject({ text: '', revokedAt: expect.any(Number) })
   expect(f.store.inbox(stored.id)?.attachments).toBeUndefined()

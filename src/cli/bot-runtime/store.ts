@@ -4,7 +4,7 @@ import { Database } from 'bun:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import type { RuntimeExperience, MemoryJob, RuntimeArtifact, RuntimeCase, RuntimeInbox, RuntimeMandate, RuntimeMemory, RuntimeMemoryLog, RuntimeOperation, RuntimeReply, RuntimeRun, RuntimeSettings, RuntimeTask, RuntimeTaskInput, RuntimeUpload, RuntimeRemoteOp, ExperienceRef, RuntimeBot } from './types'
+import type { RuntimeExperience, MemoryJob, RuntimeArtifact, RuntimeCase, RuntimeInbox, RuntimeMandate, RuntimeMemory, RuntimeMemoryLog, RuntimeOperation, RuntimeReply, RuntimeRun, RuntimeSettings, RuntimeTask, RuntimeTaskInput, RuntimeTaskStep, RuntimeTokenUsage, RuntimeUpload, RuntimeRemoteOp, RuntimeUsageSummary, ExperienceRef, RuntimeBot } from './types'
 import { EXPERIENCE_ESTABLISHED_USES } from './experience'
 import { ExperienceLibrary } from './experience-library'
 import { MemoryLibrary } from './memory-library'
@@ -20,9 +20,13 @@ import { PeerStore, type PeerRequest } from './peer'
 import { PeerTransport, purgePeerTransport, type PeerGrant, type PeerTransportOptions } from './peer-transport'
 import { RemoteApprovalStore } from './remote-approval'
 import { SharingStore, type SharingAttachment } from './sharing'
+import type { MessengerEvent, MessagingMessage } from '../../shared/messaging'
+import type { GroupWorkBinding } from '../../shared/group-collaboration'
+import { GroupBlackboardStore } from './group-blackboard-store'
+import { GroupCollaborationStore } from './group-collaboration-store'
 
-type Table = 'proactive_contacts' | 'proactive_runs' | 'settings' | 'inbox' | 'cases' | 'tasks' | 'task_inputs' | 'runs' | 'tool_operations' | 'outbox' | 'artifacts' | 'controls' | 'uploads' | 'memories' | 'memory_log' | 'experiences' | 'remote_ops'
-const tables: Table[] = ['proactive_contacts', 'proactive_runs', 'settings', 'inbox', 'cases', 'tasks', 'task_inputs', 'runs', 'tool_operations', 'outbox', 'artifacts', 'controls', 'uploads', 'memories', 'memory_log', 'experiences', 'remote_ops']
+type Table = 'proactive_contacts' | 'proactive_runs' | 'settings' | 'inbox' | 'cases' | 'tasks' | 'task_inputs' | 'runs' | 'tool_operations' | 'outbox' | 'artifacts' | 'controls' | 'uploads' | 'memories' | 'memory_log' | 'experiences' | 'remote_ops' | 'token_usage'
+const tables: Table[] = ['proactive_contacts', 'proactive_runs', 'settings', 'inbox', 'cases', 'tasks', 'task_inputs', 'runs', 'tool_operations', 'outbox', 'artifacts', 'controls', 'uploads', 'memories', 'memory_log', 'experiences', 'remote_ops', 'token_usage']
 const id = (prefix: string) => `${prefix}_${randomUUID()}`
 const segments = new Intl.Segmenter('zh', { granularity: 'grapheme' })
 export function validateChatText(value: unknown): string {
@@ -40,6 +44,8 @@ function validateWorkerText(value: unknown): string {
 
 /** 小型本地账本；JSON 是记录正文，SQL 表达式索引负责唯一性。所有业务写入经本类事务。 */
 export class BotRuntimeStore {
+  readonly groupBlackboard: GroupBlackboardStore
+  readonly groupBoards: GroupCollaborationStore
   readonly sharing: SharingStore
   readonly peers: PeerStore
   readonly collaborations: CollaborationStore
@@ -53,9 +59,17 @@ export class BotRuntimeStore {
   constructor(readonly path: string) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new Database(path, { create: true, strict: true })
+    this.groupBoards = new GroupCollaborationStore(this.db)
+    this.groupBlackboard = new GroupBlackboardStore(this.db)
     chmodSync(path, 0o600)
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;')
     this.db.exec('CREATE TABLE IF NOT EXISTS bot_deletions(bot_id TEXT PRIMARY KEY)')
+    this.db.exec(`CREATE TABLE IF NOT EXISTS im_consumer_offsets(consumer_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS im_delivery_queue(consumer_id TEXT NOT NULL,event_id TEXT NOT NULL,account_id TEXT NOT NULL,state TEXT NOT NULL,body TEXT NOT NULL CHECK(json_valid(body)),PRIMARY KEY(consumer_id,event_id));
+      CREATE TABLE IF NOT EXISTS im_context_reads(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL,room_id TEXT NOT NULL,seqs TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS im_runtime_sequences(bot_id TEXT NOT NULL,room_id TEXT NOT NULL,message_ref TEXT NOT NULL,local_seq INTEGER NOT NULL,PRIMARY KEY(bot_id,room_id,message_ref),UNIQUE(bot_id,room_id,local_seq));
+      CREATE TABLE IF NOT EXISTS im_source_refs(bot_id TEXT NOT NULL,source_id TEXT NOT NULL,message_ref TEXT NOT NULL,PRIMARY KEY(bot_id,source_id));`)
+
     for (const table of tables) this.db.exec(`CREATE TABLE IF NOT EXISTS ${table} (id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body))); CREATE INDEX IF NOT EXISTS ${table}_bot ON ${table}(bot_id);`)
     this.db.exec(`
       CREATE UNIQUE INDEX IF NOT EXISTS inbox_source ON inbox(bot_id,json_extract(body,'$.groupId'),json_extract(body,'$.seq'));
@@ -147,6 +161,15 @@ export class BotRuntimeStore {
       runExited: runId => this.run(runId)?.state==='exited'
     })
     this.proactive = new ProactiveContacts(this.db, botId => this.isPurged(botId), p => this.reply(p), this.memoryLibrary)
+    this.transaction(() => {
+      const version = (this.db.query('PRAGMA user_version').get() as { user_version: number }).user_version
+      if (version < 7) {
+        // Removing the old executor must never opt an existing identity into Runtime work.
+        // Keep its history and pending records intact; only an owner can enable execution.
+        this.db.exec(`UPDATE settings SET body=json_set(body,'$.mode','disabled','$.revision',COALESCE(json_extract(body,'$.revision'),0)+1)
+          WHERE json_extract(body,'$.mode')='legacy'; PRAGMA user_version=7;`)
+      }
+    })
   }
   close(): void { if (!this.closed) { this.closed = true; this.db.close() } }
   private get<T>(table: Table, key: string): T | undefined {
@@ -196,6 +219,8 @@ export class BotRuntimeStore {
   purgeBot(botId: string): void {
     this.transaction(() => {
       if(this.db.query("SELECT 1 FROM sqlite_master WHERE name='remote_approvals'").get())this.db.query("DELETE FROM remote_approvals WHERE json_extract(body,'$.rootBotId')=? OR json_extract(body,'$.helperBotId')=?").run(botId,botId)
+      this.groupBoards.purgeBot(botId)
+      this.groupBlackboard.purgeBot(botId)
       this.sharing.purge(botId)
       const peerRootIds = new Set(this.peers.list().filter(p => this.peers.root(p.rootId)?.botId === botId).map(p => p.rootId))
       for (const p of this.collaborations.list().filter(p=>this.task(p.scope.taskId)?.botId===botId)) this.db.query('DELETE FROM collaboration_requests WHERE id=?').run(p.id)
@@ -208,6 +233,11 @@ export class BotRuntimeStore {
       this.db.query("DELETE FROM peer_roots WHERE id NOT IN (SELECT id FROM collaboration_roots)").run()
       purgePeerTransport(this.db, botId)
       this.conversations.purge(botId)
+      this.db.query('DELETE FROM im_delivery_queue WHERE account_id=?').run(botId)
+      this.db.query('DELETE FROM im_consumer_offsets WHERE consumer_id=?').run(botId)
+      this.db.query('DELETE FROM im_source_refs WHERE bot_id=?').run(botId)
+      this.db.query('DELETE FROM im_context_reads WHERE bot_id=?').run(botId)
+      this.db.query('DELETE FROM im_runtime_sequences WHERE bot_id=?').run(botId)
       this.db.query('INSERT OR IGNORE INTO bot_deletions(bot_id) VALUES(?)').run(botId)
       this.db.query('DELETE FROM memory_embeddings WHERE memory_id IN (SELECT id FROM memories WHERE bot_id=?)').run(botId)
       for (const table of ['memory_receipts', 'memory_phase_ends', 'memory_events', 'memory_tombstones', 'memory_fts', 'experience_versions', 'experience_receipts', 'experience_events', 'experience_usage', 'experience_fts', 'automation_receipts', 'automation_occurrences', 'automation_jobs', ...tables]) {
@@ -217,12 +247,83 @@ export class BotRuntimeStore {
   }
   transaction<T>(fn: () => T): T { return this.db.transaction(fn).immediate() }
 
+  /** The offset acknowledges durable Runtime intake, not model reading. Pending work stays in this same database. */
+  messagingCursor(consumerId: string): string {
+    const row=this.db.query('SELECT cursor FROM im_consumer_offsets WHERE consumer_id=?').get(consumerId) as {cursor:number}|null
+    return String(row?.cursor??0)
+  }
+  stageMessagingEvent(consumerId: string, event: MessengerEvent, message?: MessagingMessage): boolean {
+    const cursor=Number(event.cursor)
+    if(!Number.isSafeInteger(cursor)||cursor<1)throw new Error('invalid_messaging_cursor')
+    return this.transaction(()=>{
+      const result=this.db.query("INSERT OR IGNORE INTO im_delivery_queue(consumer_id,event_id,account_id,state,body) VALUES(?,?,?,'pending',?)").run(consumerId,event.id,event.accountId,JSON.stringify({event,message}))
+      this.db.query('INSERT INTO im_consumer_offsets(consumer_id,cursor) VALUES(?,?) ON CONFLICT(consumer_id) DO UPDATE SET cursor=MAX(cursor,excluded.cursor)').run(consumerId,cursor)
+      return result.changes>0
+    })
+  }
+  messagingPending(consumerId: string): Array<{event:MessengerEvent;message?:MessagingMessage;recovery?:'focus'|'archive'}> {
+    return (this.db.query("SELECT body FROM im_delivery_queue WHERE consumer_id=? AND state='pending' ORDER BY CAST(event_id AS INTEGER),event_id").all(consumerId) as Array<{body:string}>).map(row=>JSON.parse(row.body))
+  }
+  setMessagingRecovery(consumerId:string,eventIds:string[],recovery:'focus'|'archive'):void {
+    this.transaction(()=>{for(const eventId of eventIds)this.db.query("UPDATE im_delivery_queue SET body=json_set(body,'$.recovery',?) WHERE consumer_id=? AND event_id=? AND state='pending'").run(recovery,consumerId,eventId)})
+  }
+  stageContextRead(botId:string,roomId:string,seqs:number[]):void {
+    const unique=[...new Set(seqs)].sort((a,b)=>a-b)
+    if(!unique.length)return
+    if(unique.some(seq=>!Number.isSafeInteger(seq)||seq<1))throw new Error('invalid_context_coverage')
+    const id=createHash('sha256').update(JSON.stringify([botId,roomId,unique])).digest('hex')
+    this.db.query('INSERT OR IGNORE INTO im_context_reads(id,bot_id,room_id,seqs) VALUES(?,?,?,?)').run(id,botId,roomId,JSON.stringify(unique))
+  }
+  pendingContextReads():Array<{id:string;botId:string;roomId:string;seqs:number[]}> {
+    return (this.db.query('SELECT * FROM im_context_reads ORDER BY rowid').all() as Array<{id:string;bot_id:string;room_id:string;seqs:string}>).map(row=>({id:row.id,botId:row.bot_id,roomId:row.room_id,seqs:JSON.parse(row.seqs)}))
+  }
+  finishContextRead(id:string):void{this.db.query('DELETE FROM im_context_reads WHERE id=?').run(id)}
+  /** Numeric compatibility aliases never replace the authoritative signed event reference. */
+  runtimeSequenceForMessage(botId:string,roomId:string,messageRef:string,minimumSeq=0):number {
+    if(!botId||!roomId||!messageRef||!Number.isSafeInteger(minimumSeq)||minimumSeq<0)throw new Error('invalid_runtime_sequence_scope')
+    return this.transaction(()=>{
+      const existing=this.db.query('SELECT local_seq FROM im_runtime_sequences WHERE bot_id=? AND room_id=? AND message_ref=?').get(botId,roomId,messageRef) as {local_seq:number}|null
+      if(existing)return existing.local_seq
+      const inputs=this.db.query("SELECT COALESCE(MAX(CAST(json_extract(body,'$.seq') AS INTEGER)),0) AS n FROM inbox WHERE bot_id=? AND json_extract(body,'$.groupId')=?").get(botId,roomId) as {n:number}
+      const aliases=this.db.query('SELECT COALESCE(MAX(local_seq),0) AS n FROM im_runtime_sequences WHERE bot_id=? AND room_id=?').get(botId,roomId) as {n:number}
+      const seq=Math.max(minimumSeq,inputs.n,aliases.n)+1
+      if(!Number.isSafeInteger(seq))throw new Error('runtime_sequence_exhausted')
+      this.db.query('INSERT INTO im_runtime_sequences(bot_id,room_id,message_ref,local_seq) VALUES(?,?,?,?)').run(botId,roomId,messageRef,seq)
+      return seq
+    })
+  }
+  existingRuntimeSequence(botId: string, roomId: string, messageRef: string): number | undefined {
+    const row = this.db.query('SELECT local_seq FROM im_runtime_sequences WHERE bot_id=? AND room_id=? AND message_ref=?').get(botId, roomId, messageRef) as { local_seq: number } | null
+    return row?.local_seq
+  }
+  runtimeMessageRefForSequence(botId: string, roomId: string, seq: number): string | undefined {
+    const row = this.db.query('SELECT message_ref FROM im_runtime_sequences WHERE bot_id=? AND room_id=? AND local_seq=?').get(botId, roomId, seq) as { message_ref: string } | null
+    return row?.message_ref
+  }
+  finishMessagingEvent(consumerId: string, eventId: string): void {
+    // Done receipts retain only identity metadata, not a second permanent IM history.
+    this.db.query("UPDATE im_delivery_queue SET state='done',body=json_remove(body,'$.message','$.event.data') WHERE consumer_id=? AND event_id=?").run(consumerId,eventId)
+  }
+  saveMessagingSourceRef(botId: string, sourceId: string, messageRef: string): void {
+    const existing=this.messagingSourceRef(botId,sourceId)
+    if(existing&&existing!==messageRef)throw new Error('messaging_source_conflict')
+    this.db.query('INSERT OR IGNORE INTO im_source_refs(bot_id,source_id,message_ref) VALUES(?,?,?)').run(botId,sourceId,messageRef)
+  }
+  messagingSourceRef(botId: string, sourceId: string): string|undefined { return (this.db.query('SELECT message_ref FROM im_source_refs WHERE bot_id=? AND source_id=?').get(botId,sourceId) as {message_ref:string}|null)?.message_ref }
+  /** Export the published sources in a single consistent read transaction; Worker output stays internal. */
+  exportMessagingHistory(botId: string): {inbox:RuntimeInbox[];replies:RuntimeReply[]} {
+    return this.transaction(()=>({inbox:this.all<RuntimeInbox>('inbox',botId),replies:this.all<RuntimeReply>('outbox',botId).filter(reply=>reply.state==='sent'&&reply.author==='router')}))
+  }
+
   settings(botId: string): RuntimeSettings {
-    return this.get<RuntimeSettings>('settings', botId) ?? { botId, mode: 'legacy', revision: 0, profile: '', model: '' }
+    return this.get<RuntimeSettings>('settings', botId) ?? { botId, mode: 'disabled', revision: 0, profile: '', model: '' }
   }
   expression(botId: string, now = Date.now()): Expression | undefined { return currentExpression(this.get<Expression>('controls', `expression:${botId}`), now) }
   saveExpression(botId: string, value: Omit<Expression, 'updatedAt'>, now = Date.now()): void { this.put('controls', { id: `expression:${botId}`, botId, ...EXPRESSION.parse(value), updatedAt: now }) }
-  saveSettings(value: RuntimeSettings): void { this.put('settings', { ...value, id: value.botId }) }
+  saveSettings(value: RuntimeSettings): void {
+    if (!['disabled', 'router-worker'].includes(value.mode)) throw new Error('运行模式无效')
+    this.put('settings', { ...value, id: value.botId })
+  }
   enabledBots(): string[] { return this.all<RuntimeSettings>('settings').filter(s => s.mode === 'router-worker').map(s => s.botId) }
   receive(input: Omit<RuntimeInbox, 'id' | 'state'>): RuntimeInbox {
     return this.transaction(() => {
@@ -244,6 +345,10 @@ export class BotRuntimeStore {
   pendingInbox(botId: string): RuntimeInbox[] { return this.all<RuntimeInbox>('inbox', botId).filter(i => i.state === 'pending') }
   inboxBySeq(botId: string, groupId: string, seq: number): RuntimeInbox | undefined {
     const row = this.db.query("SELECT body FROM inbox WHERE bot_id=? AND json_extract(body,'$.groupId')=? AND json_extract(body,'$.seq')=?").get(botId, groupId, seq) as { body: string } | null
+    return row ? JSON.parse(row.body) as RuntimeInbox : undefined
+  }
+  inboxByMessageRef(botId: string, groupId: string, messageRef: string): RuntimeInbox | undefined {
+    const row = this.db.query("SELECT body FROM inbox WHERE bot_id=? AND json_extract(body,'$.groupId')=? AND json_extract(body,'$.sourceMessageRef')=?").get(botId, groupId, messageRef) as { body: string } | null
     return row ? JSON.parse(row.body) as RuntimeInbox : undefined
   }
   /** 主人撤回：原文和附件在本地清空，账本记录保留。 */
@@ -327,7 +432,7 @@ export class BotRuntimeStore {
   private nextQueueTime(botId: string): number {
     return Math.max(Date.now(), this.tasks(botId).reduce((n, t) => Math.max(n, t.queuedAt ?? t.createdAt), 0) + 1)
   }
-  updateTask(taskId: string, patch: Partial<Pick<RuntimeTask, 'state' | 'summary' | 'error' | 'question' | 'latestRunId' | 'mandate' | 'resumeIntent' | 'followup' | 'sessionOrigin' | 'sessionReason' | 'revision' | 'directoryContinuation' | 'executionGuidance' | 'review' | 'delivery' | 'automationOccurrenceId' | 'experienceRefs' | 'peer' | 'peerWait' | 'publicSummary' | 'publicResult'>>): RuntimeTask {
+  updateTask(taskId: string, patch: Partial<Pick<RuntimeTask, 'title' | 'state' | 'summary' | 'error' | 'question' | 'latestRunId' | 'mandate' | 'resumeIntent' | 'followup' | 'sessionOrigin' | 'sessionReason' | 'revision' | 'directoryContinuation' | 'executionGuidance' | 'review' | 'delivery' | 'automationOccurrenceId' | 'experienceRefs' | 'peer' | 'peerWait' | 'publicSummary' | 'publicResult' | 'pct' | 'currentStep' | 'tokens' | 'steps'>>): RuntimeTask {
     const task = this.task(taskId); if (!task) throw new Error('工单不存在')
     const now = Date.now()
     const next = { ...task, ...patch, ...(patch.state === 'queued' && task.state !== 'queued' ? { queuedAt: this.nextQueueTime(task.botId) } : {}), ...(patch.summary !== undefined ? { summaryUpdatedAt: now } : {}), updatedAt: now }
@@ -359,10 +464,11 @@ export class BotRuntimeStore {
     const texts = replies.map(t => t.trim())
     for (const [index, text] of texts.entries()) this.reply({ ...p, ...(index ? { artifactIds: undefined } : {}), text, format, key: index ? `${p.key}:${index}` : p.key, replyGroupId: p.key, bubbleIndex: index })
   }
-  acceptWork(p: { inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string; resumeSessionFrom?: string }): RuntimeTask {
+  acceptWork(p: { inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string; resumeSessionFrom?: string }): RuntimeTask {
     return this.transaction(() => {
       const batch = this.requireBatch(p.inputId, p.inputIds); const input = batch.at(-1)!
-      if (input.senderId !== p.mandate.ownerPhoneId) throw new Error('原消息与授权 owner 不一致')
+      const conversation = this.conversations.get(input.botId,input.groupId)
+      if (conversation?.kind !== 'group' && (batch.some(message=>message.author==='bot') || input.senderId!==p.mandate.ownerPhoneId)) throw new Error('原消息与授权 owner 不一致')
       const attachmentInputIds = [...new Set([...this.attachmentSources(input, p.sourceInputIds), ...batch.filter(m => m.attachments?.length)].map(source => source.id))]
       if (Boolean(p.caseId) === Boolean(p.newCase)) throw new Error('已有卷宗和新卷宗必须二选一')
       let dossier = p.caseId ? this.case(p.caseId) : undefined
@@ -373,7 +479,7 @@ export class BotRuntimeStore {
         dossier = { ...p.newCase!, id: id('case'), botId: input.botId, summary: '', revision: 1, aliases: [], createdAt: Date.now(), updatedAt: Date.now() }
         this.saveCase(dossier)
       }
-      const task: RuntimeTask = { id: id('task'), botId: input.botId, caseId: dossier.id, originInputId: input.id, groupId: input.groupId, requesterMemberId: input.memberId, goal: p.goal, acceptance: p.acceptance, mandate: structuredClone(p.mandate), state: 'queued', queuedAt: this.nextQueueTime(input.botId), revision: 1, summary: '', createdAt: Date.now(), updatedAt: Date.now() }
+      const task: RuntimeTask = { id: id('task'), botId: input.botId, caseId: dossier.id, originInputId: input.id, groupId: input.groupId, requesterMemberId: input.memberId, ...(p.title ? { title: p.title } : {}), goal: p.goal, acceptance: p.acceptance, mandate: structuredClone(p.mandate), state: 'queued', queuedAt: this.nextQueueTime(input.botId), revision: 1, summary: '', createdAt: Date.now(), updatedAt: Date.now() }
       task.originInputIds = batch.map(m => m.id)
       task.attachmentInputIds = attachmentInputIds
       task.delivery = p.delivery
@@ -386,7 +492,28 @@ export class BotRuntimeStore {
       return task
     })
   }
-  acceptAutomationWork(p: { occurrenceId: string; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; goal: string; acceptance: string[]; mandate: RuntimeMandate; replies: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string }): RuntimeTask {
+  /** Only the Runtime host calls this after verifying the original owner and confirmation IM events. */
+  acceptGroupWork(p: { botId: string; sourceInputId: string; confirmationInputId: string; binding: GroupWorkBinding; title: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; executionGuidance?: string }): RuntimeTask {
+    return this.transaction(() => {
+      const inputs = [...new Set([p.sourceInputId, p.confirmationInputId])].map(id => this.inbox(id))
+      if (inputs.some(input => !input || input.botId !== p.botId || input.groupId !== p.binding.roomId || input.senderId !== p.mandate.ownerPhoneId || input.author === 'bot' || input.revokedAt || !input.sourceMessageRef)) throw new Error('群任务需要当前真实主人原消息与确认')
+      if (p.binding.phase === 'review' && !p.binding.readOnly || p.binding.readOnly && (p.mandate.mode !== 'assess' || p.mandate.allowedOps.some(op => op !== 'read'))) throw new Error('探路和独立复核任务只能只读')
+      const taskKey = [p.botId, p.binding.roomId, p.binding.cardId, p.binding.itemId, p.binding.goalEpoch, p.binding.claimEpoch, ...(p.binding.phase ? [p.binding.phase] : [])]
+      const taskId = `group_task_${createHash('sha256').update(JSON.stringify(taskKey)).digest('hex')}`
+      const old = this.task(taskId)
+      if (old) {
+        if (JSON.stringify(old.groupWork) !== JSON.stringify(p.binding) || old.goal !== p.goal || old.originInputId !== p.sourceInputId || old.mandate.ownerPhoneId !== p.mandate.ownerPhoneId) throw new Error('同一群任务认领不能改写')
+        return old
+      }
+      const now = Date.now(), caseId = `group_case_${createHash('sha256').update(JSON.stringify([p.botId,p.binding.roomId,p.binding.cardId])).digest('hex')}`
+      if (!this.case(caseId)) this.saveCase({ id: caseId, botId: p.botId, title: p.title, object: p.binding.cardId, goal: p.goal, summary: '', revision: 1, createdAt: now, updatedAt: now })
+      const task: RuntimeTask = { id: taskId, botId: p.botId, caseId, originInputId: p.sourceInputId, originInputIds: inputs.map(input => input!.id), groupId: p.binding.roomId, requesterMemberId: inputs[0]!.memberId, title: p.title, goal: p.goal, acceptance: p.acceptance, mandate: structuredClone(p.mandate), groupWork: structuredClone(p.binding), executionGuidance: p.executionGuidance, state: 'queued', queuedAt: this.nextQueueTime(p.botId), revision: 1, summary: '', createdAt: now, updatedAt: now }
+      this.put('tasks', task)
+      for (const input of inputs) this.markInput(input!.id, 'routed', { action: 'group_work', cardId: p.binding.cardId })
+      return task
+    })
+  }
+  acceptAutomationWork(p: { occurrenceId: string; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replies: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string }): RuntimeTask {
     return this.transaction(() => {
       const occurrence = this.automations.occurrence(p.occurrenceId)
       if (!occurrence || occurrence.state !== 'routing' || !this.automations.current(occurrence)) throw new Error('事件触发已消费或状态失效')
@@ -394,14 +521,14 @@ export class BotRuntimeStore {
       if (occurrence.diagnostic) throw new Error('监测异常只能通知，不能代替用户派工')
       if (p.mandate.ownerPhoneId !== source.ownerId || p.mandate.policyRevision !== source.mandate.policyRevision || p.mandate.directory !== source.mandate.directory || p.mandate.allowedOps.some(op => !source.mandate.allowedOps.includes(op))) throw new Error('事件工单不能扩大源委托授权权限')
       const inputs = source.inputIds.map(id => this.requireInbox(id))
-      if (inputs.some(m => m.revokedAt || m.botId !== job.botId || m.groupId !== source.groupId || m.senderId !== source.ownerId)) throw new Error('事件原委托已失效')
+      if (inputs.some(m => m.revokedAt || m.botId !== job.botId || m.groupId !== source.groupId || this.conversations.get(job.botId,source.groupId)?.kind!=='group' && (m.author==='bot'||m.senderId!==source.ownerId))) throw new Error('事件原委托已失效')
       if (Boolean(p.caseId) === Boolean(p.newCase)) throw new Error('已有卷宗和新卷宗必须二选一')
       let dossier = p.caseId ? this.case(p.caseId) : undefined
       if (p.caseId && (!dossier || dossier.botId !== job.botId)) throw new Error('卷宗归属不匹配')
       if (dossier) dossier = this.updateCase(job.botId, dossier.id, p.caseUpdate)
       if (!dossier) { dossier = { ...p.newCase!, id: id('case'), botId: job.botId, summary: '', revision: 1, aliases: [], createdAt: Date.now(), updatedAt: Date.now() }; this.saveCase(dossier) }
       const task: RuntimeTask = { id: id('task'), botId: job.botId, caseId: dossier.id, originInputId: source.inputIds.at(-1)!, originInputIds: source.inputIds,
-        automationOccurrenceId: occurrence.id, attachmentInputIds: inputs.filter(m => m.attachments?.length).map(m => m.id), groupId: job.groupId, requesterMemberId: source.memberId, goal: p.goal, acceptance: p.acceptance,
+        automationOccurrenceId: occurrence.id, attachmentInputIds: inputs.filter(m => m.attachments?.length).map(m => m.id), groupId: job.groupId, requesterMemberId: source.memberId, ...(p.title ? { title: p.title } : {}), goal: p.goal, acceptance: p.acceptance,
         mandate: structuredClone(p.mandate), state: 'queued', queuedAt: this.nextQueueTime(job.botId), revision: 1, summary: '', createdAt: Date.now(), updatedAt: Date.now(), delivery: p.delivery, executionGuidance: p.executionGuidance, caseDecision: p.caseDecision }
       this.put('tasks', task)
       this.automations.transition(occurrence.id, 'working', Date.now(), { taskId: task.id })
@@ -551,15 +678,29 @@ export class BotRuntimeStore {
       return addition
     })
   }
+  /** A verified group amendment can arrive after the same public message was answered as ordinary chat. */
+  acceptGroupAppend(p: { taskId: string; inputId: string; opId: string; expectedRevision: number }): RuntimeTaskInput {
+    return this.transaction(() => {
+      const task = this.task(p.taskId), input = this.inbox(p.inputId)
+      if (!task?.groupWork || !input || input.botId !== task.botId || input.groupId !== task.groupId || input.senderId !== task.mandate.ownerPhoneId || input.author === 'bot' || input.revokedAt || !input.sourceMessageRef) throw new Error('群补充需要真实主人公开消息')
+      const additionId = `group_append_${createHash('sha256').update(JSON.stringify([task.id,p.opId])).digest('hex')}`, old = this.input(additionId)
+      if (old) { if (old.inboxId !== input.id || old.text !== input.text) throw new Error('同一群补充不能改写'); return old }
+      if (!['queued','running','waiting_user'].includes(task.state) || task.revision !== p.expectedRevision) throw new Error('群任务状态或版本已改变')
+      const revision = task.revision + 1
+      const addition: RuntimeTaskInput = { id: additionId, botId: task.botId, taskId: task.id, inboxId: input.id, inboxIds: [input.id], kind: 'append', text: input.text, revision, delivery: 'pending', createdAt: Date.now(), executionGuidance: '主人在本群补充；只更新本子任务，不扩大权限。' }
+      this.put('task_inputs',addition); this.updateTask(task.id,{revision}); this.markInput(input.id,'routed',{action:'group_append',taskId:task.id,opId:p.opId})
+      return addition
+    })
+  }
   acceptInput(p: { inputId: string; inputIds?: string[]; taskId: string; expectedRevision: number; kind: RuntimeTaskInput['kind']; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string }): RuntimeTaskInput {
     return this.transaction(() => {
       const batch = this.requireBatch(p.inputId, p.inputIds); const input = batch.at(-1)!; const task = this.task(p.taskId)
-      if (!task || task.botId !== input.botId || !this.sameConversationAuthority(task, input) || task.mandate.ownerPhoneId !== input.senderId) throw new Error('工单与消息归属不匹配')
+      if (!task || task.botId !== input.botId || !this.sameConversationAuthority(task,input) || this.conversations.get(input.botId,input.groupId)?.kind!=='group' && (input.author==='bot'||task.mandate.ownerPhoneId!==input.senderId)) throw new Error('工单与消息归属不匹配')
       if (!['queued', 'running', 'waiting_user'].includes(task.state)) throw new Error('工单状态已改变，请重新判断或建后续工单')
       if (task.revision !== p.expectedRevision) throw new Error('工单版本已改变，请重新读取')
       const revision = task.revision + 1
       const attachments = [...batch.flatMap(m => m.attachments ?? []), ...this.attachmentSources(input, p.sourceInputIds).flatMap(source => source.attachments ?? [])].filter((a, i, all) => all.findIndex(b => b.id === a.id) === i)
-      const addition: RuntimeTaskInput = { id: id('input'), botId: task.botId, taskId: task.id, inboxId: input.id, inboxIds: batch.map(m => m.id), kind: p.kind, executionGuidance: p.executionGuidance, text: batch.map(m => m.text).join('\n'), ...(attachments.length ? { attachments } : {}), revision, delivery: 'pending', createdAt: Date.now() }
+      const addition: RuntimeTaskInput = { id: id('input'), botId: task.botId, taskId: task.id, inboxId: input.id, inboxIds: batch.map(m => m.id), author:input.author??'human', kind: p.kind, executionGuidance: p.executionGuidance, text: batch.map(m => m.text).join('\n'), ...(attachments.length ? { attachments } : {}), revision, delivery: 'pending', createdAt: Date.now() }
       this.put('task_inputs', addition)
       this.put('tasks', { ...task, revision, ...(p.delivery === 'files' ? { delivery: 'files' } : {}), ...(p.kind === 'answer' ? { ...(task.state === 'waiting_user' ? { queuedAt: this.nextQueueTime(task.botId) } : {}), state: task.state === 'waiting_user' ? 'queued' : task.state, question: undefined, followup: undefined } : {}), updatedAt: Date.now() })
       this.routerBubbles({ botId: input.botId, groupId: input.groupId, inputId: input.id, taskId: task.id, taskRevision: revision, author: 'router', purpose: 'ack', key: `${input.id}:router`, policyRevision: task.mandate.policyRevision }, p.replies ?? [p.replyText!])
@@ -609,7 +750,7 @@ export class BotRuntimeStore {
       return this.updateTask(taskId,{state:'queued',publicSummary:text,publicResult:{text,artifactIds,sourceIds:sourceRefs.map(r=>r.id),revision},summary:text,question:undefined})
     })
   }
-  finishTask(taskId: string, revision: number, text: string, artifactIds: string[], runId?: string, summaries?: RuntimeArtifactSummaryInput[], checks?: string[], knowledge?: Pick<RuntimeReply, 'lesson' | 'experienceUsage'>): RuntimeTask {
+  finishTask(taskId: string, revision: number, text: string, artifactIds: string[], runId?: string, summaries?: RuntimeArtifactSummaryInput[], checks?: string[], knowledge?: Pick<RuntimeReply, 'lesson' | 'noLessonReason' | 'experienceUsage'>): RuntimeTask {
     return this.transaction(() => {
       const task = this.task(taskId); if (!task || task.state !== 'running') throw new Error('工单不处于执行状态')
       if (task.revision !== revision) throw new Error('需求版本已变化，请先处理新输入')
@@ -661,6 +802,7 @@ export class BotRuntimeStore {
       if (!source || source.botId !== botId || source.taskId !== taskId || source.author !== 'worker' || source.purpose !== 'question' || source.state !== 'pending' || source.attemptedAt !== undefined || !task || task.botId !== botId || task.state !== 'waiting_user' || task.revision !== expectedRevision || task.question?.id !== questionId || source.questionId !== questionId) {
         throw new Error('只能代答当前等待中的Worker普通问题')
       }
+      if (task.groupWork) throw new Error('旧群任务的必要问题必须转问主人，前台不能自动代答')
       if (task.question.directoryChange) throw new Error('目录变更申请必须由主人明确确认，前台不能代答')
       if (this.inputs(taskId).filter(item => item.inboxId.startsWith('router-answer:')).length >= 2) {
         throw new Error('同一工单自动代答已达上限（2次），请向主人确认')
@@ -772,7 +914,9 @@ export class BotRuntimeStore {
       if (!indexes.length && !basis.trim()) throw new Error('省略Worker结果需要说明依据')
       const { id: _id, createdAt: _created, state: _state, text: _text, routingAttempts: _attempts, nextRoutingAt: _next, routingError: _error, lesson: _lesson, experienceUsage: _usage, ...metadata } = source
       const group = `${source.id}:router`
-      for (const [i, text] of validated.entries()) {
+      const groupResult = source.purpose === 'result' && source.taskId && this.task(source.taskId)?.groupWork
+      // Keep the ordinary Router acceptance; the card's coordinator publishes the synthesis.
+      for (const [i, text] of (groupResult ? [] : validated).entries()) {
         const belongsToWorker = indexes.includes(i)
         this.reply({ ...(belongsToWorker ? { ...metadata, sourceReplyId: source.id, artifactIds: i === Math.min(...indexes) ? source.artifactIds : undefined } : mixed!.user),
           author: 'router', format, key: i ? `${group}:${i}` : group, replyGroupId: group, bubbleIndex: i, text })
@@ -794,7 +938,7 @@ export class BotRuntimeStore {
   retryWorkerReplies(botId: string): void {
     for (const source of this.pendingReplies(botId).filter(r => r.author === 'worker' && r.routingError)) this.put('outbox', { ...source, routingAttempts: 0, nextRoutingAt: undefined, routingError: undefined })
   }
-  markReplyAttempted(replyId: string): void { const r = this.get<RuntimeReply>('outbox', replyId); if (r?.state === 'pending') this.put('outbox', { ...r, attemptedAt: r.attemptedAt ?? Date.now() }) }
+  markReplyAttempted(replyId: string, messagingTurnRequired?: true): void { const r = this.get<RuntimeReply>('outbox', replyId); if (r?.state === 'pending') this.put('outbox', { ...r, attemptedAt: r.attemptedAt ?? Date.now(), ...(messagingTurnRequired ? { messagingTurnRequired } : {}) }) }
   markReplySent(replyId: string): void {
     this.transaction(() => {
       const r = this.get<RuntimeReply>('outbox', replyId)
@@ -815,10 +959,23 @@ export class BotRuntimeStore {
   saveUpload(upload: RuntimeUpload): void { this.put('uploads', upload) }
   upload(uploadId: string): RuntimeUpload | undefined { return this.get('uploads', uploadId) }
   uploads(botId: string): RuntimeUpload[] { return this.all('uploads', botId) }
-  viewMemories(botId: string): { active: RuntimeMemory[]; review: RuntimeMemory[] } {
+  uploadsByOwnerHash(ownerPhoneId: string, hash: string): RuntimeUpload[] {
+    const rows = this.db
+      .query("SELECT body FROM uploads WHERE json_extract(body,'$.ownerPhoneId')=? AND json_extract(body,'$.hash')=? AND json_extract(body,'$.state')='ready' ORDER BY rowid DESC LIMIT 10")
+      .all(ownerPhoneId, hash) as Array<{ body: string }>
+    return rows.map(r => JSON.parse(r.body) as RuntimeUpload)
+  }
+  countUploadsByPath(path: string, excludeId?: string): number {
+    const row = (excludeId
+      ? this.db.query("SELECT COUNT(*) AS n FROM uploads WHERE json_extract(body,'$.path')=? AND json_extract(body,'$.state')!='cancelled' AND id!=?").get(path, excludeId)
+      : this.db.query("SELECT COUNT(*) AS n FROM uploads WHERE json_extract(body,'$.path')=? AND json_extract(body,'$.state')!='cancelled'").get(path)) as { n: number }
+    return row?.n ?? 0
+  }
+  viewMemories(botId: string): { active: RuntimeMemory[]; suppressed: RuntimeMemory[]; review: RuntimeMemory[] } {
     const active = this.db.query("SELECT body FROM memories WHERE bot_id=? AND json_extract(body,'$.status')='active' ORDER BY rowid DESC LIMIT 50").all(botId) as { body: string }[]
+    const suppressed = this.db.query("SELECT body FROM memories WHERE bot_id=? AND json_extract(body,'$.status')='suppressed' ORDER BY rowid DESC LIMIT 50").all(botId) as { body: string }[]
     const review = this.db.query("SELECT body FROM memories WHERE bot_id=? AND json_extract(body,'$.status')='active' AND json_extract(body,'$.needsReview')=1 ORDER BY rowid").all(botId) as { body: string }[]
-    return { active: active.reverse().map(row => JSON.parse(row.body)), review: review.map(row => JSON.parse(row.body)) }
+    return { active: active.reverse().map(row => JSON.parse(row.body)), suppressed: suppressed.reverse().map(row => JSON.parse(row.body)), review: review.map(row => JSON.parse(row.body)) }
   }
   recentExperiences(botId: string): RuntimeExperience[] { return this.queryRows('experiences', botId, { limit: 50 }) }
   memories(botId: string): RuntimeMemory[] { return this.all('memories', botId) }
@@ -863,6 +1020,94 @@ export class BotRuntimeStore {
       const previous = this.get<{ result: T }>('controls', key)
       if (previous) return previous.result
       const result = fn(); this.put('controls', { id: key, botId, result }); return result
+    })
+  }
+  /** 记录一次 Router / Worker 轮次的 Token 用量并汇总月度账本。 */
+  recordTokenUsage(entry: {
+    botId: string
+    taskId?: string
+    role: 'router' | 'worker' | 'memory'
+    inputTokens: number
+    outputTokens: number
+    cachedTokens?: number
+    totalTokens: number
+    estCostUsd?: number
+    model: string
+    elapsedSec: number
+    at?: number
+  }): void {
+    if (this.isPurged(entry.botId)) return
+    const rec = {
+      id: id('tok'),
+      botId: entry.botId,
+      ...(entry.taskId ? { taskId: entry.taskId } : {}),
+      role: entry.role,
+      inputTokens: Math.max(0, Math.round(entry.inputTokens)),
+      outputTokens: Math.max(0, Math.round(entry.outputTokens)),
+      cachedTokens: Math.max(0, Math.round(entry.cachedTokens ?? 0)),
+      totalTokens: Math.max(0, Math.round(entry.totalTokens)),
+      estCostUsd: Number.isFinite(entry.estCostUsd) ? Math.max(0, Number(entry.estCostUsd)) : 0,
+      model: entry.model,
+      elapsedSec: Math.max(0, Math.round(entry.elapsedSec)),
+      createdAt: entry.at ?? Date.now(),
+    }
+    this.put('token_usage', rec)
+  }
+  usageSummary(botId: string, sinceMs = Date.now() - 30 * 86_400_000): RuntimeUsageSummary {
+    const rows = this.all<{
+      inputTokens: number
+      outputTokens: number
+      cachedTokens: number
+      totalTokens: number
+      estCostUsd: number
+      createdAt: number
+    }>('token_usage', botId).filter((r) => r.createdAt >= sinceMs)
+    let used = 0
+    let inputTokens = 0
+    let outputTokens = 0
+    let cachedTokens = 0
+    let estCostUsd = 0
+    for (const r of rows) {
+      used += r.totalTokens || 0
+      inputTokens += r.inputTokens || 0
+      outputTokens += r.outputTokens || 0
+      cachedTokens += r.cachedTokens || 0
+      estCostUsd += r.estCostUsd || 0
+    }
+    const tasksCompleted = (this.db.query("SELECT COUNT(*) AS count FROM tasks WHERE bot_id=? AND json_extract(body,'$.state')='completed' AND json_extract(body,'$.updatedAt')>=?").get(botId,sinceMs) as { count: number }).count
+    return {
+      monthlyTokens: {
+        used,
+        inputTokens,
+        outputTokens,
+        cachedTokens,
+        tasksCompleted,
+        estCostUsd: Math.round(estCostUsd * 100) / 100,
+      },
+    }
+  }
+  appendTaskStep(
+    taskId: string,
+    step: Omit<RuntimeTaskStep, 'id' | 'time'> & { time?: string },
+    patch?: { currentStep?: string; pct?: number; tokens?: RuntimeTokenUsage },
+  ): void {
+    const task = this.task(taskId)
+    if (!task) return
+    const d = new Date()
+    const hhmmss = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+    const nextStep: RuntimeTaskStep = {
+      id: id('step'),
+      time: step.time ?? hhmmss,
+      kind: step.kind,
+      text: step.text.slice(0, 300),
+      ...(step.detail ? { detail: step.detail.slice(0, 500) } : {}),
+    }
+    const steps = [...(task.steps ?? []), nextStep].slice(-40)
+    this.updateTask(taskId, {
+      steps,
+      ...(patch?.currentStep !== undefined ? { currentStep: patch.currentStep.slice(0, 200) } : {}),
+      ...(patch?.pct !== undefined ? { pct: Math.min(100, Math.max(0, Math.round(patch.pct))) } : {}),
+      ...(patch?.tokens ? { tokens: patch.tokens } : {}),
     })
   }
 }

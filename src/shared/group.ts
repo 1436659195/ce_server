@@ -17,6 +17,11 @@
 // ─── op 集(信封的 op 字段;只加不破,老 relay 忽略未知 op)────────────────────────
 
 export type GroupOp =
+  | import('./messaging-event').MessagingEventOp
+  | import('./custody').CustodyOp
+  | 'vault-read' | 'vault-response'
+  | 'group-storage-capabilities'
+  | 'group-storage-upgrade'
   // 手机→relay:建群。payload: {meta: GroupMeta}。建群者(手机)自动成为 human 成员。
   // 群钥不进此帧(不经 relay);建群后手机经隧道 RPC chat.setKey 下发给各成员机。
   | 'group-create'
@@ -27,6 +32,8 @@ export type GroupOp =
   | 'group-invite'
   // ce→relay:成员认领邀请(能力证明步:能跑通此调用的才进得来)。payload: GroupJoinReq。
   | 'group-join'
+  /** Read only, socket/owner/account scoped recovery of uncertain joins; never returns history or keys. */
+  | 'group-membership-resolve'
   // 成员→relay:发消息。payload: GroupPostReq。正文 ct 是群钥密文。
   | 'group-post'
   // 成员→relay:拉历史/补未读。payload: {groupId, afterSeq?, limit?}。返回已存密文,本地解。
@@ -82,11 +89,13 @@ export interface GroupEnvelope {
 // ─── 群元数据与成员(relay 明文可见的路由元数据)──────────────────────────────
 
 export interface GroupMeta {
+  storageMode?: 'custody-v1';
   /** Opt-in only. Legacy rooms retain protocol 1 behavior. Versions below are relay authoritative. */
   protocol?: 2;
   membershipEpoch?: number;
   keyEpoch?: number;
   roleRevision?: number;
+  roleKeyEpoch?: number;
   keyRotationRequired?: boolean;
   name: string;
   topic?: string;
@@ -104,6 +113,7 @@ export interface GroupMeta {
 export type Presence = 'wake' | 'poll' | 'away';
 
 export interface GroupMember {
+  storageCapability?: 1;
   /** Bound to the authenticated CE machine at registration; not a directory grant. */
   botId?: string;
   ownerPhoneId?: string;
@@ -111,6 +121,7 @@ export interface GroupMember {
   /** Group-key encrypted role document; relay never interprets the role text. */
   roleCt?: string;
   roleRevision?: number;
+  roleKeyEpoch?: number;
   historyFromSeq?: number;
   membershipWindows?: Array<{ fromSeq: number; toSeq?: number; epoch: number }>;
   memberId: string; // relay 生成,'m_' 前缀;reclaim 沿用旧 id
@@ -129,12 +140,23 @@ export interface GroupMember {
   joinedAt: number;
   lastSeenAt: number; // 活动(post/read/ack/join)即刷新;reclaim 15 分钟活跃卫兵依据
   readUpTo: number; // 己方已读游标(未读不发纪律:post 携带此值,落后即拒 new_messages)
+  /** New IM receipts are isolated from legacy read-on-sync/send semantics. */
+  explicitReadUpTo?: number;
+  explicitReadSeqs?: number[];
+  archivedReadSeqs?: number[];
 }
 
 // ─── 消息与正文(正文 ct = 群钥密文,relay 不解)──────────────────────────────
 
 /** relay 存储与 sync 返回的消息条目。ct = seal(groupKey, JSON(GroupPlaintext)) 的 base64。 */
 export interface GroupStoredMsg {
+  /** Local Runtime compatibility only; never used as Relay ordering or wire authorization. */
+  sourceMessageRef?:string;
+  eventId?: string;
+  messageClass?: 'text' | 'attachment';
+  custodyStored?: true;
+  postDigest?: string;
+  ciphertextDigest?: string;
   protocol?: 2;
   membershipEpoch?: number;
   keyEpoch?: number;
@@ -155,9 +177,22 @@ export interface GroupStoredMsg {
 /** 正文明文(群钥解密后)。kind 只加不破,未知 kind 老端显示为不支持。 */
 export interface GroupAttachment {
   id: string; kind: 'upload' | 'artifact'; botId: string; name: string; mime: string; size: number; hash: string;
+  mirrors?: Array<{ botId: string; id: string }>;
+}
+/** Sender-supplied display snapshot, not proof of the quoted author's identity. */
+export interface GroupMessageQuote { author: string; text: string; messageRef?: string; seq?: number }
+export function parseMessageQuote(value: unknown): GroupMessageQuote | undefined {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid_message_quote')
+  const { author, text, messageRef, seq } = value as Record<string, unknown>
+  if (typeof author !== 'string' || !author.trim() || author.length > 100 || author.includes('\0') ||
+      typeof text !== 'string' || !text.trim() || text.length > 1000 || text.includes('\0')) throw new Error('invalid_message_quote')
+  if (messageRef !== undefined && (typeof messageRef !== 'string' || !messageRef.trim() || messageRef.length > 400 || messageRef.includes('\0')) ||
+      seq !== undefined && (!Number.isSafeInteger(seq) || Number(seq) <= 0)) throw new Error('invalid_message_quote')
+  return { author, text, ...(messageRef !== undefined ? { messageRef: messageRef as string } : {}), ...(seq !== undefined ? { seq: seq as number } : {}) }
 }
 export type GroupPlaintext =
-  | { kind: 'text'; text: string; attachments?: GroupAttachment[]; format?: 'plain' | 'markdown' }
+  | { kind: 'text'; text: string; quote?: GroupMessageQuote; application?: import('./messaging').MessagingApplication; attachments?: GroupAttachment[]; format?: 'plain' | 'markdown' }
   | { kind: 'system'; text: string } // relay 侧通知(如 xx 加入)不需要——走 group-meta;此档留给手机端本地系统提示
   | { kind: string; [k: string]: unknown };
 
@@ -187,6 +222,9 @@ export interface GroupKeyRotateReq {
   roleSlots?: GroupRoleSetReq[];
 }
 export interface GroupPostReq {
+  storageVersion?: 1;
+  messageClass?: 'text' | 'attachment';
+  readMode?: 'explicit';
   protocol?: 2;
   membershipEpoch?: number;
   keyEpoch?: number;
@@ -207,6 +245,8 @@ export interface GroupPostReq {
 /** group-sync 的 payload。memberId 语义同 GroupPostReq。
  *  markRead=false 是「偷看」(inbox 预览,不动已读游标);缺省 true(读即标读)。 */
 export interface GroupSyncReq {
+  storageVersion?: 1;
+  readMode?: 'explicit';
   groupId: string;
   memberId?: string;
   afterSeq?: number;
@@ -216,6 +256,9 @@ export interface GroupSyncReq {
 
 /** group-ack 的 payload。memberId 语义同 GroupPostReq。 */
 export interface GroupAckReq {
+  readMode?: 'explicit';
+  seqs?: number[];
+  reason?: 'context_read' | 'backlog_archive' | 'human_read';
   groupId: string;
   memberId?: string;
   upToSeq: number;
@@ -264,7 +307,8 @@ export interface GroupRevokeReq {
 
 /** group-meta 广播的事件(成员增减/解散);手机据此触发群钥经隧道下发等后续。 */
 export interface GroupMetaEvent {
-  event: 'member-joined' | 'member-left' | 'dissolved' | 'role-updated' | 'key-rotated';
+  event: 'member-joined' | 'member-left' | 'dissolved' | 'role-updated' | 'key-rotated' | 'read-updated' | 'offline-buffer-updated';
+  offlineBuffer?: import('./custody').OfflineRoomState;
   meta?: GroupMeta;
   groupId: string;
   member?: GroupMember;
@@ -283,6 +327,9 @@ export interface GroupResult {
 
 /** join 成功返回的群快照(新成员首跑据此了解群)。msgs 只带最近 SNAPSHOT_TAIL 条。 */
 export interface GroupSnapshot {
+  offlineBuffer?: import('./custody').OfflineRoomState;
+  historySources?: string[];
+  historyIncomplete?: boolean;
   meta: GroupMeta;
   members: GroupMember[];
   seq: number; // 群内最新 seq
@@ -324,6 +371,8 @@ export const GROUP_LIMITS = {
   membersPerGroup: 50,
   /** 单条正文明文字符上限(发送端加密前截断/拒发;relay 按 ct 字节数粗检 too_large)。 */
   plaintextMaxChars: 10_000,
+  /** Protocol 2 encrypted application records remain opaque to the relay. */
+  encryptedRecordMaxBase64Chars: 100_000,
   /** 邀请默认有效期 ms(24h)。 */
   inviteTtlMs: 24 * 60 * 60 * 1000,
   /** 单码可用次数(同机多 agent 共用一条 setup 消息;Pachat 同款)。 */

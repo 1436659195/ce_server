@@ -714,40 +714,53 @@ test('退群落盘失败不广播或假成功，内存已移除后的重试持�
   expect(leftEvents()).toHaveLength(1)
 })
 
-test('真实 Hub 退群写盘失败保持可重试，恢复磁盘后保存且重启不会复活成员', () => {
+test('真实 Hub 退群写盘失败保持可重试，恢复磁盘后保存且重启不会复活成员', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ce-leave-disk-'))
+  const hubs:Hub[]=[]
   try {
     const groupFile = join(dir, 'groups.json'), backup = join(dir, 'groups-before.json')
     const hub = new Hub(join(dir, 'state.json'), 100, null, groupFile)
+    hubs.push(hub)
     const phone = new FakeWS('phone'), cli = new FakeWS('cli')
     const { sid, token } = hub.register('machine', cli)
     expect(hub.joinPhone(sid, token, phone, 'ph_1')).toBe(true)
     const reg = hub.groups!
-    const { groupId, code } = createAndInvite(reg, phone)
-    reg.handle(cli, JSON.stringify({ op: 'group-join', reqId: 'join', payload: { inviteCode: code, member: { name: '待注销员工' } } }))
-    const data = (cli.last().payload as GroupResult).data as { snapshot: { members: GroupMember[] } }
+    let sequence=0
+    const request=async(src:FakeWS,env:GroupEnvelope):Promise<GroupResult>=>{
+      const reqId=`disk-operation-${++sequence}`
+      reg.handle(src,JSON.stringify({...env,reqId}))
+      const response=()=>src.sent.flatMap(wire=>{const frame=JSON.parse(wire);return frame.type===9?[JSON.parse(Buffer.from(frame.payload,'base64').toString('utf8')) as GroupEnvelope]:[]}).find(envelope=>envelope.op==='group-result'&&(envelope.payload as GroupResult).reqId===reqId)?.payload as GroupResult|undefined
+      for(let count=0;count<100&&!response();count++)await Bun.sleep(2)
+      expect(response()).toBeDefined();return response()!
+    }
+    const created=await request(phone,{op:'group-create',payload:{meta:{name:'互查群'},ownerName:'主人'}}),groupId=(created.data as {groupId:string}).groupId
+    const invited=await request(phone,{op:'group-invite',groupId,payload:{groupId}}),code=(invited.data as {code:string}).code
+    const joined=await request(cli,{op:'group-join',payload:{inviteCode:code,member:{name:'待注销员工'}}})
+    const data = joined.data as { snapshot: { members: GroupMember[] } }
     const memberId = data.snapshot.members.find(m => m.name === '待注销员工')!.memberId
     renameSync(groupFile, backup); mkdirSync(groupFile)
-    const leave = () => reg.handle(cli, JSON.stringify({ op: 'group-leave', groupId, reqId: 'leave', payload: { groupId, memberId } }))
-    leave()
+    const leave = () => request(cli,{op:'group-leave',groupId,payload:{groupId,memberId}})
+    await leave()
     expect(cli.last().payload).toMatchObject({ ok: false, error: { code: 'storage_error' } })
     expect(phone.sent.map((_, i) => phone.env(i)).some(e => e.op === 'group-meta' && (e.payload as { event: string }).event === 'member-left')).toBe(false)
     const stale = new Hub(join(dir, 'state.json'), 100, null, backup)
+    hubs.push(stale)
     const staleCli = new FakeWS('stale'), stalePhone = new FakeWS('stale-phone')
     const staleConn = stale.register('machine', staleCli)
     stale.joinPhone(staleConn.sid, staleConn.token, stalePhone, 'ph_1')
     stale.groups!.handle(stalePhone, JSON.stringify({ op: 'group-sync', groupId, reqId: 'stale', payload: { afterSeq: 0 } }))
     expect(((stalePhone.last().payload as GroupResult).data as { members: GroupMember[] }).members.some(m => m.memberId === memberId)).toBe(true)
     rmSync(groupFile, { recursive: true }); renameSync(backup, groupFile)
-    leave()
+    await leave()
     expect((cli.last().payload as GroupResult).ok).toBe(true)
     const reloaded = new Hub(join(dir, 'state.json'), 100, null, groupFile)
+    hubs.push(reloaded)
     const newCli = new FakeWS('new-cli'), newPhone = new FakeWS('new-phone')
     const conn = reloaded.register('machine', newCli)
     reloaded.joinPhone(conn.sid, conn.token, newPhone, 'ph_1')
     reloaded.groups!.handle(newPhone, JSON.stringify({ op: 'group-sync', groupId, reqId: 'new', payload: { afterSeq: 0 } }))
     expect(((newPhone.last().payload as GroupResult).data as { members: GroupMember[] }).members.some(m => m.memberId === memberId)).toBe(false)
-  } finally { rmSync(dir, { recursive: true, force: true }) }
+  } finally { for(const hub of hubs)hub.close();rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('sync 应答随行成员名单(2026-11-20:掉线错过 member-joined 的自愈路)', () => {

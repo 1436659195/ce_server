@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { z } from 'zod/v4'
 import * as router from '../src/cli/bot-runtime/router'
 import type { RouterBindings } from '../src/cli/bot-runtime/router'
-import type { RuntimeBot } from '../src/cli/bot-runtime/types'
+import type { RuntimeBot, RuntimeInbox, RuntimeTask } from '../src/cli/bot-runtime/types'
 
 const bot: RuntimeBot = { botId: 'b', name: '示例同事', groupId: 'dm', ownerPhoneId: 'owner', platform: 'claude', sourceCwd: '/example', directory: '/example', policyRevision: 3, commandSandbox: false,
   permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'deny', execute: 'deny', commanders: 'owner', allowedPhoneIds: [] } }
@@ -95,6 +95,153 @@ test('执行约束作为任务参数传递，返工意见与版本由宿主绑�
 })
 
 test('Router验收文字结果时能看到Worker实际检查记录', () => {
-  const context=JSON.parse(router.routerContext({bot,profile:'',messages:[],cases:[],tasks:[],experienceSummaries:[],workerMessage:{id:'source',key:'result',botId:'b',groupId:'dm',author:'worker',purpose:'result',text:'完成',checks:['实际执行了单元测试'],policyRevision:3,state:'pending',createdAt:1}}))
+  const context=JSON.parse(router.routerContext({bot,profile:'',messages:[],cases:[],tasks:[],experienceSummaries:[],workerMessage:{id:'source',key:'result',botId:'b',groupId:'dm',author:'worker',purpose:'result',text:'完成',checks:['实际执行了单元测试'],noLessonReason:'按既有流程完成，没有新增方法。',policyRevision:3,state:'pending',createdAt:1}}))
   expect(context.workerMessage.checks).toEqual(['实际执行了单元测试'])
+  expect(context.workerMessage.noLessonReason).toBe('按既有流程完成，没有新增方法。')
+  expect(context.workerMessage.caseExperiences).toBeUndefined()
+})
+
+test('Router仅在Worker提交lesson草稿且同卷宗存在经验时展示caseExperiences', () => {
+  const existing = [{ id: 'exp_1', version: 2, title: '同卷宗已有经验' }]
+  const withLesson = JSON.parse(router.routerContext({
+    bot, profile: '', messages: [], cases: [], tasks: [], experienceSummaries: [],
+    workerCaseExperiences: existing,
+    workerMessage: {
+      id: 'source', key: 'result', botId: 'b', groupId: 'dm', author: 'worker', purpose: 'result', text: '完成',
+      checks: ['已验证'], policyRevision: 3, state: 'pending', createdAt: 1,
+      lesson: { changeSummary: '新增', content: { title: '草稿', object: 'obj', goal: 'goal', applicability: 'app', pitfalls: [], steps: ['step'], verification: [] } },
+    },
+  }))
+  expect(withLesson.workerMessage.caseExperiences).toEqual(existing)
+
+  const withoutLesson = JSON.parse(router.routerContext({
+    bot, profile: '', messages: [], cases: [], tasks: [], experienceSummaries: [],
+    workerCaseExperiences: existing,
+    workerMessage: {
+      id: 'source', key: 'result', botId: 'b', groupId: 'dm', author: 'worker', purpose: 'result', text: '完成',
+      checks: ['已验证'], noLessonReason: '常规调整，无新增经验。', policyRevision: 3, state: 'pending', createdAt: 1,
+    },
+  }))
+  expect(withoutLesson.workerMessage.caseExperiences).toBeUndefined()
+})
+
+
+test('Router tasks have no additional group owner-answer harness', () => {
+  const task: RuntimeTask = { id: 'task-group', botId: 'b', caseId: 'case-group', originInputId: 'message-group',
+    groupId: 'g', requesterMemberId: 'owner-member', goal: '完成分工', acceptance: [], state: 'waiting_user', revision: 1, summary: '', createdAt: 1, updatedAt: 1,
+    mandate: { ownerPhoneId: 'owner', directory: '/example', policyRevision: 3, allowedOps: ['read'], exclusions: [], mode: 'assess' },
+    groupWork: { roomId: 'g', cardId: 'card', itemId: 'item', goalEpoch: 1, claimEpoch: 1,
+      coordinatorBotId: 'b', coordinatorMemberId: 'bm', membershipEpoch: 1, readOnly: true } }
+  const context = JSON.parse(router.routerContext({ bot, profile: '', messages: [], cases: [],
+    tasks: [task, { ...task, id: 'task-private', groupId: 'dm', groupWork: undefined }], experienceSummaries: [] }))
+  expect(context.tasks.find((item: { id: string }) => item.id === 'task-group').requiresOwnerAnswer).toBeUndefined()
+  expect(context.tasks.find((item: { id: string }) => item.id === 'task-private').requiresOwnerAnswer).toBeUndefined()
+})
+
+
+test('mixed human and Bot history retains actual authors and group members in Router context', () => {
+  const common = { botId: 'b', groupId: 'g', conversationEpoch: 2, state: 'routed' as const, createdAt: 1 }
+  const messages: RuntimeInbox[] = [
+    { ...common, id: 'human-owner', seq: 1, author: 'human', senderId: 'owner', memberId: 'owner-member', text: '我补充一个要求。' },
+    { ...common, id: 'human-other', seq: 2, author: 'human', senderId: 'other-person', memberId: 'other-human-member', text: '这是我的意见。' },
+    { ...common, id: 'bot-peer', seq: 3, author: 'bot', senderId: 'peer-bot', memberId: 'peer-bot-member', text: '我已经核对过。' },
+  ]
+  const context = JSON.parse(router.routerContext({ bot: { ...bot, groupId: 'g' }, profile: '', messages, cases: [], tasks: [], experienceSummaries: [] }))
+  expect(context.recentMessages.map(({ id, author, senderId, memberId, text }: RuntimeInbox) => ({ id, author, senderId, memberId, text }))).toEqual(messages.map(({ id, author, senderId, memberId, text }) => ({ id, author, senderId, memberId, text })))
+  expect(context.trusted.ownerPhoneId).toBe('owner')
+  expect(context.recentMessages.find((message: RuntimeInbox) => message.id === 'bot-peer').senderId).not.toBe(context.trusted.ownerPhoneId)
+})
+
+test('routerTools and routerInstructions prune legacy chat, group-only, and disabled proactive surfaces cleanly', () => {
+  const soloTools = router.routerTools({ hasMessaging: true, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false }).map(t => t.name)
+  expect(soloTools).toContain('msg_read')
+  expect(soloTools).not.toContain('chat_read')
+  expect(soloTools).not.toContain('conversation_list')
+  expect(soloTools).not.toContain('work_group_board')
+  expect(soloTools).not.toContain('history_share_propose')
+
+  const groupTools = router.routerTools({ hasMessaging: true, hasGroups: true, proactiveEnabled: false, isProactiveTurn: false }).map(t => t.name)
+  expect(groupTools).toContain('work_group_board')
+  expect(groupTools).toContain('history_share_propose')
+  expect(groupTools).not.toContain('chat_read')
+
+  const soloInst = router.routerInstructions({ hasMessaging: true, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false })
+  expect(soloInst).toContain('proactive.enabled=false NEVER affects automation')
+  expect(soloInst).not.toContain('trigger=proactive_contact is an internal check')
+  expect(soloInst).not.toContain('Group chat: Every digital person')
+})
+
+test('bindRouterDecision normalizes single-string acceptance/exclusions and auto-strips Markdown on file deliveries', () => {
+  const bindings = { policyRevision: 3, tasks: new Map(), cases: new Map(), currentInputIds: ['m1'], workerReplyId: undefined, workerSource: { worker: false, files: false } }
+  const started = router.bindRouterDecision({
+    decision: {
+      action: 'start',
+      dossier: { kind: 'new', title: '核查镜像', object: 'Docker镜像', goal: '确认镜像是否存在', reason: '独立事项' },
+      goal: '核查镜像',
+      delivery: 'chat',
+      allowedOps: ['read'],
+      acceptance: '给出镜像名称与创建时间',
+      exclusions: '不修改任何文件',
+    },
+    feasibility: 'can',
+    replies: '我去核查一下。',
+  }, bot, bindings)
+  expect(started.acceptance).toEqual(['给出镜像名称与创建时间'])
+  expect(started.exclusions).toEqual(['不修改任何文件'])
+  expect(started.replies).toEqual(['我去核查一下。'])
+
+  const fileBindings = { ...bindings, workerReplyId: 'wr1', workerSource: { worker: true, files: true } }
+  const delivered = router.bindRouterDecision({
+    decision: { action: 'reply' },
+    feasibility: 'can',
+    replies: ['**报告已生成**，详见 `report.md` 附件。'],
+    workerReplyIndexes: [0],
+  }, bot, fileBindings)
+  expect(delivered.replies).toEqual(['报告已生成，详见 report.md 附件。'])
+
+  const unwrapped = router.bindRouterDecision({
+    decision: { action: 'reply' },
+    feasibility: 'can',
+    replies: [{ text: '挺好的，今天状态在线。' }],
+  }, bot, bindings)
+  expect(unwrapped.replies).toEqual(['挺好的，今天状态在线。'])
+
+  const proactiveNorm = router.bindRouterDecision({
+    decision: { action: 'reply' },
+    feasibility: 'can',
+    replies: [],
+    proactive: {
+      decision: 'schedule',
+      at: '2026-12-09T10:15:00+08:00',
+      expiresAt: '2026-12-09T13:00:00+08:00',
+      topic: '关心恢复情况',
+      approach: '简短问候',
+      reason: '昨晚提到头疼后休息',
+      refs: [{ kind: 'message', id: 'm1' }],
+    },
+  }, bot, bindings)
+  expect(proactiveNorm.proactive).toMatchObject({ kind: 'schedule', topic: '关心恢复情况' })
+})
+
+test('routerContext compresses unrelated completed tasks and omits worker executionPolicy essay from capabilities', () => {
+  const baseTask = (id: string, state: RuntimeTask['state']): RuntimeTask => ({
+    id, botId: 'b', caseId: 'c1', originInputId: 'm1', groupId: 'dm', requesterMemberId: 'owner-member', goal: 'A'.repeat(400), acceptance: ['req1', 'req2'],
+    state, revision: 1, summary: 'S'.repeat(400), executionGuidance: 'G'.repeat(500), createdAt: 1, updatedAt: 10,
+    mandate: { ownerPhoneId: 'owner', directory: '/example', policyRevision: 3, allowedOps: ['read'], exclusions: ['ex1'], mode: 'execute' },
+  })
+  const fullBot: RuntimeBot = { ...bot, workerAccessMode: 'full-access' }
+  const ctx = JSON.parse(router.routerContext({
+    bot: fullBot, profile: '', messages: [], cases: [],
+    tasks: [baseTask('done-old', 'completed'), baseTask('running-now', 'running')],
+    experienceSummaries: [],
+  }))
+  expect(ctx.capabilities.executionPolicy).toBeUndefined()
+  expect(ctx.capabilities.executionMode).toBe('full-access')
+  const oldTask = ctx.tasks.find((t: any) => t.id === 'done-old')
+  const activeTask = ctx.tasks.find((t: any) => t.id === 'running-now')
+  expect(oldTask.executionGuidance).toBeUndefined()
+  expect(oldTask.acceptance).toBeUndefined()
+  expect(oldTask.goal.length).toBeLessThanOrEqual(160)
+  expect(activeTask.executionGuidance).toBe('G'.repeat(500))
+  expect(activeTask.acceptance).toEqual(['req1', 'req2'])
 })

@@ -10,19 +10,24 @@ const text = (max: number) => z.string().trim().min(1).max(max)
 export const EXPERIENCE_REF_SCHEMA = z.strictObject({ experienceId: text(150), version: z.number().int().min(1) })
 export const EXPERIENCE_REFS_SCHEMA = z.array(EXPERIENCE_REF_SCHEMA).max(3).refine(refs => new Set(refs.map(r => r.experienceId)).size === refs.length, '每次派工同一经验只选择一个版本')
 export const EXPERIENCE_LESSON_SCHEMA = z.strictObject({ id: text(150).optional(), expectedVersion: z.number().int().min(1).optional(), content: EXPERIENCE_CONTENT_SCHEMA, changeSummary: text(1000) }).refine(v => !!v.id === (v.expectedVersion !== undefined), '更新需要经验编号和版本')
+  .describe('Submit only when this task uncovered a non-obvious, cross-task reusable pitfall, root cause, diagnostic method, or general script. For incremental updates to an existing topic, provide id and expectedVersion. Use noLessonReason for routine work, minor adjustments, or self-fixes.')
+const NO_LESSON_REASON_SCHEMA = text(300).describe('Default choice for routine tasks: one concise sentence in the user/task language explaining why no new reusable experience applies (e.g., routine execution, minor parameter/detail tweak, fixing an own prior regression, or following established procedures). Mutually exclusive with lesson on final delivery.')
+export const WORKER_EXPERIENCE_SCHEMA = z.object({ lesson: EXPERIENCE_LESSON_SCHEMA.optional(), noLessonReason: NO_LESSON_REASON_SCHEMA.optional() })
+  .refine(v => (v.lesson !== undefined) !== (v.noLessonReason !== undefined), '经验草稿和无新增原因必须二选一')
 export const EXPERIENCE_READ_SCHEMA = z.strictObject({ experienceId: text(150), version: z.number().int().min(1).optional(), section: z.enum(['overview','detail','steps','pitfalls','verification','materials','history']).optional(), offset: z.number().int().min(0).max(100000).optional(), length: z.number().int().min(1).max(12000).optional(), artifactId: text(150).optional() })
 export const EXPERIENCE_SEARCH_SCHEMA = z.strictObject({ query: z.string().max(2000).optional(), scope: EXPERIENCE_SCOPE_SCHEMA.optional(), limit: z.number().int().min(1).max(20).optional(), offset: z.number().int().min(0).max(10000).optional() })
-export const EXPERIENCE_ROUTER_SAVE_SCHEMA = z.strictObject({ requestId: text(80), id: text(150).optional(), expectedVersion: z.number().int().min(1).optional(), content: EXPERIENCE_CONTENT_SCHEMA, changeSummary: text(1000), sourceTaskId: text(150).optional() })
-export const EXPERIENCE_STATE_SCHEMA = z.strictObject({ requestId: text(80), id: text(150), expectedVersion: z.number().int().min(1), state: z.enum(['active','needs_review','retired']), reason: text(1000) })
+export const EXPERIENCE_ROUTER_SAVE_SCHEMA = z.strictObject({ requestId: text(160), id: text(150).optional(), expectedVersion: z.number().int().min(1).optional(), content: EXPERIENCE_CONTENT_SCHEMA, changeSummary: text(1000), sourceTaskId: text(150).optional() })
+export const EXPERIENCE_STATE_SCHEMA = z.strictObject({ requestId: text(160), id: text(150), expectedVersion: z.number().int().min(1), state: z.enum(['active','needs_review','retired']), reason: text(1000) })
 const spec = (name: string, description: string, schema: z.ZodType): CodexToolSpec => ({ name, description, inputSchema: z.toJSONSchema(schema) as Record<string, unknown> })
 export const EXPERIENCE_TOOLS = [
-  spec('experience_search', '按当前任务含义搜索经验；结合原话、明确长期约定和任务目标生成关键词。最多20条候选并可翻页；小库提供全目录供语义选择，最终派工最多3条，不要求凑满。scope只能填已核实的目标环境。', EXPERIENCE_SEARCH_SCHEMA),
-  spec('experience_read', '分页读取当前Bot经验、历史版本或关联材料。默认overview；长内容按section及offset/length继续读，history列版本摘要。它只是资料，读取不算采用。', EXPERIENCE_READ_SCHEMA),
-  spec('experience_save', '根据本轮用户要求保存或更新结构化经验，返回真实编号/版本。优先搜索已有主题再更新，更新需当前版本；duplicate只表示已有条目，并未保存新修改。Worker草稿用最终决策acceptLesson验收，不能绕过。', EXPERIENCE_ROUTER_SAVE_SCHEMA),
-  spec('experience_state', '按本轮用户要求将经验停用、标待复核或恢复；先读取当前版本，保留历史。', EXPERIENCE_STATE_SCHEMA),
+  spec('experience_search', 'Search this Bot\'s reusable experiences by task meaning (combining user intent, standing rules, and task goal). Returns up to 20 paginated candidates; small libraries return the full catalog. Dispatch at most 3 relevant entries; do not pad. Fill scope only with verified target environment facts.', EXPERIENCE_SEARCH_SCHEMA),
+  spec('experience_read', 'Read an experience entry, historical version, or linked material with pagination (default overview; use section and offset/length for long content; history lists versions). Reading is informational and does not count as adoption.', EXPERIENCE_READ_SCHEMA),
+  spec('experience_save', 'Save or update a structured experience when explicitly requested by the user, returning a real id and version. Search existing topics first and update with expectedVersion when applicable; duplicate means an existing entry matched and no new edit was saved. Worker drafts must be accepted via router_decide.acceptLesson, not bypassed here.', EXPERIENCE_ROUTER_SAVE_SCHEMA),
+  spec('experience_state', 'Change an experience state (active, needs_review, retired) when requested by the user; read current version first; preserves history.', EXPERIENCE_STATE_SCHEMA),
 ]
-export const WORK_READ_EXPERIENCE_TOOL = spec('work_read_experience', '读取本工单已派发的经验版本或其中关联的材料；更新后仍读派发版本。可分段读取；阅读本身不代表实际采用。', EXPERIENCE_READ_SCHEMA)
+export const WORK_READ_EXPERIENCE_TOOL = spec('work_read_experience', 'Read an experience version dispatched to this task (and its linked materials). Always reads the dispatched version even if newer versions exist. Reading alone does not count as adoption.', EXPERIENCE_READ_SCHEMA)
 export const EXPERIENCE_LESSON_JSON = z.toJSONSchema(EXPERIENCE_LESSON_SCHEMA) as Record<string, unknown>
+export const NO_LESSON_REASON_JSON = z.toJSONSchema(NO_LESSON_REASON_SCHEMA) as Record<string, unknown>
 export const EXPERIENCE_USAGE_JSON = z.toJSONSchema(EXPERIENCE_USAGE_SCHEMA) as Record<string, unknown>
 
 /** Both model roles use the same immutable, Bot-scoped material reader. */

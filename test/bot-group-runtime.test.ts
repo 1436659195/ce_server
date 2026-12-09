@@ -40,30 +40,31 @@ function setup(gate='irrelevant',revokeGroupMessage?: (botId:string,groupId:stri
   },steer:async()=>'',interrupt:async()=>{},close:async()=>{}}
  }})
  store.saveSettings({...store.settings('b'),mode:'router-worker',revision:1})
+ service.configureGroupChat({verifyGroupObservation:()=>true,publishActivity:async()=>{}})
  service.registerConversation('b',{id:'g',botId:'b',kind:'group',name:'产品群',ownerPhoneId:'owner',epoch:1,revision:1,active:true,fromSeq:0,roles:[]})
- const send=(groupId:string,seq:number,text:string,mentioned=false)=>service.receive('b',{groupId,seq,text,senderId:'owner',memberId:'om',createdAt:Date.now(),mentioned})
+ const send=(groupId:string,seq:number,text:string,mentioned=false)=>service.receive('b',{groupId,seq,text,senderId:'owner',memberId:'om',author:'human',sourceMessageRef:`source-${seq}`,groupAddressing:{botIds:mentioned?['b']:[],all:false},createdAt:Date.now(),mentioned})
  cleanups.push(async()=>{await service.close();store.close();rmSync(dir,{recursive:true,force:true})})
  return {store,service,bot,prompts,send,classifications:()=>classifications}
 }
-test('irrelevant group message gets one no-tool judgment and durable silence, still searchable',async()=>{
+test('ordinary group conversation goes directly to Router for autonomous reply and remains searchable',async()=>{
  const f=setup();const m=f.send('g',1,'午饭吃什么')
  await until(()=>f.store.inbox(m.id)?.state==='routed')
- expect(f.classifications()).toBe(1);expect(f.prompts).toHaveLength(0);expect(f.store.tasks('b')).toEqual([])
+ expect(f.classifications()).toBe(0);expect(f.prompts).toHaveLength(1);expect(f.store.tasks('b')).toEqual([])
  expect(f.store.conversations.history('b','owner',{conversationId:'g',query:'午饭'}).messages).toHaveLength(1)
 })
-test('direct mention overrides negative judgment and public generation never contains private chat',async()=>{
+test('a mention does not need a separate judgement and public generation never contains private chat',async()=>{
  const f=setup();const dm=f.send('dm',1,'私人采购价是100元')
  await until(()=>f.store.inbox(dm.id)?.state==='routed')
  const m=f.send('g',2,'看看页面',true)
  await until(()=>f.store.inbox(m.id)?.state==='routed')
- expect(f.classifications()).toBe(1)
+ expect(f.classifications()).toBe(0)
  expect(f.prompts.at(-1).trusted.groupId).toBe('g')
  expect(JSON.stringify(f.prompts.at(-1))).not.toContain('采购价')
  expect(f.store.replies('b').filter(r=>r.inputId===m.id).map(r=>r.groupId)).toEqual(['g'])
  expect(()=>f.service.receive('b',{groupId:'unknown',seq:1,text:'启动',senderId:'owner',memberId:'x',createdAt:1})).toThrow()
 })
 test('scope views and revision checks keep cross-window input private without copying a task',async()=>{
- const f=setup();const m=f.store.receive({botId:'b',groupId:'g',seq:1,senderId:'owner',memberId:'om',text:'写报告',createdAt:1,conversationEpoch:1})
+ const f=setup();const m=f.store.receive({botId:'b',groupId:'g',seq:1,sourceMessageRef:'source-1',groupAddressing:{botIds:['b'],all:false},author:'human',senderId:'owner',memberId:'om',text:'写报告',createdAt:1,conversationEpoch:1})
  const task=f.store.acceptWork({inputId:m.id,newCase:{title:'报告',object:'页面',goal:'报告'},goal:'写报告',acceptance:[],mandate:{ownerPhoneId:'owner',policyRevision:1,directory:f.bot.directory,allowedOps:['read'],exclusions:[],mode:'assess'},replies:[]})
  f.service.view('b','owner') // registers DM
  const dm=f.store.receive({botId:'b',groupId:'dm',seq:2,senderId:'owner',memberId:'om',text:'私人采购价只给我',createdAt:2})
@@ -90,9 +91,10 @@ test('same task publishes a public part before a separate private Run; private i
   },steer:async(_t,_u,text)=>{worker.payload.steered=JSON.parse(text);return ''},interrupt:async()=>{finish({id:'turn',status:'interrupted'})},close:async()=>{finish({id:'turn',status:'completed'})}}
  }})
  cleanups.push(async()=>{await service.close();store.close();rmSync(dir,{recursive:true,force:true})})
+ service.configureGroupChat({verifyGroupObservation:()=>true,publishActivity:async()=>{}})
  service.registerConversation('b',{id:'g',botId:'b',kind:'group',name:'群',ownerPhoneId:'owner',epoch:1,revision:1,active:true,fromSeq:0,roles:[]});service.view('b','owner')
  store.saveSettings({...store.settings('b'),mode:'router-worker',revision:1})
- const origin=store.receive({botId:'b',groupId:'g',seq:1,conversationEpoch:1,senderId:'owner',memberId:'om',text:'做公开报告',createdAt:1})
+ const origin=store.receive({botId:'b',groupId:'g',seq:1,conversationEpoch:1,sourceMessageRef:'source-1',groupAddressing:{botIds:['b'],all:false},author:'human',senderId:'owner',memberId:'om',text:'做公开报告',createdAt:1})
  store.conversations.source({id:origin.id,botId:'b',version:1,valid:true,audiences:['owner','g@1'],dependencies:[]})
  const task=store.acceptWork({inputId:origin.id,newCase:{title:'报告',object:'页面',goal:'公开报告'},goal:'做公开报告',acceptance:[],mandate:{ownerPhoneId:'owner',policyRevision:1,directory:dir,allowedOps:['read'],exclusions:[],mode:'assess'},replies:[]})
  ;(service as any).tick();await until(()=>workers.length===1)
@@ -101,6 +103,12 @@ test('same task publishes a public part before a separate private Run; private i
  const addition=store.acceptInput({inputId:secret.id,taskId:task.id,expectedRevision:1,kind:'append',replies:[]})
  await (service as any).deliver(addition)
  expect(JSON.stringify(workers[0].payload)).not.toContain('采购价')
+ for(const experience of [
+  {lesson:{content:{title:'公开数据核验',object:'公开报告',goal:'核验公开数据',applicability:'公开报告阶段交付',pitfalls:[],steps:['核对公开数据来源'],verification:['已核对公开数据']},changeSummary:'提炼数据核验方法'}},
+  {noLessonReason:'本次公开部分尚未形成完整经验判断。'},
+ ])await expect(workers[0].submit('work_finish',{revision:1,text:'公开报告已完成',artifactIds:[],checks:['公开数据核对'],...experience})).rejects.toThrow(/公开|阶段|最终/)
+ expect(store.task(task.id)?.state).toBe('running')
+ expect(store.replies('b').some(r=>r.key===`${task.id}:public:2`)).toBe(false)
  const first=await workers[0].submit('work_finish',{revision:1,text:'公开报告已完成',artifactIds:[],checks:['公开数据核对']})
  expect(first.publicPartCompleted).toBe(true)
  await until(()=>workers.length===2)
@@ -110,12 +118,12 @@ test('same task publishes a public part before a separate private Run; private i
  expect(store.replies('b').find(r=>r.key===`${task.id}:public:2`)?.sourceRefs?.map(r=>r.id)).not.toContain(secret.id)
  await workers[1].submit('work_consume_input',{inputId:addition.id})
  await workers[1].submit('work_report',{summary:'私人补充完成',resolutions:[{inputId:addition.id,resolution:'仅私人报告使用'}]})
- await workers[1].submit('work_finish',{revision:2,text:'私人补充：采购价100元',artifactIds:[],checks:['私人部分核对']})
+ await workers[1].submit('work_finish',{noLessonReason:'本次仅补充报告内容，没有新增可复用方法。',revision:2,text:'私人补充：采购价100元',artifactIds:[],checks:['私人部分核对']})
  expect(store.tasks('b')).toHaveLength(1)
  expect(store.replies('b').find(r=>r.key===`${task.id}:result:2`)?.groupId).toBe('dm')
  expect(JSON.stringify(service.view('b','owner','g'))).not.toContain('采购价')
  // A later public task in the same case must not resume the private context or list its artifacts.
- const later=store.receive({botId:'b',groupId:'g',seq:3,conversationEpoch:1,senderId:'owner',memberId:'om',text:'再整理一份公开说明',createdAt:3})
+ const later=store.receive({botId:'b',groupId:'g',seq:3,conversationEpoch:1,sourceMessageRef:'source-3',groupAddressing:{botIds:['b'],all:false},author:'human',senderId:'owner',memberId:'om',text:'再整理一份公开说明',createdAt:3})
  store.conversations.source({id:later.id,botId:'b',version:1,valid:true,audiences:['owner','g@1'],dependencies:[]})
  store.saveArtifact({id:'private-file',botId:'b',caseId:task.caseId,taskId:task.id,title:'采购价明细',name:'采购价.txt',mime:'text/plain',path:join(dir,'unused'),size:0,hash:'',revision:1,createdAt:Date.now()})
  store.conversations.source({id:'private-file',botId:'b',version:1,valid:true,audiences:['owner'],dependencies:[{id:secret.id,version:1}]})
@@ -190,7 +198,7 @@ test('permanent router failure leaves isolated HTTP control responsive', async (
 })
 test('owner saving runtime settings explicitly recovers the circuit after a transient fault is repaired', async () => {
  const f=setup(),s=f.service as any,original=s.drainRouter.bind(s)
- const m=f.store.receive({botId:'b',groupId:'g',seq:92,senderId:'owner',memberId:'om',text:'pending',createdAt:1,conversationEpoch:1})
+ const m=f.store.receive({botId:'b',groupId:'g',seq:92,sourceMessageRef:'source-92',groupAddressing:{botIds:[],all:false},author:'human',senderId:'owner',memberId:'om',text:'pending',createdAt:1,conversationEpoch:1})
  s.drainRouter=async()=>{throw Error('temporary database fault')};for(let i=0;i<3;i++)await s.route('b')
  s.drainRouter=original
  await f.service.configure('b','owner',1,{profile:'恢复运行'})

@@ -12,6 +12,14 @@ if (process.argv.includes('generate-json-schema')) {
   recordProbe('schema')
   const out = process.argv[process.argv.indexOf('--out') + 1]
   const schemas = JSON.parse(readFileSync(join(import.meta.dir, 'codex-compat-schema.json'), 'utf8'))
+  if (compat?.dynamicResponseUnion) schemas['DynamicToolCallResponse.json'] = JSON.parse(readFileSync(join(import.meta.dir, 'codex-dynamic-response-0174.json'), 'utf8'))
+  if (compat?.badToolResponse) {
+    const response = schemas['DynamicToolCallResponse.json'], body = response.definitions?.DynamicToolCallContentItems ?? response
+    if (compat.badToolResponse === 'contentItems') body.properties.contentItems = { type: 'string' }
+    if (compat.badToolResponse === 'success') body.properties.success = { const: true, type: 'boolean' }
+    if (compat.badToolResponse === 'newRequired') { body.properties.receipt = { type: 'string' }; body.required.push('receipt') }
+    if (compat.badToolResponse === 'rootRequired') { response.properties = { receipt: { type: 'string' } }; response.required = ['receipt'] }
+  }
   if (compat?.removeField) { const [file, field] = compat.removeField; delete schemas[file].properties[field] }
   if (compat?.removeMethod) schemas['ClientRequest.json'].oneOf = schemas['ClientRequest.json'].oneOf.filter((x: any) => !x.properties.method.enum.includes(compat.removeMethod))
   if (compat?.badEnvironments) schemas['v2/ThreadStartParams.json'].properties.environments = { type: 'string' }
