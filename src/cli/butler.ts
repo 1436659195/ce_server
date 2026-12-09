@@ -71,8 +71,9 @@ class InputQueue {
 export interface ButlerOpts {
   onOutput: (sid: string, owner: string, chunk: Uint8Array) => void
   onExit: (sid: string, owner: string, code: number | null) => void
-  /** 终端工具依赖(buffers + send),全 ce 共享一份。 */
+  /** 终端工具依赖(buffers + send),全 ce 共享默认;若提供 depsForOwner 则按手机工作区严格隔离。 */
   deps: ToolDeps
+  depsForOwner?: (owner: string) => ToolDeps
   /** resolveClaudeBin() 结果;SDK 经 pathToClaudeCodeExecutable 复用系统 claude(连带 auth)。
    *  null = 探测全失败(显式无 claude,生产红线 C2)—— start() 不 spawn、异步 finish(-2) →
    *  main.ts onExit 映射 butler_nocc(手机显式提示「无 claude」),绝不裸 spawn 'claude'。 */
@@ -139,7 +140,8 @@ export class ButlerManager {
 
   /** 跑一轮长驻对话:createSdkMcpServer(工具) + query(流式输入) → 逐事件 onOutput。 */
   private async runConversation(proc: ButlerProc, skill: string): Promise<void> {
-    const server = createSdkMcpServer({ name: 'ce-butler', tools: makeButlerTools(this.opts.deps), instructions: skill })
+    const deps = this.opts.depsForOwner ? this.opts.depsForOwner(proc.owner) : this.opts.deps
+    const server = createSdkMcpServer({ name: 'ce-butler', tools: makeButlerTools(deps), instructions: skill })
     const run = this.opts.query ?? query
     const conversation = run({
       prompt: proc.queue,

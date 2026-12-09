@@ -2,7 +2,8 @@
  * 独立常驻 PTY 宿主进程(`ce --pty-host`)。
  *
  * 职责极度聚焦(几乎无需随业务升级):
- * - 托管所有本地原生 PTY 进程及其原始 ANSI 环形缓冲;
+ * - 按 workspaceId(一手机一工作区)严格隔离本地原生 PTY 进程与原始 ANSI 环形缓冲;
+ * - 每个 workspace 独立按 1, 2, 3, 4... 顺序编号,不同 workspace 互不可见、不可接管、不可旁观;
  * - 经 Unix Domain Socket(~/.ce/pty-host.sock, 0600) 向 ce --daemon 提供极简 NDJSON 协议;
  * - ce --daemon 重启或在线更新时,pty-host 继续存活,新 daemon 重连后无缝接管全部终端与历史;
  * - 收到 shutdown(控制台 [x] 停止)时杀掉全部终端进程并退出,不留孤儿。
@@ -14,7 +15,8 @@ import { homedir } from 'node:os'
 import { createDefaultPtyDriver, type PtyDriver, type PtyProcess } from './pty-driver'
 import { DEFAULT_PTY_RING_BYTES, PtyRingBuffer } from './pty-ring-buffer'
 
-export const PTY_HOST_PROTOCOL_VERSION = 1
+export const PTY_HOST_PROTOCOL_VERSION = 2
+export const DEFAULT_WORKSPACE_ID = 'default'
 
 export interface PtyHostState {
   pid: number
@@ -35,7 +37,9 @@ export interface PtyHostRequest {
     | 'resize'
     | 'snapshot'
     | 'kill'
+    | 'killWorkspace'
     | 'shutdown'
+  workspaceId?: string
   name?: string
   cwd?: string
   cols?: number
@@ -51,8 +55,8 @@ export interface PtyHostResponse {
 }
 
 export type PtyHostPushEvent =
-  | { event: 'output'; name: string; data: string } // base64
-  | { event: 'exit'; name: string; code: number | null }
+  | { event: 'output'; workspaceId: string; name: string; data: string } // base64
+  | { event: 'exit'; workspaceId: string; name: string; code: number | null }
 
 export interface PtyHostOptions {
   socketPath?: string
@@ -63,6 +67,7 @@ export interface PtyHostOptions {
 }
 
 interface Session {
+  workspaceId: string
   name: string
   cwd: string
   lastActivityAt: string
@@ -112,6 +117,10 @@ function sendJson(sock: Socket, payload: PtyHostResponse | PtyHostPushEvent): vo
   }
 }
 
+function normWorkspace(wsId?: string): string {
+  return wsId && wsId.trim() ? wsId.trim() : DEFAULT_WORKSPACE_ID
+}
+
 export interface PtyHostServer {
   readonly socketPath: string
   readonly statePath: string
@@ -135,20 +144,39 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
   }
   try { unlinkSync(socketPath) } catch { /* 无残留 socket */ }
 
-  const sessions = new Map<string, Session>()
+  /** workspaceId → (localName → Session) */
+  const workspaces = new Map<string, Map<string, Session>>()
+  /** 每个 workspace 独立单调递增序号(1, 2, 3, 4...) */
+  const nextSeqByWorkspace = new Map<string, number>()
   const clients = new Set<Socket>()
-  let nextSeq = 1
   let closing = false
 
-  function broadcastExit(name: string, code: number | null): void {
-    const evt: PtyHostPushEvent = { event: 'exit', name, code }
+  function totalSessionCount(): number {
+    let total = 0
+    for (const m of workspaces.values()) total += m.size
+    return total
+  }
+
+  function getSession(workspaceId: string, name?: string): Session | undefined {
+    if (!name) return undefined
+    return workspaces.get(workspaceId)?.get(name)
+  }
+
+  function broadcastExit(workspaceId: string, name: string, code: number | null): void {
+    const evt: PtyHostPushEvent = { event: 'exit', workspaceId, name, code }
     for (const client of clients) sendJson(client, evt)
   }
 
-  function createSession(cwd: string, cols?: number, rows?: number): Session {
-    const name = String(nextSeq++)
+  function createSession(workspaceId: string, cwd: string, cols?: number, rows?: number): Session {
+    let wsMap = workspaces.get(workspaceId)
+    if (!wsMap) workspaces.set(workspaceId, (wsMap = new Map()))
+    const seq = nextSeqByWorkspace.get(workspaceId) ?? 1
+    nextSeqByWorkspace.set(workspaceId, seq + 1)
+    const name = String(seq)
+
     const proc = driver.spawn({ cwd, cols, rows })
     const session: Session = {
+      workspaceId,
       name,
       cwd,
       lastActivityAt: new Date().toISOString(),
@@ -158,37 +186,48 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
       exited: false,
       exitWaiters: [],
     }
-    sessions.set(name, session)
+    wsMap.set(name, session)
 
     proc.onData((chunk) => {
       session.lastActivityAt = new Date().toISOString()
       session.ring.append(chunk)
       if (session.subscribers.size === 0) return
-      const evt: PtyHostPushEvent = { event: 'output', name, data: chunk.toString('base64') }
+      const evt: PtyHostPushEvent = { event: 'output', workspaceId, name, data: chunk.toString('base64') }
       for (const sock of session.subscribers) sendJson(sock, evt)
     })
 
     proc.onExit((code) => {
       session.exited = true
-      sessions.delete(name)
+      const map = workspaces.get(workspaceId)
+      if (map) {
+        map.delete(name)
+        if (map.size === 0) workspaces.delete(workspaceId)
+      }
       const waiters = session.exitWaiters.splice(0, session.exitWaiters.length)
       for (const resolve of waiters) resolve()
-      if (!closing) broadcastExit(name, code)
+      if (!closing) broadcastExit(workspaceId, name, code)
     })
 
     return session
   }
 
-  async function killSession(name: string): Promise<void> {
-    const session = sessions.get(name)
+  async function killSession(workspaceId: string, name: string): Promise<void> {
+    const session = getSession(workspaceId, name)
     if (!session) return // 幂等:已不存在视为已删
+    const remove = () => {
+      const map = workspaces.get(workspaceId)
+      if (map) {
+        map.delete(name)
+        if (map.size === 0) workspaces.delete(workspaceId)
+      }
+    }
     if (session.exited) {
-      sessions.delete(name)
+      remove()
       return
     }
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
-        sessions.delete(name)
+        remove()
         resolve()
       }, 3000)
       session.exitWaiters.push(() => {
@@ -199,9 +238,17 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
     })
   }
 
+  async function killWorkspaceSessions(workspaceId: string): Promise<void> {
+    const map = workspaces.get(workspaceId)
+    if (!map) return
+    const names = [...map.keys()]
+    await Promise.all(names.map((name) => killSession(workspaceId, name)))
+    nextSeqByWorkspace.delete(workspaceId)
+  }
+
   async function killAllSessions(): Promise<void> {
-    const names = [...sessions.keys()]
-    await Promise.all(names.map((name) => killSession(name)))
+    const wsIds = [...workspaces.keys()]
+    await Promise.all(wsIds.map((wsId) => killWorkspaceSessions(wsId)))
   }
 
   let server: Server
@@ -221,6 +268,7 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
 
   async function handleRequest(sock: Socket, req: PtyHostRequest): Promise<void> {
     const reply = (res: Omit<PtyHostResponse, 'id'>) => sendJson(sock, { id: req.id, ...res })
+    const wsId = normWorkspace(req.workspaceId)
     try {
       switch (req.op) {
         case 'hello':
@@ -230,33 +278,37 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
               protocolVersion: PTY_HOST_PROTOCOL_VERSION,
               pid: process.pid,
               platform: driver.platform,
-              terminalCount: sessions.size,
+              terminalCount: totalSessionCount(),
             },
           })
           return
         case 'create': {
           const cwd = req.cwd || homedir()
-          const s = createSession(cwd, req.cols, req.rows)
+          const s = createSession(wsId, cwd, req.cols, req.rows)
           reply({
             ok: true,
-            data: { name: s.name, cwd: s.cwd, last_activity: s.lastActivityAt },
+            data: { name: s.name, workspaceId: s.workspaceId, cwd: s.cwd, last_activity: s.lastActivityAt },
           })
           return
         }
-        case 'list':
-          reply({
-            ok: true,
-            data: {
-              terminals: [...sessions.values()].map((s) => ({
-                name: s.name,
-                cwd: s.cwd,
-                last_activity: s.lastActivityAt,
-              })),
-            },
-          })
+        case 'list': {
+          const terminals: Array<{ name: string; workspaceId: string; cwd: string; last_activity: string }> = []
+          if (req.workspaceId !== undefined) {
+            for (const s of workspaces.get(wsId)?.values() ?? []) {
+              terminals.push({ name: s.name, workspaceId: s.workspaceId, cwd: s.cwd, last_activity: s.lastActivityAt })
+            }
+          } else {
+            for (const wsMap of workspaces.values()) {
+              for (const s of wsMap.values()) {
+                terminals.push({ name: s.name, workspaceId: s.workspaceId, cwd: s.cwd, last_activity: s.lastActivityAt })
+              }
+            }
+          }
+          reply({ ok: true, data: { terminals } })
           return
+        }
         case 'attach': {
-          const s = req.name ? sessions.get(req.name) : undefined
+          const s = getSession(wsId, req.name)
           if (!s) {
             reply({ ok: false, error: `终端不存在: ${req.name ?? ''}` })
             return
@@ -266,6 +318,7 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
             ok: true,
             data: {
               name: s.name,
+              workspaceId: s.workspaceId,
               snapshot: s.ring.snapshot().toString('base64'),
               last_activity: s.lastActivityAt,
             },
@@ -273,13 +326,13 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
           return
         }
         case 'detach': {
-          const s = req.name ? sessions.get(req.name) : undefined
+          const s = getSession(wsId, req.name)
           if (s) s.subscribers.delete(sock)
           reply({ ok: true })
           return
         }
         case 'stdin': {
-          const s = req.name ? sessions.get(req.name) : undefined
+          const s = getSession(wsId, req.name)
           if (!s) {
             reply({ ok: false, error: `终端不存在: ${req.name ?? ''}` })
             return
@@ -290,7 +343,7 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
           return
         }
         case 'resize': {
-          const s = req.name ? sessions.get(req.name) : undefined
+          const s = getSession(wsId, req.name)
           if (!s) {
             reply({ ok: false, error: `终端不存在: ${req.name ?? ''}` })
             return
@@ -302,19 +355,24 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
           return
         }
         case 'snapshot': {
-          const s = req.name ? sessions.get(req.name) : undefined
+          const s = getSession(wsId, req.name)
           if (!s) {
             reply({ ok: false, error: `终端不存在: ${req.name ?? ''}` })
             return
           }
           reply({
             ok: true,
-            data: { name: s.name, snapshot: s.ring.snapshot().toString('base64') },
+            data: { name: s.name, workspaceId: s.workspaceId, snapshot: s.ring.snapshot().toString('base64') },
           })
           return
         }
         case 'kill': {
-          if (req.name) await killSession(req.name)
+          if (req.name) await killSession(wsId, req.name)
+          reply({ ok: true })
+          return
+        }
+        case 'killWorkspace': {
+          await killWorkspaceSessions(wsId)
           reply({ ok: true })
           return
         }
@@ -354,7 +412,9 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
     })
     const cleanup = () => {
       clients.delete(sock)
-      for (const s of sessions.values()) s.subscribers.delete(sock)
+      for (const wsMap of workspaces.values()) {
+        for (const s of wsMap.values()) s.subscribers.delete(sock)
+      }
     }
     sock.on('close', cleanup)
     sock.on('error', cleanup)

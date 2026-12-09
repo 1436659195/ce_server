@@ -102,4 +102,62 @@ describe('PtyHost + PtyHostClient (真实原生 PTY 集成)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  test('一手机一工作区严格隔离：各自独立 1,2,3 编号、互不可见/不可接管/不可误杀', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ce-pty-ws-'))
+    const socketPath = join(dir, 'pty-host.sock')
+    const statePath = join(dir, 'pty-host.json')
+    const host = await startPtyHost({ socketPath, statePath })
+    const client = new PtyHostClient({ socketPath, statePath, autoSpawn: false })
+
+    try {
+      const a1 = await client.createTerminal(dir, 80, 24, 'phone-A')
+      const a2 = await client.createTerminal(dir, 80, 24, 'phone-A')
+      const b1 = await client.createTerminal(dir, 80, 24, 'phone-B')
+      const b2 = await client.createTerminal(dir, 80, 24, 'phone-B')
+
+      // 两台手机各自独立从 1, 2 开始编号
+      expect([a1.name, a2.name]).toEqual(['1', '2'])
+      expect([b1.name, b2.name]).toEqual(['1', '2'])
+
+      // listTerminals 按工作区严格过滤
+      expect((await client.listTerminals('phone-A')).map((t) => t.name)).toEqual(['1', '2'])
+      expect((await client.listTerminals('phone-B')).map((t) => t.name)).toEqual(['1', '2'])
+      expect((await client.listTerminals('phone-C')).map((t) => t.name)).toEqual([])
+
+      // 两边的 "1" 进程与输出完全独立
+      let outA = ''
+      let outB = ''
+      client.onOutput((name, chunk, wsId) => {
+        if (wsId === 'phone-A' && name === '1') outA += chunk.toString('utf8')
+        if (wsId === 'phone-B' && name === '1') outB += chunk.toString('utf8')
+      })
+      outA += (await client.attach('1', 'phone-A')).toString('utf8')
+      outB += (await client.attach('1', 'phone-B')).toString('utf8')
+
+      await client.write('1', 'echo ONLY_FOR_PHONE_A\n', 'phone-A')
+      await client.write('1', 'echo ONLY_FOR_PHONE_B\n', 'phone-B')
+      await waitFor(() => outA.includes('ONLY_FOR_PHONE_A') && outB.includes('ONLY_FOR_PHONE_B'))
+
+      expect(outA).not.toContain('ONLY_FOR_PHONE_B')
+      expect(outB).not.toContain('ONLY_FOR_PHONE_A')
+
+      // phone-C 无法 attach 任何人的 "1"
+      await expect(client.attach('1', 'phone-C')).rejects.toThrow('终端不存在')
+
+      // 删除 phone-A 的 "1" 不影响 phone-B 的 "1"
+      await client.deleteTerminal('1', 'phone-A')
+      expect((await client.listTerminals('phone-A')).map((t) => t.name)).toEqual(['2'])
+      expect((await client.listTerminals('phone-B')).map((t) => t.name)).toEqual(['1', '2'])
+
+      // killWorkspace 只清 phone-A，不影响 phone-B
+      await client.killWorkspace('phone-A')
+      expect((await client.listTerminals('phone-A')).length).toBe(0)
+      expect((await client.listTerminals('phone-B')).map((t) => t.name)).toEqual(['1', '2'])
+    } finally {
+      client.disconnect()
+      await host.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

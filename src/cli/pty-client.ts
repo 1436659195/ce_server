@@ -3,7 +3,7 @@
  *
  * 职责:
  * - 自动连 ~/.ce/pty-host.sock;若宿主未启动且允许 autoSpawn,则 detached 拉起 `ce --pty-host` 并等待就绪;
- * - 复用单条本地 Unix Socket 处理并发 RPC 请求 + 实时接收 `output` / `exit` 推送;
+ * - 按 workspaceId(一手机一工作区)透传终端操作与推送事件;
  * - disconnect() 只断开本客户端连接(供 [r] 重启 / [u] 更新:终端继续存活);
  * - shutdownHost() 通知 pty-host 杀掉全部终端并退出(供 [x] 彻底停止)。
  */
@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import {
+  DEFAULT_WORKSPACE_ID,
   defaultPtyHostPaths,
   readPtyHostState,
   type PtyHostPushEvent,
@@ -23,6 +24,7 @@ import { rotateLogIfBig } from './log'
 
 export interface PtyTerminalInfo {
   name: string
+  workspaceId?: string
   cwd?: string
   last_activity?: string
 }
@@ -80,8 +82,8 @@ export class PtyHostClient {
   private connecting: Promise<void> | null = null
   private nextId = 1
   private readonly pending = new Map<number, PendingReq>()
-  private readonly outputListeners = new Set<(name: string, chunk: Buffer) => void>()
-  private readonly exitListeners = new Set<(name: string, code: number | null) => void>()
+  private readonly outputListeners = new Set<(name: string, chunk: Buffer, workspaceId: string) => void>()
+  private readonly exitListeners = new Set<(name: string, code: number | null, workspaceId: string) => void>()
   private readonly disconnectListeners = new Set<() => void>()
 
   constructor(opts: PtyHostClientOptions = {}) {
@@ -94,12 +96,12 @@ export class PtyHostClient {
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 10000
   }
 
-  onOutput(cb: (name: string, chunk: Buffer) => void): () => void {
+  onOutput(cb: (name: string, chunk: Buffer, workspaceId: string) => void): () => void {
     this.outputListeners.add(cb)
     return () => this.outputListeners.delete(cb)
   }
 
-  onExit(cb: (name: string, code: number | null) => void): () => void {
+  onExit(cb: (name: string, code: number | null, workspaceId: string) => void): () => void {
     this.exitListeners.add(cb)
     return () => this.exitListeners.delete(cb)
   }
@@ -212,11 +214,12 @@ export class PtyHostClient {
       return
     }
     if ('event' in msg) {
+      const wsId = msg.workspaceId || DEFAULT_WORKSPACE_ID
       if (msg.event === 'output') {
         const buf = Buffer.from(msg.data, 'base64')
-        for (const cb of this.outputListeners) cb(msg.name, buf)
+        for (const cb of this.outputListeners) cb(msg.name, buf, wsId)
       } else if (msg.event === 'exit') {
-        for (const cb of this.exitListeners) cb(msg.name, msg.code)
+        for (const cb of this.exitListeners) cb(msg.name, msg.code, wsId)
       }
     }
   }
@@ -260,42 +263,47 @@ export class PtyHostClient {
     }
   }
 
-  async createTerminal(cwd: string, cols?: number, rows?: number): Promise<{ name: string }> {
-    const res = await this.request<{ name: string }>({ op: 'create', cwd, cols, rows })
+  async createTerminal(cwd: string, cols?: number, rows?: number, workspaceId?: string): Promise<{ name: string }> {
+    const res = await this.request<{ name: string }>({ op: 'create', cwd, cols, rows, workspaceId })
     return { name: res.name }
   }
 
-  async listTerminals(): Promise<PtyTerminalInfo[]> {
-    const res = await this.request<{ terminals: PtyTerminalInfo[] }>({ op: 'list' })
+  /** 传 workspaceId 只返回该工作区终端;不传则返回所有工作区终端(对账/汇总用)。 */
+  async listTerminals(workspaceId?: string): Promise<PtyTerminalInfo[]> {
+    const res = await this.request<{ terminals: PtyTerminalInfo[] }>({ op: 'list', workspaceId })
     return res.terminals ?? []
   }
 
   /** 订阅终端实时输出,并原子返回该终端已缓存的原始 ANSI 历史快照。 */
-  async attach(name: string): Promise<Buffer> {
-    const res = await this.request<{ snapshot: string }>({ op: 'attach', name })
+  async attach(name: string, workspaceId?: string): Promise<Buffer> {
+    const res = await this.request<{ snapshot: string }>({ op: 'attach', name, workspaceId })
     return Buffer.from(res.snapshot ?? '', 'base64')
   }
 
-  async detach(name: string): Promise<void> {
-    await this.request({ op: 'detach', name })
+  async detach(name: string, workspaceId?: string): Promise<void> {
+    await this.request({ op: 'detach', name, workspaceId })
   }
 
-  async write(name: string, data: string | Uint8Array): Promise<void> {
+  async write(name: string, data: string | Uint8Array, workspaceId?: string): Promise<void> {
     const b64 = typeof data === 'string' ? Buffer.from(data, 'utf8').toString('base64') : Buffer.from(data).toString('base64')
-    await this.request({ op: 'stdin', name, data: b64 })
+    await this.request({ op: 'stdin', name, data: b64, workspaceId })
   }
 
-  async resize(name: string, cols: number, rows: number): Promise<void> {
-    await this.request({ op: 'resize', name, cols, rows })
+  async resize(name: string, cols: number, rows: number, workspaceId?: string): Promise<void> {
+    await this.request({ op: 'resize', name, cols, rows, workspaceId })
   }
 
-  async snapshot(name: string): Promise<Buffer> {
-    const res = await this.request<{ snapshot: string }>({ op: 'snapshot', name })
+  async snapshot(name: string, workspaceId?: string): Promise<Buffer> {
+    const res = await this.request<{ snapshot: string }>({ op: 'snapshot', name, workspaceId })
     return Buffer.from(res.snapshot ?? '', 'base64')
   }
 
-  async deleteTerminal(name: string): Promise<void> {
-    await this.request({ op: 'kill', name })
+  async deleteTerminal(name: string, workspaceId?: string): Promise<void> {
+    await this.request({ op: 'kill', name, workspaceId })
+  }
+
+  async killWorkspace(workspaceId: string): Promise<void> {
+    await this.request({ op: 'killWorkspace', workspaceId })
   }
 
   /** 彻底停止 pty-host(杀掉全部终端进程并退出)。用于控制台 [x] 停止。 */
