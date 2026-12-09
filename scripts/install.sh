@@ -3,10 +3,9 @@
 #   curl -fsSL http://<中继>:8606/install.sh | sh
 # 中继地址由中继 serve 本脚本时注入 __RELAY_URL__ 占位符,用户无需填。
 #
-# 三层:
-#   ① 探测平台 → 下对应二进制 → 装(本脚本)
-#   ② ce 首跑时自探 jupyter server list(在 ce 里,不在此)
-#   ③ 缺 Jupyter 则引导(在 ce 里)
+# 两步:
+#   ① 探测平台 → 下对应单文件二进制 → 装(本脚本)
+#   ② 启动 ce(内置本地文件树 + 独立 pty-host 终端宿主,零 Python/Jupyter 依赖)
 #
 # 防呆(对齐 install.ps1):
 #   A. ce 已在跑 → 复用其连接码,不起新进程(唯一 ce,免端口冲突/重复配对)
@@ -40,21 +39,6 @@ detect_platform() {
 PLATFORM=$(detect_platform) || exit 1
 URL="${DOWNLOAD_BASE}/dl/${BINARY_NAME}-${PLATFORM}"
 echo "[install] 平台 ${PLATFORM} → ${URL}"
-
-# 检测 python3（软引导）
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "[install] 未检测到 python3,请先安装:" >&2
-  if command -v apt-get >/dev/null 2>&1; then
-    echo "  sudo apt install python3 python3-pip" >&2
-  elif command -v dnf >/dev/null 2>&1; then
-    echo "  sudo dnf install python3 python3-pip" >&2
-  elif command -v brew >/dev/null 2>&1; then
-    echo "  brew install python" >&2
-  else
-    echo "  macOS:装 Homebrew 后 brew install python;Linux:用系统包管理器装 python3+pip" >&2
-  fi
-  exit 1
-fi
 
 # 防呆 A:ce 已在跑 → 复用其连接码,不起新进程(唯一 ce)
 RUNNING=$(pgrep -x "$BINARY_NAME" 2>/dev/null | head -1 || true)

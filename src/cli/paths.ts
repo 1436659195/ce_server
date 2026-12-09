@@ -1,15 +1,23 @@
 /**
- * Jupyter 工作目录(root_dir)的解析与比较 —— 「期望目录」体系。
+ * 工作目录(root)的解析与比较 —— 「期望目录」体系。
  *
- * 用户可用 --workdir=<目录>(CLI,优先)或 ~/.ce/config.json 的 workdir 字段选择 Jupyter 启动
- * 目录;都不给 → 宿主机根(Linux/Mac '/',Windows 当前盘根 = parse(cwd).root)。
- *
- * root 是 agent cwd base + 上传边界(PROD-PATH-FIXES.md W1),任何目录比较都必须归一化,
- * 不能裸 ===:Windows 上 jupyter server list 报的 root 与自算路径在大小写/分隔符/尾斜杠上
- * 都可能不同(main.ts 曾因此复用失效、反复起多个 Jupyter)。
+ * 用户可用 --workdir=<目录>(CLI,优先)或 ~/.ce/config.json 的 workdir 字段选择工作目录;
+ * 都不给 → 宿主机根(Linux/Mac '/',Windows 优先 config.root 选盘根,回退 parse(cwd).root)。
  */
-import { statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { resolve, parse as parsePath, win32, posix } from 'node:path'
+
+/** 解析默认工作根目录:config.root(如 Windows 选盘写入)存在则用之,不存在 warn 后回退 cwd 盘根。 */
+export function resolveOsRoot(
+  configured: string | undefined,
+  cwdRoot: string,
+  exists: (p: string) => boolean = existsSync,
+): string {
+  if (!configured) return cwdRoot
+  if (exists(configured)) return configured
+  console.warn(`[ce] 配置的根 ${configured} 不存在(盘被移除/未挂载?),本次回退 ${cwdRoot}`)
+  return cwdRoot
+}
 
 /** 归一化到平台绝对路径;win32 再 lowercase(大小写不敏感文件系统)。 */
 function norm(p: string, platform: NodeJS.Platform): string {

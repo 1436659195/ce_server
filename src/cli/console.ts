@@ -19,7 +19,8 @@ import { saveWorkdir } from './config'
 
 interface PairedPhone { id: string; name: string; pairedAt: number }
 interface State {
-  running: boolean; pid: number; version: string; relay: string; jupyter: string
+  running: boolean; pid: number; version: string; relay: string; workdir: string
+  ptyHost?: { ok: boolean; pid?: number; terminalCount?: number }
   pairingMode: string; pin: string; phones: { id: string; name: string }[]; paired: PairedPhone[]
   wsConnected: boolean
   connectionCode: string | null
@@ -153,15 +154,11 @@ export async function runConsole(): Promise<void> {
     console.log('daemon 未运行,启动中...')
     startDaemon()
   } else if (!d.port) {
-    console.log('daemon 启动中(首次正在准备 Jupyter,约 1-2 分钟)...')
+    console.log('daemon 启动中...')
   }
-  // 等就绪(port 出现),最长 ~3 分钟(首次 pip install jupyterlab)。daemon 进程消失 = 真失败。
-  // 老逻辑只等 12s 就报失败 → 首次装 Jupyter 时必然误报 + 重复 spawn 多个 daemon。
-  // 等待中发现 daemon 卡死在启动态(starting 超 STALE_STARTING_MS,如卡在没人能答的安装询问上)
-  // → 杀掉重启并重给等待预算,不再无限打点(Kylin 真机:卡 22 天,每次 ce 干等后仍不恢复)。
-  // daemon.json 要等 spawn 的进程真正 boot 后才写上,连续 3s 读不到才算「进程已退出」防误判。
+  // 等就绪(port 出现),最长 30 秒。daemon 进程消失 = 真失败。
   let missing = 0
-  for (let i = 0; i < 180; i++) {
+  for (let i = 0; i < 30; i++) {
     if (d?.port) break
     await sleep(1000)
     d = procInfo()
@@ -183,7 +180,7 @@ export async function runConsole(): Promise<void> {
   }
   process.stdout.write('\n')
   if (!d?.port) {
-    console.error(C.red + 'daemon 启动超时(首次装 Jupyter 较慢)。可先跑 ce --daemon 看进度,起来后再 ce' + C.reset)
+    console.error(C.red + 'daemon 启动超时。可先跑 ce --daemon 看报错,或查看 ~/.ce/ce.log' + C.reset)
     process.exit(1)
   }
   await menu(d)
@@ -196,11 +193,15 @@ async function menu(d: DaemonInfo): Promise<void> {
     catch { console.log('\n' + C.yellow + 'daemon 已断开(停止/重启中)。' + C.reset); return }
     const dot = st.wsConnected ? C.green + '●' : C.yellow + '●'
     const pinPart = st.pairingMode === 'pin' ? `  PIN ${C.bold}${C.yellow}${st.pin}${C.reset}` : ''
+    const ptyLabel = st.ptyHost?.ok
+      ? `${C.green}✓${C.reset} PID ${st.ptyHost.pid} (${st.ptyHost.terminalCount ?? 0} 终端)`
+      : `${C.yellow}未连接${C.reset}`
     const panel = box([
       `${C.bold}ce ${st.version}${C.reset}  ${dot} ${st.wsConnected ? '已连中继' : '未连中继'}${C.reset}`,
       `PID ${st.pid}   手机在线 ${C.green}${st.phones.length}${C.reset}   已配对 ${st.paired.length}`,
       `中继 ${C.cyan}${st.relay}${C.reset}`,
-      `Jupyter ${C.cyan}${st.jupyter}${C.reset}  模式 ${st.pairingMode}${pinPart}`,
+      `目录 ${C.cyan}${st.workdir}${C.reset}  PTY ${ptyLabel}`,
+      `模式 ${st.pairingMode}${pinPart}`,
     ])
     const help = `${C.dim}[s]启 [x]停 [r]重启 [u]更新 [c]二维码 [p]改PIN [w]白名单 [o]工坊 [l]日志 [d]体检 [q]退出${C.reset}`
     process.stdout.write(clr + panel + '\n' + help + '\n> ')
@@ -306,11 +307,20 @@ async function showLogs(d: DaemonInfo): Promise<void> {
 }
 
 async function doctor(d: DaemonInfo): Promise<void> {
-  const r = await api<{ relay: { url: string; connected: boolean }; jupyter: { url: string } | null; claude: string | null }>(d, '/control/doctor')
+  const r = await api<{
+    relay: { url: string; connected: boolean }
+    workdir: string
+    ptyHost: { ok: boolean; pid?: number; platform?: string; terminalCount?: number }
+    claude: string | null
+  }>(d, '/control/doctor')
+  const ptyText = r.ptyHost?.ok
+    ? `${C.green}✓ 运行中${C.reset}  PID ${r.ptyHost.pid} (${r.ptyHost.platform ?? ''}, ${r.ptyHost.terminalCount ?? 0} 终端)`
+    : `${C.red}✗ 未连接${C.reset}`
   const lines = [
-    `中继    ${r.relay.connected ? C.green + '✓ 已连' : C.red + '✗ 未连'}${C.reset}  ${r.relay.url}`,
-    `Jupyter ${r.jupyter ? C.green + '✓ ' + r.jupyter.url : C.red + '✗ 未检测到'}${C.reset}`,
-    `claude  ${r.claude ? C.green + '✓ ' + r.claude + C.reset : C.red + '✗ 未检测到(管家/CC 对话不可用)' + C.reset}`,
+    `中继     ${r.relay.connected ? C.green + '✓ 已连' : C.red + '✗ 未连'}${C.reset}  ${r.relay.url}`,
+    `工作目录 ${C.cyan}${r.workdir}${C.reset}`,
+    `PTY 宿主 ${ptyText}`,
+    `claude   ${r.claude ? C.green + '✓ ' + r.claude + C.reset : C.red + '✗ 未检测到(管家/CC 对话不可用)' + C.reset}`,
   ]
   console.log(clr + box(lines) + '\n(按任意键返回)')
   await readKey()

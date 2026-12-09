@@ -32,18 +32,17 @@ irm https://ce.coding-everywhere.xyz/install.ps1 | iex
 
 ## 启动后
 
-CE 自动完成:
-- **探测 Jupyter**:找到就用;没找到则引导 `pip install jupyterlab`
-- **缺 Python 3**:提示安装命令后退出(装完重跑一行命令)
+CE 自动完成(零 Python / Jupyter 依赖):
+- **初始化本地文件树**:以 `--workdir` / `~/.ce/config.json` 指定目录(缺省系统根)为工作根
+- **拉起独立 `pty-host`**:常驻托管原生 PTY 终端与 512KB 原始 ANSI 环形缓冲(关 App 重开或重启/更新 CE 均可保留终端记录;控制台 `[x]` 停止时一并关闭全部终端)
 - **连中继 → 打印二维码 + 连接码**
 
 终端会出现一个二维码和一串连接码。**用手机 App 扫码**(或手动粘码)即完成配对,之后就能在手机上远程终端 / 文件 / CC。
 
 ## 前置要求
 
-- **Python 3**(必须,Jupyter 依赖)—— 没有则 CE 会给安装提示
-- **JupyterLab**(CE 自动引导装)
-- 联网
+- 联网(出站 443 / WSS)
+- 无需 Python 或 JupyterLab(仅使用管家 / CC / 数字人时需本机已登录对应 CLI)
 
 ## 支持平台
 
@@ -73,11 +72,8 @@ systemctl --user disable --now ce.service
 **Q: 重装后二维码没出来?**
 CE 已在跑时,安装器会复用原 CE 的连接码(不重启)。看原 CE 窗口的二维码,或 `cat ~/.ce/connection-code.json`。
 
-**Q: 提示「未检测到 Python」?**
-先装 Python 3,然后**重开终端**,再跑一次安装命令:
-- Linux:`sudo apt install python3 python3-pip`(或 dnf)
-- macOS:`brew install python`
-- Windows:`winget install Python.Python.3.12`
+**Q: 选盘(Windows)是怎么生效的?**
+Windows 安装器会把盘符写入 `~/.ce/config.json` 的 `root`,作为文件树浏览根目录。重跑安装命令可重新选盘。
 
 **Q: 中继地址从哪来?**
 问服务运营者 / 部署管理员。中继在 serve 安装脚本时已把地址注入,你通常拿到的是一条可直接执行的完整命令。

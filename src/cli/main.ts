@@ -1,30 +1,27 @@
 import { createMemoryEmbedding } from './bot-runtime/memory-retrieval'
 /**
  * ce —— 跑在被控机的 CLI。编排:
- *   探测/起本地 Jupyter → 连中继(带持久 cid)注册会话 → 生成密钥+二维码 → 配对握手 → 桥接
+ *   连接/拉起本地独立 pty-host + 初始化本地文件树 → 连中继(带持久 cid)注册会话 → 生成密钥+二维码 → 配对握手 → 桥接
  *
  * 持久化:ce 身份(cid + 密钥对)存 ~/.ce/identity.json,中继按 cid 复用 sid/token。
  *   → ce/中继重启后,手机存的配对码(cliPub + sid)仍有效、不必重扫;ce 断线自动重连中继
- *   (指数退避),本地 terminado 终端跨重连不丢。
+ *   (指数退避),独立 pty-host 托管的原生 PTY 终端与 ANSI 历史缓冲跨重启/更新不丢。
  *
- * 用法:ce --relay=ws://relay.yourserver[:port] [--jupyter=url --jupyter-token=t] [--workdir=目录]
- *       (不传 --jupyter 则先探测、再启动;--workdir 选 Jupyter 启动目录,缺省宿主机根)
- *
- * ⚠️ 整合胶水,无单测;手测见 P3-5 清单(需真实中继 + Jupyter)。
+ * 用法:ce --relay=ws://relay.yourserver[:port] [--workdir=目录]
  */
 import WebSocket, { type RawData } from 'ws'
 import { Heartbeat } from './heartbeat'
 import { hostname, homedir } from 'node:os'
 import { writeFileSync, mkdirSync, unlinkSync, readFileSync, readdirSync, chmodSync, renameSync, appendFileSync } from 'node:fs'
-import { join, resolve, parse as parsePath } from 'node:path'
+import { join, parse as parsePath } from 'node:path'
 import { randomBytes, createHash } from 'node:crypto'
 import { sharedSecret, seal, open } from '../shared/crypto'
 import { encodeFrame, decodeFrame, FrameType, type Frame } from '../shared/frame'
-import { detectServers, isAlive, toLoopback, resolveOsRoot } from './jupyter-detect'
-import { launchJupyter } from './jupyter-launch'
-import { deleteJupyterTerminal, makeJupyterClient, handleRpc, listTerminalsRetry, toRemoteTerminals, type RpcRequest, type RpcResponse } from './bridge'
+import { handleRpc, listTerminalsRetry, toRemoteTerminals, type HostBackend, type RpcRequest, type RpcResponse } from './bridge'
+import { createLocalFileBackend, resolveInRoot } from './local-files'
+import { PtyHostClient } from './pty-client'
+import { runPtyHostCli } from './pty-host'
 import { runPreflight, type PreflightItem } from './preflight'
-import { KernelManager } from './kernels'
 import { UploadSessions } from './uploads'
 import { ButlerManager } from './butler'
 import { AgentRunner } from './agent-runner'
@@ -44,11 +41,8 @@ import { loadAuthorized, loadPaired, addAuthorized, removeAuthorized, authorize,
 import { spawn, execFile } from 'node:child_process'
 import { createServer } from 'node:net'
 import { promisify } from 'node:util'
-import { createInterface } from 'node:readline'
 import { loadConfig, saveWorkdir } from './config'
-import { sameDir, resolveWorkdir } from './paths'
-import { ensureJupyter, promptUnanswerable, type JupyterInstallDeps } from './jupyter-install'
-import { resolvePythonBin } from './python'
+import { resolveOsRoot, resolveWorkdir } from './paths'
 import { runConsole } from './console'
 import { installWorkshop, defaultWorkshopRoot, resolveWorkshopDir } from './workshop'
 import { ChatHub } from './chat'
@@ -101,270 +95,6 @@ function randomPin(): string {
 }
 
 const pExecFile = promisify(execFile)
-
-/** stdin 问 y/n。 */
-async function askYesNo(msg: string): Promise<boolean> {
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
-  try {
-    const a = await new Promise<string>((resolve) => {
-      // EOF/流关闭必须能退场:readline 的 question 回调在 EOF 的 stdin 上永不来,await 会挂死
-      // (Kylin 真机事故:daemon 卡在无人能答的安装询问上 22 天)。EOF 按「否」处理。
-      // 主防线是 promptUnanswerable(非 TTY 根本不进这里),此处是 TTY 中途消失的次级防线。
-      const cleanup = () => { process.stdin.off('end', onEnd); process.stdin.off('close', onEnd); rl.close() }
-      const done = (v: string) => { cleanup(); resolve(v) }
-      const onEnd = () => done('')
-      process.stdin.once('end', onEnd)
-      process.stdin.once('close', onEnd)
-      rl.question(`${msg} [y/N] `, done)
-    })
-    return /^[yY]/.test(a.trim())
-  } finally {
-    rl.close()
-  }
-}
-
-/** 限时 y/n:超时按「否」。daemon 的任何等待必须有界 —— 装询问曾挂死 daemon 22 天
- *  (Kylin 真机,nohup/继承终端 stdin 的 daemon 没人作答 → 永久卡 starting)。
- *  限时窗口只给「真人在场敲一个 y」的裕量(终端前台 ce --daemon 调试),超时即确定性退出。 */
-async function askYesNoBounded(msg: string, ms: number): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => {
-      console.error(`[ce] ${Math.round(ms / 1000)} 秒未作答,按「否」处理(daemon 的等待必须有界,防挂死)`)
-      resolve(false)
-    }, ms)
-  })
-  try {
-    return await Promise.race([askYesNo(msg), timeout])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
-/** ensureJupyter 的真实副作用实现:spawn <python 解释器>/pip、stdin y/n。
- *  pythonBin 由调用方注入(resolvePythonBin 统一解析;生产红线 C1:不写死 'python' ——
- *  标准发行版只有 python3,写死会让前置检查探 python3 通过、下游全 127)。 */
-function realJupyterDeps(pythonBin: string): JupyterInstallDeps {
-  return {
-    // 走 `<python> -m pip show jupyterlab`(而非 `jupyter --version`):Bun --compile 的 Windows 二进制
-    // spawn 不了 jupyter.exe,但 spawn python.exe 正常(见 launchJupyter 注释)。pip show 退码 0=已装。
-    hasJupyter: async () => {
-      try {
-        await pExecFile(pythonBin, ['-m', 'pip', 'show', 'jupyterlab'], { shell: true, windowsHide: true })
-        return true
-      } catch {
-        return false
-      }
-    },
-    prompt: (msg) => {
-      // 无人能答就不问:stdin 非 TTY(控制台 spawn 的 daemon、`< /dev/null`、systemd)→ 按「否」
-      // + 可行动指引,让 resolveJupyter 走 cancelled → 明确报错退出(进程死 → 控制台能看到失败并指路),
-      // 绝不阻塞等待(readline 在 EOF 流上回调永不来 → 挂死,Kylin 真机卡 22 天的根因)。
-      if (promptUnanswerable(process.stdin.isTTY)) {
-        console.error(`[ce] ${msg} —— 当前无终端可作答(stdin 非 TTY),按「否」跳过。`)
-        console.error('[ce] 请在被控机终端前台跑 ce --daemon 完成交互安装(会询问是否装,限时作答),')
-        console.error('[ce] 或直接手动安装:pip install jupyterlab -i https://pypi.tuna.tsinghua.edu.cn/simple')
-        return Promise.resolve(false)
-      }
-      // 有 TTY 但 --daemon(nohup 继承终端 stdin / 手动前台调试):限时作答 —— daemon 的等待必须有界。
-      // 60s 超时按「否」→ cancelled → 报错退出,不再有「活着但永远 starting」的僵尸。
-      if (process.argv.includes('--daemon')) return askYesNoBounded(msg, 60000)
-      return askYesNo(msg)
-    },
-    install: async () => {
-      console.log('[ce] pip install jupyterlab(清华源,约 1-2 分钟,请等待)...')
-      await new Promise<void>((resolve, reject) => {
-        // `<python> -m pip`(而非裸 `pip`):解释器已经 resolvePythonBin 实测过(ensurePythonOrExit 同源解析),更稳。
-        // -i 清华 PyPI 源加速(默认源国内慢);--trusted-host 防 SSL 拦截(公司代理/旧证书)
-        const p = spawn(
-          pythonBin,
-          ['-m', 'pip', 'install', 'jupyterlab', '-i', 'https://pypi.tuna.tsinghua.edu.cn/simple', '--trusted-host', 'pypi.tuna.tsinghua.edu.cn'],
-          { shell: true, stdio: 'inherit', windowsHide: true }
-        )
-        p.on('close', (c) => (c === 0 ? resolve() : reject(new Error(`pip 退出码 ${c}`))))
-        p.on('error', reject)
-      })
-    },
-  }
-}
-
-/** 命令是否存在于 PATH(linux 用 sh 内建 command -v;仅非 win32 分支调用)。 */
-async function commandExists(name: string): Promise<boolean> {
-  try {
-    await pExecFile('sh', ['-c', `command -v ${name} >/dev/null 2>&1`])
-    return true
-  } catch {
-    return false
-  }
-}
-
-/**
- * 自装 Jupyter(=要走 pip)前先确保本机有 Python:没有就按平台给安装指引 + 让用户
- * 【重开终端】重跑一行安装器,然后退出。务必在 `pip install jupyterlab` 之前拦下——
- * 否则会拖到 pip 才报错,用户只看到“pip 退出码 1”,不知道根因是没装 Python。
- * 解析复用 resolvePythonBin(与探测/启动同一套:win32=python,否则实测先 python3 再 python,
- * 支持 --python=/CE_PYTHON 覆盖)—— 保证「前置检查过的解释器」=「后面真用的解释器」。
- * 返回解析出的解释器(供 realJupyterDeps / launchJupyter 注入);没有则已 exit(1)。
- */
-async function ensurePythonOrExit(relayUrl: string): Promise<string> {
-  // 与 detect/launch/deps 同一解析(覆盖参数/环境变量/两层实测;生产红线 C1:旧版这里探
-  // python3、下游全用 'python',前置检查形同虚设)—— 保证「前置检查过的解释器」=「后面真用的」
-  const isWin = process.platform === 'win32'
-  const bin = await resolvePythonBin()
-  if (bin) return bin
-
-  const httpBase = relayUrl.replace(/^ws/, 'http')
-  console.error('[ce] 未检测到 Python。Coding Everywhere 需要 Python 才能运行 Jupyter。')
-  if (isWin) {
-    console.error('[ce] 请先安装(任选其一):')
-    console.error('     winget install Python.Python.3.12')
-    console.error('     或到 https://www.python.org/downloads/ 下载(安装时勾选 “Add to PATH”)')
-    console.error('[ce] 安装完成后,请【重新打开】PowerShell,重新执行一行安装命令:')
-    console.error(`     irm ${httpBase}/install.ps1 | iex`)
-  } else {
-    const isMac = process.platform === 'darwin'
-    const hasBrew = await commandExists('brew')
-    const hasApt = await commandExists('apt-get')
-    const hasDnf = await commandExists('dnf')
-    console.error('[ce] 请先安装:')
-    if (hasBrew) console.error('     brew install python')
-    else if (hasApt) console.error('     sudo apt install python3 python3-pip')
-    else if (hasDnf) console.error('     sudo dnf install python3 python3-pip')
-    else if (isMac) console.error('     请先装 Homebrew(brew.sh)后 brew install python')
-    else console.error('     请用系统包管理器安装 python3 和 pip')
-    console.error('[ce] 安装完成后,请【重新打开】终端,重新执行一行安装命令:')
-    console.error(`     curl -fsSL ${httpBase}/install.sh | sh`)
-  }
-  process.exit(1)
-}
-
-/** 取 url 的 port(无/非法 → '')。用于在同机多 jupyter 里按 port 匹配。 */
-function portOf(url: string): string {
-  try {
-    return new URL(url).port
-  } catch {
-    return ''
-  }
-}
-
-/** 从本机 jupyter 探测结果挑 root_dir(OS 路径)。Jupyter Contents API 不暴露 root_dir,
- *  只有 `jupyter server list` 输出的 `:: /path` 才是 OS 路径 → 必须靠 detectServers。
- *  只认按 port 精确匹配(同机多 jupyter 时猜第一个会把 root 安错);对不上 → null,由调用方显式处理。
- *  ★ 绝不兜底 process.cwd()(W1):root 是 agent cwd base 与上传边界,猜错 = 对话树与上传树分叉。 */
-function pickRoot(servers: { url: string; root: string }[], url: string): string | null {
-  const port = portOf(url)
-  if (!port) return null
-  return servers.find((s) => portOf(s.url) === port)?.root ?? null
-}
-
-/** 解析 Jupyter:显式 > 探测(只复用 root 在期望工作目录的)> 引导装 > 启动。
- *  ce 的 jupyter 服务【期望工作目录】desiredRoot(main 解析:--workdir > config.json workdir >
- *  config.root(install.ps1 选盘,盘没了回退)> cwd 盘根;手机文件栏从该目录起浏览)。
- *  探测到的 jupyter 若 root 与期望一致 → 复用;否则(无 / root 不一致,如用户自己在别的目录开的、
- *  或刚换了 --workdir/选盘)→ 自启期望目录的。
- *  返回 root(jupyter root_dir OS 路径,CC 对话 cwd 的 base)。 */
-async function resolveJupyter(
-  relayUrl: string,
-  desiredRoot: string
-): Promise<{ baseUrl: string; token: string; root: string; stop?: () => void }> {
-  const explicitUrl = arg('jupyter')
-  const explicitToken = arg('jupyter-token')
-  if (explicitUrl && explicitToken) {
-    // 显式 url/token 最优先(用户明确指定外部 jupyter)。root 必须可确知(Contents API 不暴露 root_dir):
-    // ① 同给 --workdir → 直接用(resolve 绝对化,容相对路径);② 本机探测按 port 精确对上 → 用它;③ 否则 exit(1)。
-    // ★ 绝不静默兜底 ce 启动目录(W1):root 是 agent cwd base + 上传边界,猜错 = 对话树与上传树分叉。
-    const workdir = arg('workdir')
-    if (workdir) return { baseUrl: toLoopback(explicitUrl), token: explicitToken, root: resolve(workdir) }
-    const existing = await detectServers()
-    const root = pickRoot(existing, explicitUrl)
-    if (root === null) {
-      console.error(`[ce] --jupyter(${explicitUrl})的 root_dir 无法确定。本机探测候选:${existing.map((s) => `${s.url} → ${s.root}`).join('; ') || '(空)'}`)
-      console.error('[ce] 显式指定外部 Jupyter 时请同给 --workdir=<该 Jupyter 的 root_dir>,或改用本机在跑的 Jupyter 端口')
-      process.exit(1)
-    }
-    return { baseUrl: toLoopback(explicitUrl), token: explicitToken, root }
-  }
-  // 排障可见性:期望工作目录一行看穿(--workdir/选盘是否生效;配置盘没了时 resolveOsRoot 另有 warn)
-  console.log(`[ce] 文件根(Jupyter root_dir):${desiredRoot}`)
-  // 优先复用上次自启的 Jupyter(daemon 重启不起新的 → 终端会话/终端名不丢,手机不会因换 Jupyter 而 404)。
-  // 比 detectServers 的 jupyter list 解析可靠(Windows 路径格式/大小写坑,正是之前没复用、反复起多个的根因)。
-  // root 必须与期望工作目录一致(sameDir 归一化比较,治 Windows 大小写/分隔符/尾斜杠差异):换了 --workdir
-  // 绝不能复用旧目录的 Jupyter —— root 是 agent cwd base + 上传边界,复用错目录 = 对话树与上传树分叉(W1)。
-  try {
-    const saved = JSON.parse(readFileSync(join(homedir(), '.ce', 'jupyter.json'), 'utf8')) as { url: string; token: string; root?: string }
-    // 复用须 root 与期望工作目录一致(sameDir 归一化,治 Windows 大小写/分隔符/尾斜杠):换了
-    // --workdir 或选盘后,旧 root 的活 Jupyter 不能把新选择挡住。saved.root 缺失(古老/手改文件)
-    // 同判不一致 —— root 是 CC 对话 cwd base + 上传边界,不可信就不复用(红线 W1 同源)。
-    if (saved.url && saved.token && (await isAlive(saved.url, saved.token))) {
-      if (saved.root && sameDir(saved.root, desiredRoot)) {
-        console.log(`[ce] 复用上次 Jupyter:${saved.url}(root ${saved.root})`)
-        return { baseUrl: toLoopback(saved.url), token: saved.token, root: saved.root }
-      }
-      console.log(`[ce] 上次 Jupyter root 是 ${saved.root ?? '(未记录)'},与当前工作目录(${desiredRoot})不符(换了 --workdir/选盘?),不复用`)
-    }
-  } catch {
-    /* 无 jupyter.json 或验活失败 → 落到探测/自启 */
-  }
-  const existing = await detectServers()
-  // 只复用 root 与期望工作目录一致的现成 jupyter;sameDir 归一比较防 Windows 大小写/尾斜杠
-  const reuse = existing.find((s) => sameDir(s.root, desiredRoot))
-  if (reuse && (await isAlive(reuse.url, reuse.token))) {
-    // 验 token 有效才复用:有的旧 Jupyter runtime stale / jupyter list 没带 token → detectServers 拿到空 token,
-    // 盲信复用会让后续所有 API 403。验不过(token 空/失效)就落自启,起一个 token 干净的新 Jupyter。
-    console.log(`[ce] 复用工作区 Jupyter:${reuse.url}(root ${reuse.root})`)
-    return { baseUrl: toLoopback(reuse.url), token: reuse.token, root: reuse.root }
-  }
-  if (reuse) console.log(`[ce] 探到的 Jupyter ${reuse.url} token 验证失败(旧实例/runtime stale),改为自启`)
-  console.log(`[ce] 未发现工作区 Jupyter(root ${desiredRoot}),自启...`)
-  // 自装 Jupyter 前先拦 Python:没 Python 就给指引 + 退出,绝不拖到 pip 报错。
-  // 返回的 pyBin 注入后续 deps/launch(同一套解析,前置检查过的 = 真用的)。
-  const pyBin = await ensurePythonOrExit(relayUrl)
-  const r = await ensureJupyter(realJupyterDeps(pyBin))
-  if (r === 'cancelled') {
-    console.error('[ce] 未安装 Jupyter,无法继续。手动装:pip install jupyterlab -i https://pypi.tuna.tsinghua.edu.cn/simple')
-    process.exit(1)
-  }
-  if (r === 'failed') {
-    console.error('[ce] 安装 Jupyter 失败。请手动 pip install jupyterlab -i https://pypi.tuna.tsinghua.edu.cn/simple 后重试')
-    process.exit(1)
-  }
-  console.log('[ce] 启动 Jupyter...')
-  // onLog:把 Jupyter 的 stdout/stderr 持续接走写 ~/.ce/ce.log —— 既 drain pipe(防 Jupyter 被自己日志噎死),
-  // 又让控制台 [l] 能看到 Jupyter 输出供排障。
-  const { server, stop } = await launchJupyter(desiredRoot, 30000, (chunk) => {
-    try {
-      const p = join(homedir(), '.ce', 'ce.log')
-      rotateLogIfBig(p) // 写前轮转,防 Jupyter 访问日志撑爆磁盘
-      appendFileSync(p, chunk)
-    } catch {
-      /* 写失败忽略 */
-    }
-  }, pyBin)
-  console.log(`[ce] 已启动 Jupyter:${server.url}`)
-  const live = await detectServers() // 启动后再探一次:拿 Jupyter 自己视角的 root_dir(路径规范化)
-  const detectedRoot = pickRoot(live, server.url)
-  let root: string
-  if (detectedRoot !== null) {
-    root = detectedRoot
-    // 记忆自启的 Jupyter:daemon 重启时 resolveJupyter 开头读它 + 验活复用,不再起新的(终端会话不丢)。
-    // 生产红线 W1:只有 port 对上的可靠 root 才落盘;落盘即固化 127.0.0.1(不落 localhost)——
-    // isAlive 验活与下次复用全走 v4,消灭 Mac 双栈歧义(配对瞬间 404 竞态入口)。
-    try {
-      writeFileSync(join(homedir(), '.ce', 'jupyter.json'), JSON.stringify({ url: toLoopback(server.url), token: server.token, root }))
-    } catch {
-      /* 写失败 → 下次可能再起一个,不致命 */
-    }
-  } else {
-    // 探测没按 port 对上(候选空/对不上)→ root 用启动时传给 Jupyter 的目录(server.root =
-    // 期望工作目录 desiredRoot(--workdir/config.workdir 覆盖,否则选盘根/cwd 盘根)——
-    // by construction 正确,不是猜的)。★ 该 root 不写入
-    // jupyter.json(W1):兜底值固化后,后续复用会把对话树与上传树架在未验证的 root 上;
-    // 宁可下次重启重探,也不错存。
-    root = server.root
-    console.warn(`[ce] 启动后探测未按 port 对上 ${server.url}(候选:${live.map((s) => s.url).join('; ') || '空'}),root 用启动目录 ${server.root},且不写入 jupyter.json(防未验证 root 固化)`)
-  }
-  return { baseUrl: toLoopback(server.url), token: server.token, root, stop }
-}
 
 /** 排障日志追加(~/.ce/ce.log,超限轮转)。写失败不致命。 */
 function appendCeLog(text: string): void {
@@ -467,7 +197,7 @@ function writeCcSettings(port: number): void {
 async function main(): Promise<void> {
   const relayUrl = arg('relay') ?? loadConfig().relay
   if (!relayUrl) {
-    console.error('用法:ce --relay=ws://relay.yourserver[:port] [--jupyter=url --jupyter-token=t] [--workdir=目录]')
+    console.error('用法:ce --relay=ws://relay.yourserver[:port] [--workdir=目录]')
     console.error('（或先运行一行安装器: curl -fsSL http://<relay>/install.sh | sh）')
     console.error('（Windows: irm http://<relay>/install.ps1 | iex）')
     process.exit(1)
@@ -519,16 +249,18 @@ async function main(): Promise<void> {
     /* 写失败不阻塞启动 */
   }
 
-  const { baseUrl, token, root, stop } = await resolveJupyter(relayUrl, desiredRoot)
-  if (stop) {
-    // daemon 退出(含崩溃 uncaughtException / process.exit)必杀自启的 Jupyter + 清 daemon.json:
-    // 原 only SIGINT 调 stop → 崩溃退出留 Jupyter 孤儿(占端口/内存,越攒越多)。
-    const killJupyter = () => { try { stop() } catch { /* 已死 */ } }
-    process.on('SIGINT', killJupyter)
-    process.on('exit', () => {
-      killJupyter() // exit 兜底覆盖所有退出路径
-      try { unlinkSync(join(homedir(), '.ce', 'daemon.json')) } catch { /* 清 starting 残留/就绪态 */ }
-    })
+  const root = desiredRoot
+  console.log(`[ce] 工作目录:${root}`)
+  const localFiles = createLocalFileBackend(root)
+  const ptyClient = new PtyHostClient()
+  await ptyClient.ensureConnected()
+  const ptyHealth = await ptyClient.health()
+  console.log(`[ce] PTY 宿主已连接 pid=${ptyHealth.pid ?? '?'} 现役终端=${ptyHealth.terminalCount ?? 0}`)
+
+  const hostBackend: HostBackend = {
+    ...localFiles,
+    createTerminal: async (cwd) => ptyClient.createTerminal(resolveInRoot(root, cwd)),
+    listTerminals: () => ptyClient.listTerminals(),
   }
 
   // --insecure:容忍自签证书(bun 下 ws 的 rejectUnauthorized 不生效,改设环境变量)
@@ -542,14 +274,8 @@ async function main(): Promise<void> {
   const cliPubB64 = b64(identity.publicKey)
   const cid = identity.cid
 
-  // 群聊枢纽(agent-group S1 底座):本机 agent 注册表 + 群钥 + GroupFrame 收发。
-  // sendEnvelope 直出明文信封(正文群钥密文,relay 只见信封);ws 未连时 sendFrame 静默丢弃,
-  // 群操作靠 10s 超时报错(见 chat.ts)。信任边缘在 daemon:`ce chat` CLI 只走本地 HTTP。
-
-  const jupyter = makeJupyterClient(baseUrl, token, root)
   // 大文件分段上传会话(root 内直接 node:fs 落盘;见 uploads.ts 头注)
   const uploads = new UploadSessions(root)
-  const wsBase = baseUrl.replace(/^http/, 'ws')
 
   let ws: WebSocket | null = null
   // 多手机共连:每台手机一条独立 E2E 通道(phoneId → 派生 sharedKey + 显示名)。
@@ -580,9 +306,11 @@ async function main(): Promise<void> {
   const authorized = loadAuthorized()
   let currentPin = pairingMode === 'pin' ? (arg('pin') ?? loadPin() ?? randomPin()) : ''
   if (currentPin) savePin(currentPin) // 显式 --pin 也落盘:下次不带参启动沿用同一枚,手机记住的 PIN 不作废
-  // 终端占用:terminalName → owner phoneId。Task 4 的 tryAcquire 接入填充;此处先声明供输出寻路 + phoneLeft 清理。
+  // 终端占用:terminalName → owner phoneId。
   const terminalOwner = new Map<string, string>()
-  const terms = new Map<string, WebSocket>() // terminalName → 本地 terminado WS(跨重连复用)
+  const attachedTerms = new Set<string>() // 已向 pty-host 订阅实时流的终端名
+  const replayedFor = new Map<string, Set<string>>() // terminalName → 本次连接内已回放过历史快照的 phoneId
+  const inFlightAttach = new Map<string, Promise<void>>() // 并发 attach 去重(key: name\0phoneId)
 
   // managed 终端集落盘(~/.ce/managed-terminals.json):terms 是内存态,daemon 重启即空 →
   // listTerminals 全员 managed=false → 手机杀 app 重开不自动恢复(会话管理「清空」观感)。
@@ -614,9 +342,9 @@ async function main(): Promise<void> {
     //   列出来反而误导。terms 比 buffers 全:开了但还没喷输出的终端也在 terms 里(缓冲里没有)。
     //   read 走 buffers(输出缓冲),send 写 terminado stdin(复用 TermStdin 同款 ['stdin',text])。
     deps: {
-      listTerminals: async () => [...terms.keys()],
+      listTerminals: async () => [...new Set([...attachedTerms, ...managedTerms.values()])],
       readTerminal: (name, n) => buffers.read(name, n),
-      send: async (name, text) => { terms.get(name)?.send(JSON.stringify(['stdin', text])) },
+      send: async (name, text) => { await ptyClient.write(name, text) },
     },
     claudeBin,
   })
@@ -672,14 +400,13 @@ async function main(): Promise<void> {
     openBotTools: context => botTools.open(context),
     onBotPolicyChanged: name => botTools.revoke(name),
     sendEnvelope: (env) => sendFrame({ type: FrameType.GroupFrame, payload: enc.encode(JSON.stringify(env)) }),
-    // roster 数据源:本机会话表(jupyter 终端 + ce 管辖的 agent 会话;识别判定链在 ChatHub)
+    // roster 数据源:本机会话表(原生 PTY 终端 + ce 管辖的 agent 会话;识别判定链在 ChatHub)
     rosterSessions: async () => {
       let terminals: Array<{ name: string; cwd?: string }> = []
       try {
-        // jupyter 终端无 cwd(bridge 注释:jupyter 终端无此字段)→ 无 cwd 证据,归类走「待确认」
-        terminals = (await listTerminalsRetry(jupyter)).map((t) => ({ name: t.name }))
+        terminals = (await listTerminalsRetry(hostBackend)).map((t) => ({ name: t.name, cwd: t.cwd }))
       } catch {
-        /* jupyter 不在:终端候选空 */
+        /* pty-host 暂不可达:终端候选空 */
       }
       return { terminals, agentSessions: agentRunner.sessions().map((s) => ({ sid: s.sid, cwd: s.cwd })) }
     },
@@ -710,10 +437,21 @@ async function main(): Promise<void> {
   await chatHub.attachBotRuntime(botRuntime)
   let shuttingDownRuntime = false
   let restartRequested = false
+  let keepPtyOnExit = false
+  let hookServerRef: { stop(): void } | null = null
   const stopRuntime = () => {
     if (shuttingDownRuntime) return
     shuttingDownRuntime = true
-    void botRuntime.close().finally(() => { botRuntimeStore.close(); process.exit(restartRequested ? 75 : 0) })
+    const finalize = async () => {
+      try { hookServerRef?.stop() } catch { /* 已停 */ }
+      try { unlinkSync(join(homedir(), '.ce', 'daemon.json')) } catch { /* 已不在 */ }
+      // 停止([x]/SIGINT/SIGTERM)时连同 pty-host 与全部终端一起关闭;重启([r])与更新([u])只断 socket 保留终端。
+      if (keepPtyOnExit) ptyClient.disconnect()
+      else await ptyClient.shutdownHost()
+      await botRuntime.close()
+      botRuntimeStore.close()
+    }
+    void finalize().finally(() => process.exit(restartRequested ? 75 : 0))
   }
   process.once('SIGINT', stopRuntime)
   process.once('SIGTERM', stopRuntime)
@@ -731,13 +469,6 @@ async function main(): Promise<void> {
       sendFrame({ type: FrameType.AgentEvent, sid, targetPhoneId: phoneId, payload: seal(info.sharedKey, plaintext) })
     }
   }
-  // Jupyter Kernel 桥(jupyter-ide 插件 ce 侧,2026-09-25):起停/执行走 REST+channels WS,
-  // 输出/状态/reply 事件复用 AgentEvent 帧广播(载荷 {kind:'kernel…',kernelId},手机按 kernelId demux)。
-  const kernelManager = new KernelManager({
-    baseUrl,
-    token,
-    push: (e) => broadcastAgentEvent(enc.encode(JSON.stringify(e))),
-  })
   const approvals = new ApprovalDispatcher({
     // 审批请求 → 包成 AgentEvent 广播(PreToolUse 事件 = 手机审批卡数据源:tool+input 即够渲染)。
     onPending: (req) =>
@@ -753,8 +484,9 @@ async function main(): Promise<void> {
     timeoutMs: 55_000,
   })
 
-  /** 系统托管时由 supervisor 拉起；独立运行保留 detached 重启。 */
+  /** 系统托管时由 supervisor 拉起；独立运行保留 detached 重启。重启/更新保留 pty-host 与活跃终端。 */
   function restartDaemon(): void {
+    keepPtyOnExit = true
     if (process.env.INVOCATION_ID || process.env.CE_SUPERVISED === '1') restartRequested = true
     else {
       const args = process.argv.slice(2)
@@ -812,7 +544,9 @@ async function main(): Promise<void> {
         } catch { /* 文件还没写 */ }
         return json({
           running: true, pid: process.pid, version: VERSION,
-          relay: relayUrl, jupyter: baseUrl, pairingMode,
+          relay: relayUrl, workdir: root,
+          ptyHost: await ptyClient.health(),
+          pairingMode,
           pin: currentPin,
           phones: [...phoneKeys.entries()].filter(([, v]) => !v.grant).map(([id, v]) => ({ id, name: v.name })),
           paired: loadPaired(), // 带名字+配对时间(控制台白名单页用;此前只是内存 id 集,重启前配对的不显示)
@@ -860,10 +594,10 @@ async function main(): Promise<void> {
         }
       }
       if (path === '/control/doctor') {
-        const servers = await detectServers()
         return json({
           relay: { url: relayUrl, connected: ws?.readyState === WebSocket.OPEN },
-          jupyter: servers.length > 0 ? servers[0] : null,
+          workdir: root,
+          ptyHost: await ptyClient.health(),
           claude: claudeBin,
           config: loadConfig(),
         })
@@ -911,6 +645,7 @@ async function main(): Promise<void> {
         return new Response(JSON.stringify(resp), { headers: { 'content-type': 'application/json' } })
       },
     })
+    hookServerRef = hookServer
     const hookPort = hookServer.port
     if (hookPort !== undefined) {
       botToolEndpoint = `http://127.0.0.1:${hookPort}/bot/tool`
@@ -923,10 +658,6 @@ async function main(): Promise<void> {
         writeFileSync(join(ceDir, 'daemon.json'), JSON.stringify({ port: hookPort, pid: process.pid, starting: false, version: VERSION, startAt: Date.now() }))
       } catch { /* 写失败→控制台发现不了,不致命 */ }
     }
-    process.on('SIGINT', () => {
-      try { hookServer.stop() } catch { /* 已停 */ }
-      try { unlinkSync(join(homedir(), '.ce', 'daemon.json')) } catch { /* 已不在 */ }
-    })
   } catch (e) {
     console.warn('[ce] CC hooks 接收器启动失败(审查功能不可用,终端/文件/管家不受影响):', (e as Error).message)
   }
@@ -991,13 +722,12 @@ async function main(): Promise<void> {
     return true
   }
 
-  /** 现拉一次 Jupyter live 列表并 observe。接管验活的 unknown 兜底:不在册可能只是对账陈旧
-   *  (终端刚在 PC 端创建),刷新一次再判;失败静默(维持旧 registry,失败 ≠ 全死)。 */
+  /** 现拉一次 pty-host live 列表并 observe。接管验活的 unknown 兜底。 */
   async function refreshRegistry(): Promise<void> {
     try {
-      termRegistry.observe((await listTerminalsRetry(jupyter)).map((t) => t.name))
+      termRegistry.observe((await listTerminalsRetry(hostBackend)).map((t) => t.name))
     } catch {
-      /* Jupyter 不可达/重启中:维持旧对账结果 */
+      /* pty-host 不可达:维持旧对账结果 */
     }
   }
 
@@ -1015,20 +745,13 @@ async function main(): Promise<void> {
     if (!set) termViewers.set(name, (set = new Set()))
     set.add(phoneId)
   }
-  /** 硬删一个 Jupyter 终端:关 ce 侧 WS、出册、清旁观者、Jupyter DELETE。cc 会话不走这里。 */
+  /** 硬删一个原生 PTY 终端:通知 pty-host 杀进程并等待退出确认、出册、清旁观者。cc 会话不走这里。 */
   async function destroyTerminal(name: string): Promise<void> {
-    const tws = terms.get(name)
-    if (tws) expectedCloses.add(name)
-    try { await deleteJupyterTerminal(baseUrl, token, name) }
+    expectedCloses.add(name)
+    try { await ptyClient.deleteTerminal(name) }
     catch (error) { expectedCloses.delete(name); throw error }
-    if (tws) {
-      try {
-        tws.close()
-      } catch {
-        /* 已关 */
-      }
-      terms.delete(name)
-    }
+    attachedTerms.delete(name)
+    replayedFor.delete(name)
     terminalOwner.delete(name) // 释放占用(终端已删,owner 无意义)
     termRegistry.remove(name) // 硬删 → 出册(指纹/归属随终端一起消失)
     managedTerms.remove(name) // 硬删 → 不再 managed(杀 app 重开不恢复)
@@ -1061,19 +784,18 @@ async function main(): Promise<void> {
     for (const viewers of termViewers.values()) viewers.delete(grant.peerId)
   }
 
-  // ── 终端对账(验活):60s 轮询兜底 + WS 断开即时触发,共用一次 reconcile ────────────
-  // 对账 Jupyter live 列表:消失的名字 = 死亡(整条出册:指纹与归属一起解除)+ 广播
-  // termGone;新名字收养(下次 listTerminals 带 finger 给手机)。拉取失败跳过本轮
-  // (Jupyter 重启中 ≠ 全部死亡)。
+  // ── 终端对账(验活):pty-host 退出事件毫秒级直推 + 60s 轮询兜底 ───────────────────
   let reconcileBusy = false
   async function reconcileTerminals(): Promise<void> {
-    if (reconcileBusy) return // 上轮未完(单次 fetchTimeout 15s)不堆叠;漏掉的死亡由 60s 轮询兜底
+    if (reconcileBusy) return
     reconcileBusy = true
     try {
-      const names = (await listTerminalsRetry(jupyter)).map((t) => t.name)
+      const names = (await listTerminalsRetry(hostBackend)).map((t) => t.name)
       const died = termRegistry.observe(names)
-      managedTerms.prune(names) // 顺手同源对账,防 managed 文件膨胀(与 listTerminals RPC 同约定)
+      managedTerms.prune(names)
       for (const name of died) {
+        attachedTerms.delete(name)
+        replayedFor.delete(name)
         console.log(`[ce] 终端死亡 ${name} → 广播 termGone`)
         broadcastTermGone(name)
       }
@@ -1083,81 +805,69 @@ async function main(): Promise<void> {
       reconcileBusy = false
     }
   }
-  // ① 周期轮询(兜底:手机从没开过的终端没有 WS,其死亡只有点名能发现)。
-  //    启动 ~5s 先对账一次(收养存量终端,手机随即拿到 finger)。
   setInterval(() => void reconcileTerminals(), 60_000)
   setTimeout(() => void reconcileTerminals(), 5_000)
-  // ② 即时路径:手机开着的终端死亡 → Jupyter 在进程退出瞬间挂断其 terminado WS(OS 级推
-  //    事件)→ 非预期断开立刻点名,死亡发现从「≤60s」提到秒级 —— 堵「电脑端杀旧建新同号
-  //    复用挤进轮询间隙」的错粘窗口。预期内的关闭(ce 主动 detach/硬删)不点名,见
-  //    expectedCloses;close 成串(Jupyter 重启断全部 WS)由 CloseProbe 合并成一次点名。
   const expectedCloses = new Set<string>()
   const closeProbe = new CloseProbe(() => reconcileTerminals())
 
-  // 按 terminal name 懒开/重连 terminado WS(路径无 /api 前缀);输出加密回传。
-  // 健壮性:① cached 断开(CLOSING/CLOSED)则重连,不复用死连接;② WS 还在 CONNECTING 时
-  // 缓冲 set_size/stdin,open 后补发。否则恢复终端时第一条 resize 落在 CONNECTING 上被
-  // "readyState===OPEN" 检查静默丢弃 → bash 收不到 SIGWINCH 不重绘 → 手机卡"正在连接"
-  // (直连因 ws.onopen 里 syncSize,连接好了才发,不丢)。
-  function ensureTerm(name: string): WebSocket {
-    const cached = terms.get(name)
-    // OPEN 或 CONNECTING 都复用 —— CONNECTING 必须复用,否则手机 attach 终端时连续几次
-    // syncSize/resize 落在 CONNECTING 窗口会各自新开一条 terminado WS,多条 WS 各自把同一份
-    // 输出转给手机 → 重复输出 N 次(只有 CLOSING/CLOSED 才重连)。
-    if (cached && (cached.readyState === WebSocket.OPEN || cached.readyState === WebSocket.CONNECTING)) return cached
-    const tws = new WebSocket(`${wsBase}/terminals/websocket/${name}?token=${token}`)
-    const pending: string[] = [] // CONNECTING 期间缓冲,防 set_size/stdin 丢失
-    const origSend = tws.send.bind(tws)
-    tws.send = ((data: string) => {
-      const s = tws.readyState
-      if (s === WebSocket.OPEN) origSend(data)
-      else if (s === WebSocket.CONNECTING) pending.push(data)
-      // CLOSING/CLOSED 丢弃(下次 ensureTerm 会重连)
-    }) as typeof tws.send
-    tws.on('open', () => {
-      for (const d of pending) origSend(d)
-      pending.length = 0
-    })
-    tws.on('message', (data) => {
-      try {
-        const msg = JSON.parse(dec.decode(data as Uint8Array))
-        if (!Array.isArray(msg)) return
-        const [etype, content] = msg
-        if ((etype === 'stdout' || etype === 'stderr') && typeof content === 'string') {
-          // stderr 包红码,对齐直连(terminalConnection 把 stderr 渲染红)
-          const out = etype === 'stderr' ? `\x1b[1;31m${content}\x1b[0m` : content
-          buffers.append(name, Buffer.from(out)) // 旁路缓存:read_terminal 读尾部≈当前帧(与 owner 无关,无条件存)
-          // 输出发给 owner(attach 时标的);属主是远程数字人时同时发给正在看的人;
-          // 无 owner 也无旁观者 → 不发(避免泄露给非占用者)。
-          sendTermOutput(name, out)
-        }
-      } catch {
-        /* setup/exit/控制帧忽略 */
-      }
-    })
-    tws.on('close', () => {
-      // 手机关终端 / 进程退出 → terminado WS 断 → 释放占用,别人可重新接管。
-      // 守卫:仅当关闭的仍是 terms 当前登记的本条 WS 才释放 —— ensureTerm 重连时,
-      // 旧 WS 的延迟 close 不应误清刚由新 WS 的 attach 设上的新 owner。
-      if (terms.get(name) !== tws) return
-      terminalOwner.delete(name)
-      termViewers.delete(name)
-      // 即时死亡点名:非预期断开(不是 ce 主动 detach/硬删)= 终端多半死了。当场对账:
-      // name 已不在 live 列表 → 秒级出册 + 广播 termGone;还在 → 只是 app 侧刷新的
-      // detach(终端活着),不动。极端竞态(名单更新略晚于挂断)由 60s 轮询兜底。
-      if (expectedCloses.delete(name)) return // ce 主动关的:终端没死(硬删已在 RPC 分支就地出册)
+  // 订阅 pty-host 推送的实时输出与退出事件
+  ptyClient.onOutput((name, chunk) => {
+    buffers.append(name, chunk)
+    sendTermOutput(name, chunk.toString('utf8'))
+  })
+  ptyClient.onExit((name) => {
+    attachedTerms.delete(name)
+    replayedFor.delete(name)
+    terminalOwner.delete(name)
+    termViewers.delete(name)
+    if (expectedCloses.delete(name)) return
+    if (termRegistry.fingerOf(name)) {
+      termRegistry.remove(name)
+      managedTerms.remove(name)
+      console.log(`[ce] 终端退出 ${name} → 广播 termGone`)
+      broadcastTermGone(name)
+    } else {
       closeProbe.trigger()
-    })
-    tws.on('error', (e) => {
-      // 终端 ws 连接失败(Jupyter 里没这个终端名 → upgrade 404;或 Jupyter 重启)必须兜底:
-      // ws 'error' 无 listener 会抛 uncaughtException → 拖崩整个 daemon → 重启换 Jupyter →
-      // 旧终端名全失效 → 手机再连又 404 → 再崩,死循环(daemon 反复重启的根因)。
-      console.error(`[ce] 终端 ws 错误 ${name}:`, (e as Error).message)
-      if (terms.get(name) === tws) terms.delete(name)
-    })
-    terms.set(name, tws)
-    managedTerms.add(name) // ce 经手过 → managed(重启后仍能被手机自动恢复)
-    return tws
+    }
+  })
+  ptyClient.onDisconnect(() => {
+    attachedTerms.clear()
+    replayedFor.clear()
+    closeProbe.trigger()
+  })
+
+  /**
+   * 订阅 pty-host 终端并在本次连接内为该 phone 精确回放一次原始 ANSI 历史快照:
+   * - 手机关 App 重开 / 断网重连 / ce daemon 重启后首次 attach:必回放完整 512KB 原始历史;
+   * - 同连接内连续 resize / stdin:不重复回放;
+   * - 并发 resize + stdin:通过 inFlightAttach 去重。
+   */
+  async function ensureTermAttached(name: string, phoneId: string): Promise<void> {
+    const alreadyReplayed = replayedFor.get(name)?.has(phoneId) ?? false
+    if (attachedTerms.has(name) && alreadyReplayed) return
+    const key = `${name}\0${phoneId}`
+    const existing = inFlightAttach.get(key)
+    if (existing) return existing
+    const task = (async () => {
+      const snapshot = await ptyClient.attach(name)
+      attachedTerms.add(name)
+      managedTerms.add(name)
+      let set = replayedFor.get(name)
+      if (!set) replayedFor.set(name, (set = new Set()))
+      set.add(phoneId)
+      if (snapshot.byteLength > 0) {
+        if (!buffers.read(name, 1)) buffers.append(name, snapshot)
+        encryptThenSend(FrameType.TermOutput, snapshot, { sid: name, targetPhoneId: phoneId })
+      }
+    })()
+      .catch((e) => {
+        console.error(`[ce] 终端 attach 失败 ${name}:`, (e as Error).message)
+      })
+      .finally(() => {
+        inFlightAttach.delete(key)
+      })
+    inFlightAttach.set(key, task)
+    return task
   }
 
   function printQr(sid: string, relayToken: string): void {
@@ -1210,6 +920,7 @@ async function main(): Promise<void> {
               if (owner === notice.phoneId) terminalOwner.delete(tname) // 终端占用随连接重置
             }
             for (const viewers of termViewers.values()) viewers.delete(notice.phoneId) // 旁观关系随连接重置
+            for (const replayed of replayedFor.values()) replayed.delete(notice.phoneId) // 重连重开 App 时重新回放历史快照
             // 【不杀管家/agent】。手机瞬时断连(后台/切应用致 WS 冻结重连)极常见,此时杀进程会让重连后接到
             //   已死 sid → 发消息无响应。留活,重连后续接同一会话。「移除服务器不回来」→ 6h 回收计时兜底(重连取消)。
             if (peerGrant(notice.phoneId)) {
@@ -1273,12 +984,13 @@ async function main(): Promise<void> {
               } else if (gate.verdict === 'gone' || gate.verdict === 'unknown') {
                 sendTermGone(frame.sid, srcPhone)
               } else if (gate.verdict === 'view') {
-                // 旁观:输出同时发给来人,归属不变;尺寸跟随来人(他看到的就是这个尺寸)
+                // 旁观:输出同时发给来人,归属不变;首次旁观先回放历史再同步尺寸
                 addViewer(frame.sid, srcPhone)
-                ensureTerm(frame.sid).send(JSON.stringify(['set_size', msg.rows, msg.cols]))
+                await ensureTermAttached(frame.sid, srcPhone)
+                await ptyClient.resize(frame.sid, msg.cols, msg.rows).catch(() => {})
               } else if (acquireTerm(frame.sid, srcPhone)) {
-                const tws = ensureTerm(frame.sid)
-                tws.send(JSON.stringify(['set_size', msg.rows, msg.cols])) // ensureTerm 自缓冲(CONNECTING 时)
+                await ensureTermAttached(frame.sid, srcPhone)
+                await ptyClient.resize(frame.sid, msg.cols, msg.rows).catch(() => {})
               } else {
                 // gate 放行后仍抢输 = 极窄竞态(另一手机同刻先 acquire):按原先到先得拒
                 denyAttach(frame.sid, srcPhone, phoneKeys.get(terminalOwner.get(frame.sid) ?? '')?.name ?? '?')
@@ -1401,21 +1113,16 @@ async function main(): Promise<void> {
               resp = { ok: false, error: (error as Error).message }
             }
           } else if (req.op === 'listTerminals') {
-            // 转发 GET /api/terminals 拿「Jupyter 上所有终端」+ 用 ce 的 terms map 标 managed。
-            // 手机「+」面板显示全部;杀 app 重开自动恢复只挑 managed(= ce 经手过的),零回归。
-            let all: { name: string; last_activity?: string }[] = []
+            // 从独立 pty-host 获取全部现役终端 + 用 attachedTerms ∪ managedTerms 标 managed。
+            let all: { name: string; last_activity?: string; cwd?: string }[] = []
             let listOk = false
             try {
-              all = await listTerminalsRetry(jupyter) // 首错 300ms×1 重试:治配对瞬间瞬态 404
+              all = await listTerminalsRetry(hostBackend)
               listOk = true
             } catch (e) {
-              // 重试后仍失败(Jupyter token 失效(403)/卡死/重启中):别让 listTerminals 抛成
-              // unhandledRejection 拖累。退化为空列表(手机暂时看不到终端,但不崩;恢复后下次刷新补全量)。
               console.error('[ce] 列终端失败(重试后仍失败),退化为空列表:', (e as Error).message)
             }
-            // managed = terms(本次生命周期经手)∪ 落盘集合(上次生命周期经手;daemon 重启后
-            // terms 空但终端仍活在 Jupyter,靠它让手机杀 app 重开还能自动恢复会话)。
-            const managedSet = new Set(terms.keys())
+            const managedSet = new Set(attachedTerms)
             for (const n of managedTerms.values()) managedSet.add(n)
             // 对账注册表(指纹 + 归属)+ 清理落盘集合:仅在拉取【成功】时 —— 失败退化空列表
             // ≠ 终端全死,误清会丢用户指纹/归属。对账出的死亡广播 termGone(所有手机清 tab)。
@@ -1487,19 +1194,12 @@ async function main(): Promise<void> {
               agentRunner.stop(termName) // CC agent 软移除 = 停(无「Jupyter 终端保留」语义)
               resp = { ok: true }
             } else {
-              const tws = terms.get(termName)
-              if (tws) {
-                expectedCloses.add(termName) // 主动关闭:close 处理器据此跳过「死亡点名」
-                try {
-                  tws.close()
-                } catch {
-                  /* 已关 */
-                }
-                terms.delete(termName)
-              }
-              terminalOwner.delete(termName) // 软移除也释放占用:别人可从「+」面板重新接管
-              termRegistry.releaseOwner(termName) // 释放归属(归属 → 游离,别人可接管);finger 保留 —— 终端还活着,属主再接管凭它找回改名
-              managedTerms.remove(termName) // 软移除 = 用户显式不要 → 不再 managed(同硬删语义)
+              await ptyClient.detach(termName).catch(() => {})
+              attachedTerms.delete(termName)
+              replayedFor.delete(termName)
+              terminalOwner.delete(termName) // 软移除释放占用:别人可从「+」面板重新接管
+              termRegistry.releaseOwner(termName) // 释放归属(归属 → 游离,别人可接管);finger 保留
+              managedTerms.remove(termName) // 软移除 = 用户显式不要 → 不再 managed
               resp = { ok: true }
             }
           } else if (req.op === 'createTerminal') {
@@ -1530,10 +1230,9 @@ async function main(): Promise<void> {
               console.log(`[ce] createTerminal(${termType}) → agentRunner sid=${sid} (phone=${srcPhone})`)
               resp = { ok: true, data: { name: sid, finger: sid } }
             } else {
-              // 普通终端:Jupyter 分配的新 name 必空闲 → 创建者即 owner(先到先得天然满足)。
-              // 成功后【不】在此 eager 开 terminado WS(懒开:等手机首条 resize/stdin 才开,对齐直连,
-              // 治「晚到 resize 致 Windows 第一个命令错位」——详见 git 历史)。
-              resp = await handleRpc(jupyter, createReq)
+              // 普通终端:独立 pty-host 创建原生 PTY,创建者即 owner。
+              // 成功后等前端首条 resize/stdin 时再 attach 回放(含初始 prompt),避免早到输出丢失。
+              resp = await handleRpc(hostBackend, createReq)
               if (
                 resp.ok &&
                 resp.data &&
@@ -1676,38 +1375,6 @@ async function main(): Promise<void> {
                 },
               )
             }
-          } else if (req.op === 'kernelStart') {
-            // Jupyter 内核起停/执行(jupyter-ide 插件,2026-09-25):REST 控制面;输出走
-            // AgentEvent 推流(载荷 {kind:'kernel…',kernelId}),RPC 只回启动结果。
-            // notebookPath 在场 = 跨端接管优先(电脑跑过的内核直接接,变量状态继承)。
-            try {
-              resp = {
-                ok: true,
-                data: await kernelManager.start({ notebookPath: req.notebookPath }),
-              }
-            } catch (e) {
-              resp = { ok: false, error: (e as Error).message }
-            }
-          } else if (req.op === 'kernelExecute' && req.kernelId && typeof req.code === 'string') {
-            try {
-              resp = { ok: true, data: { msgId: await kernelManager.execute(req.kernelId, req.code) } }
-            } catch (e) {
-              resp = { ok: false, error: (e as Error).message }
-            }
-          } else if (req.op === 'kernelInterrupt' && req.kernelId) {
-            try {
-              await kernelManager.interrupt(req.kernelId)
-              resp = { ok: true }
-            } catch (e) {
-              resp = { ok: false, error: (e as Error).message }
-            }
-          } else if (req.op === 'kernelShutdown' && req.kernelId) {
-            try {
-              await kernelManager.shutdown(req.kernelId)
-              resp = { ok: true }
-            } catch (e) {
-              resp = { ok: false, error: (e as Error).message }
-            }
           } else if (req.op === 'plugin.preflight') {
             // 插件环境检测(2026-09-24 安装门禁):手机装「服务器级插件」前逐项验证 requirements。
             // 无状态只读、每项 10s 超时;script 档与 exec 同语义(execFile 无 shell,白名单在手机侧)。
@@ -1812,7 +1479,7 @@ async function main(): Promise<void> {
             // 有 15s 超时 + 大 buffer 内存语义(会重蹈 readFile OOM)。见 uploads.ts / spec.md §5。
             resp = await uploads.handleRpc(req)
           } else {
-            resp = await handleRpc(jupyter, req)
+            resp = await handleRpc(hostBackend, req)
           }
           // RPCResp 按发起方 phoneId 定向加密(谁问的回谁;srcPhone 来自 frame.sourcePhoneId,
           // 上方 !knownKey||!srcPhone 守卫保证非空)
@@ -1857,15 +1524,16 @@ async function main(): Promise<void> {
           if (gate.verdict === 'view') {
             // 旁观者也能敲字(插手);归属不变
             addViewer(name, srcPhone)
-            ensureTerm(name).send(JSON.stringify(['stdin', text]))
+            await ensureTermAttached(name, srcPhone)
+            await ptyClient.write(name, text).catch(() => {})
             break
           }
           if (!acquireTerm(name, srcPhone)) {
             denyAttach(name, srcPhone, phoneKeys.get(terminalOwner.get(name) ?? '')?.name ?? '?')
             break
           }
-          const tws = ensureTerm(name)
-          tws.send(JSON.stringify(['stdin', text])) // ensureTerm 自缓冲(CONNECTING 时)
+          await ensureTermAttached(name, srcPhone)
+          await ptyClient.write(name, text).catch(() => {})
           break
         }
         case FrameType.ButlerStdin: {
@@ -1932,6 +1600,7 @@ async function main(): Promise<void> {
       console.log(`[ce] 中继断开,${reconnectDelay}ms 后重连`)
       phoneKeys.clear() // 中继断了:所有 phone 通道失效,重连后手机重新握手派生
       terminalOwner.clear() // 占用随连接重置(手机重连后重新 attach/tryAcquire)
+      replayedFor.clear() // 中继重连后前端重新 attach 时重新回放历史快照
       // 【不清 termRegistry】:指纹/归属是磁盘态,跨断连/重启存活 —— 归属保护不因中继抖动失效。
       approvals.cancelAll('deny') // 挂起的 hook 审批全拒:手机此刻不可达,deny 让 CC 早结(不干等 55s 超时)
       // 【不杀管家】(同 phoneLeft 理由:管家是 ce 侧长驻进程)。中继重连后手机也重连,管家按 owner 续接;
@@ -1950,7 +1619,12 @@ async function main(): Promise<void> {
 // (main);否则跑控制台 TUI(console.ts)。
 // daemon 加全局错误兜底:小意外记日志不退,严重错误退出(由控制台/系统拉起)+清 stale daemon.json。
 const wsFlag = process.argv.find((a) => a === '--workshop' || a.startsWith('--workshop='))
-if (process.argv.includes('--bot-tools')) {
+if (process.argv.includes('--pty-host')) {
+  runPtyHostCli().catch((e) => {
+    console.error('[ce:pty-host] 启动失败:', (e as Error).message)
+    process.exit(1)
+  })
+} else if (process.argv.includes('--bot-tools')) {
   runBotToolBridge(process.env.CE_BOT_TOOLS_ENDPOINT ?? '', process.env.CE_BOT_TOOLS_TOKEN ?? '').catch(() => {
     console.error('[ce bot] 工具桥接启动失败')
     process.exit(1)

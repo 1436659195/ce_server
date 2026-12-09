@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createRelayServer } from '../src/relay/server'
 import { Hub } from '../src/relay/hub'
+import { startPtyHost, readPtyHostState } from '../src/cli/pty-host'
+import { PtyHostClient } from '../src/cli/pty-client'
 
-// A real CE process, isolated HOME, local relay and fake external Jupyter.
+// A real CE process, isolated HOME, local relay and independent pty-host.
 // strace also catches a transient detached daemon that exits before /proc polling.
 const run = process.platform === 'linux' && existsSync('/usr/bin/strace') ? test : test.skip
 const entry = resolve(import.meta.dir, '../src/cli/main.ts')
@@ -24,9 +26,14 @@ for (const [supervision, operation, exit] of [
   ['invocation', 'stop', 0], ['explicit', 'stop', 0],
 ] as const) run(`supervised ${supervision}: ${operation} exits ${exit} without spawning another daemon`, async () => {
   const directory = mkdtempSync(join(tmpdir(), 'ce-supervision-process-'))
-  const jupyter = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
-    return Response.json(new URL(request.url).pathname === '/api/terminals' ? [] : { ready: true })
-  } })
+  const ptySocket = join(directory, '.ce', 'pty-host.sock')
+  const ptyState = join(directory, '.ce', 'pty-host.json')
+  let ptyHostClosed = false
+  const ptyHost = await startPtyHost({
+    socketPath: ptySocket,
+    statePath: ptyState,
+    onShutdown: () => { ptyHostClosed = true },
+  })
   const relay = createRelayServer(new Hub())
   let connections = 0
   relay.server.on('upgrade', () => { connections++ })
@@ -37,8 +44,7 @@ for (const [supervision, operation, exit] of [
   const command = process.env.CE_SUPERVISION_TEST_BINARY
     ? [process.env.CE_SUPERVISION_TEST_BINARY] : [process.execPath, '--no-env-file', 'run', entry]
   const child = spawn('/usr/bin/strace', ['-f', '-e', 'trace=process', '-o', trace, ...command,
-    '--daemon', `--relay=ws://127.0.0.1:${relayPort}`, `--jupyter=http://127.0.0.1:${jupyter.port}`,
-    '--jupyter-token=synthetic-token', `--workdir=${directory}`, '--claude-bin=/bin/false'], {
+    '--daemon', `--relay=ws://127.0.0.1:${relayPort}`, `--workdir=${directory}`, '--claude-bin=/bin/false'], {
     cwd: directory, detached: true, stdio: ['ignore', log, log],
     env: { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, LANG: 'C.UTF-8',
       ...(supervision === 'invocation' ? { INVOCATION_ID: 'synthetic-invocation' } : { CE_SUPERVISED: '1' }) },
@@ -64,7 +70,22 @@ for (const [supervision, operation, exit] of [
     expect(daemonExecutions()).toBe(1)
     expect(connections).toBe(1)
     expect(existsSync(stateFile)).toBe(false)
-    expect((await fetch(`http://127.0.0.1:${jupyter.port}/api/status`)).status).toBe(200)
+    if (operation === 'restart') {
+      // 重启时 pty-host 保持存活，终端不中断
+      expect(ptyHostClosed).toBe(false)
+      expect(readPtyHostState(ptyState)).not.toBeNull()
+      const probe = new PtyHostClient({ socketPath: ptySocket, statePath: ptyState, autoSpawn: false })
+      try {
+        expect((await probe.health()).ok).toBe(true)
+      } finally {
+        probe.disconnect()
+      }
+    } else {
+      // 停止时 pty-host 连同所有终端一起关闭
+      await until(() => ptyHostClosed, 3000)
+      expect(existsSync(ptySocket)).toBe(false)
+      expect(existsSync(ptyState)).toBe(false)
+    }
   } finally {
     // Kill only this test session and any detached CE with this exact synthetic HOME.
     if (child.pid) { try { process.kill(-child.pid, 'SIGKILL') } catch {} }
@@ -75,7 +96,7 @@ for (const [supervision, operation, exit] of [
       } catch {}
     }
     await relay.close()
-    jupyter.stop(true)
+    await ptyHost.close()
     rmSync(directory, { recursive: true, force: true })
   }
 }, 15_000)

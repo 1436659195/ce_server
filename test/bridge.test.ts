@@ -1,9 +1,9 @@
 import { test, expect } from 'bun:test'
-import { deleteJupyterTerminal, handleRpc, listTerminalsRetry, toRemoteTerminals, type JupyterClient } from '../src/cli/bridge'
+import { handleRpc, listTerminalsRetry, toRemoteTerminals, type HostBackend } from '../src/cli/bridge'
 
-// 用 fake JupyterClient 测 RPC 分派逻辑(不碰真实 Jupyter)。
-// noopClient 给全方法空默认:新增 JupyterClient 方法只在此补一处;各 test 用 spread + override 关注的方法。
-const noopClient: JupyterClient = {
+// 用 fake HostBackend 测 RPC 分派逻辑。
+// noopClient 给全方法空默认:新增 HostBackend 方法只在此补一处;各 test 用 spread + override 关注的方法。
+const noopClient: HostBackend = {
   async listDir() {
     return null
   },
@@ -25,26 +25,9 @@ const noopClient: JupyterClient = {
   },
 }
 
-test('删除终端须等待 Jupyter 确认；失败不可假报成功，不存在可幂等重试', async () => {
-  let status = 503; const paths: string[] = []
-  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: request => {
-    expect(request.method).toBe('DELETE')
-    expect(request.headers.get('authorization')).toBe('Token test-token')
-    paths.push(new URL(request.url).pathname)
-    return new Response(null, { status })
-  } })
-  try {
-    await expect(deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')).rejects.toThrow('503')
-    status = 204; await deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')
-    status = 404; await deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')
-    expect(paths).toEqual(Array(3).fill('/api/terminals/bot%20terminal'))
-  } finally { server.stop(true) }
-  await expect(deleteJupyterTerminal(server.url.origin, 'test-token', 'bot terminal')).rejects.toThrow()
-})
-
 test('listDir 路由到 client.listDir 且透传 path', async () => {
   let got = ''
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async listDir(path) {
       got = path
@@ -57,7 +40,7 @@ test('listDir 路由到 client.listDir 且透传 path', async () => {
 })
 
 test('readFile 小文件(≤5MB)正常回 content', async () => {
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async readFile() {
       return { type: 'file', content: 'hello', size: 5, format: 'text', mimetype: 'text/plain' }
@@ -71,7 +54,7 @@ test('readFile 小文件(≤5MB)正常回 content', async () => {
 })
 
 test('readFile 3MB(旧护栏上方、新阈值内)正常回 content(阈值 2026-09-15 两端同步 5MB)', async () => {
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async readFile() {
       return { type: 'file', content: 'x'.repeat(3_000_000), size: 3_000_000, format: 'text' }
@@ -85,7 +68,7 @@ test('readFile 3MB(旧护栏上方、新阈值内)正常回 content(阈值 2026-
 })
 
 test('readFile 超 5MB 不带 content、标 tooLarge(防 ce 序列化 OOM)', async () => {
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async readFile() {
       return { type: 'file', content: 'x'.repeat(5 * 1024 * 1024 + 1), size: 5 * 1024 * 1024 + 1, format: 'text' }
@@ -101,7 +84,7 @@ test('readFile 超 5MB 不带 content、标 tooLarge(防 ce 序列化 OOM)', asy
 
 test('createTerminal 路由且透传 cwd', async () => {
   let got = ''
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async createTerminal(cwd) {
       got = cwd
@@ -115,7 +98,7 @@ test('createTerminal 路由且透传 cwd', async () => {
 
 test('createDir 路由且透传 path,响应 ok:true(无 data)', async () => {
   let got = ''
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async createDir(path) {
       got = path
@@ -128,7 +111,7 @@ test('createDir 路由且透传 path,响应 ok:true(无 data)', async () => {
 
 test('deleteFile 路由且透传 path,响应 ok:true(无 data)', async () => {
   let got = ''
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async deleteFile(path) {
       got = path
@@ -142,7 +125,7 @@ test('deleteFile 路由且透传 path,响应 ok:true(无 data)', async () => {
 test('renameFile 路由且透传 path/newPath', async () => {
   let gotOld = ''
   let gotNew = ''
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async renameFile(oldPath, newPath) {
       gotOld = oldPath
@@ -159,7 +142,7 @@ test('saveFile 路由且透传 path/content/format', async () => {
   let gotPath = ''
   let gotContent = ''
   let gotFormat = ''
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async saveFile(path, content, format) {
       gotPath = path
@@ -186,7 +169,7 @@ test('未知 op → ok:false', async () => {
 })
 
 test('client 抛错 → ok:false + 错误信息(不向上抛)', async () => {
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async listDir() {
       throw new Error('token 无效')
@@ -200,7 +183,7 @@ test('readFileRange 路由且透传 path/offset/length', async () => {
   let gotPath = '',
     gotOffset = -1,
     gotLength = -1
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async readFileRange(path, offset, length) {
       gotPath = path
@@ -248,7 +231,7 @@ const noSleep = async (): Promise<void> => {} // 注入空 sleep,测试不等 30
 
 test('listTerminalsRetry:首抛次成 → 返回数据(重试兜住瞬态)', async () => {
   let n = 0
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async listTerminals() {
       if (++n === 1) throw new Error('列终端失败:404 Not Found')
@@ -261,7 +244,7 @@ test('listTerminalsRetry:首抛次成 → 返回数据(重试兜住瞬态)', asy
 })
 
 test('listTerminalsRetry:两次都抛 → 抛最后错误(降级留给调用点)', async () => {
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async listTerminals() {
       throw new Error('列终端失败:404 Not Found')
@@ -272,7 +255,7 @@ test('listTerminalsRetry:两次都抛 → 抛最后错误(降级留给调用点)
 
 test('listTerminalsRetry:首次成功不重试', async () => {
   let n = 0
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async listTerminals() {
       n++
@@ -289,7 +272,7 @@ test('listTerminalsRetry:重试间隔确实传给 sleep(默认 300ms)', async ()
   const sleep = async (ms: number): Promise<void> => {
     got.push(ms)
   }
-  const client: JupyterClient = {
+  const client: HostBackend = {
     ...noopClient,
     async listTerminals() {
       throw new Error('x')

@@ -3,7 +3,7 @@
 Coding Everywhere 的服务端(Bun + TypeScript)。两个角色:
 
 - **`src/relay/`** — 中继:部署在公网,手机 ↔ 被控机 ce 之间加密帧的中转 + 二进制静态下载。**纯转发、不解密**(E2E 加密在两端),很轻。
-- **`src/cli/`** — 被控机 ce:跑在被控电脑,连中继 + 本地 Jupyter + Claude SDK(CC 移动审查)。
+- **`src/cli/`** — 被控机 ce:跑在被控电脑,连中继 + 内置本地文件树 + 独立常驻原生 PTY 宿主(`pty-host`) + Claude SDK / Codex(CC 移动审查与数字人)。零 Python / Jupyter 依赖。
 
 ## 部署中继(公网服务器)
 
@@ -56,7 +56,7 @@ irm https://ce.coding-everywhere.xyz/install.ps1 | iex
 **源码直跑**(开发/自测):
 ```sh
 bun install
-bun run src/cli/main.ts --relay=wss://ce.coding-everywhere.xyz --jupyter=http://localhost:8888
+bun run src/cli/main.ts --relay=wss://ce.coding-everywhere.xyz
 ```
 
 ## 编译分发二进制
@@ -113,7 +113,7 @@ bun test test/agent-runner.test.ts   # 单文件
 ```
 src/
 ├── relay/   中继(hub + server + session 管理)
-├── cli/     被控机 ce(主流程 main.ts + agent-runner + bridge + jupyter)
+├── cli/     被控机 ce(主流程 main.ts + local-files + pty-host/pty-client + agent-runner + bridge)
 └── shared/  共享(加密 crypto + 帧 frame + 事件 agent-events)
 scripts/     install.sh / build-binaries.sh 等
 ```

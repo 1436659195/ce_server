@@ -1,4 +1,4 @@
-# Coding Everywhere —— Windows 一行命令安装器。
+﻿# Coding Everywhere —— Windows 一行命令安装器。
 # 用户用法:  irm http://<中继>:8606/install.ps1 | iex
 # 下方 $relay 变量由中继 serve 本脚本时按请求 Host 注入(如 ws://101.132.161.59:8606)。
 $ErrorActionPreference = 'Stop'
@@ -9,41 +9,7 @@ function Ask-Yes($msg) {
   return $a -match '^[yY]'
 }
 
-# ① Python(没装则引导 winget 装,装完刷新本会话 PATH 让 ce 子进程拿到 python/pip)
-$needPython = $true
-try {
-  # 必须查 $LASTEXITCODE:Windows 商店 stub 的 python 会让 `python --version` 不抛异常但返回
-  # 非零 → 只用 try/catch 会假成功、跳过 winget(实测踩过)。2>$null 静音 stub 的英文提示。
-  python --version 2>$null | Out-Null
-  if ($LASTEXITCODE -eq 0) { $needPython = $false }
-} catch {}
-if ($needPython) {
-  Write-Host "[install] 未检测到 Python"
-  if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-    Write-Host "[install] 没有 winget。请手动装 Python 3.12(python.org,勾 'Add to PATH')后重跑本命令" -ForegroundColor Red
-    return
-  }
-  if (-not (Ask-Yes("[install] 将用 winget 安装 Python 3.12,是否继续?"))) { Write-Host "[install] 已取消"; return }
-  winget install Python.Python.3.12 --accept-package-agreements --accept-source-agreements
-  $wingetExit = $LASTEXITCODE
-  # winget 退出码不可靠(返回 0 也可能没真装上)+ Windows 商店 stub 会假成功 → 刷新 PATH 后
-  # 实测 python(还查 $LASTEXITCODE 防 stub)。装失败就停在这、给手动安装指引,绝不闷头继续
-  # 下载/启动 ce(否则 ce 会跑到 pip 才报"没有 pip",用户不知道根因是 Python 没装上)。
-  $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
-  $pythonInstalled = $false
-  try { python --version 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) { $pythonInstalled = $true } } catch {}
-  if (-not $pythonInstalled) {
-    $httpRelay = $relay -replace '^ws','http'
-    Write-Host "[install] winget 装 Python 失败(winget 退出码 $wingetExit,装完后仍检测不到 python)" -ForegroundColor Red
-    Write-Host "[install] 请手动装 Python 3.12:" -ForegroundColor Red
-    Write-Host "     到 https://www.python.org/downloads/ 下载(安装时勾 'Add to PATH')" -ForegroundColor Red
-    Write-Host "[install] 装好后【重新打开】PowerShell,重新执行本命令:" -ForegroundColor Red
-    Write-Host "     irm $httpRelay/install.ps1 | iex" -ForegroundColor Red
-    return
-  }
-}
-
-# ② ce.exe(已有且与中继 sha256 一致才跳过,否则下载/升级;hash 比 size 可靠:同 size 不同内容也检出)
+# ① ce.exe(已有且与中继 sha256 一致才跳过,否则下载/升级;hash 比 size 可靠:同 size 不同内容也检出)
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\ce'
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 $exe = Join-Path $installDir 'ce.exe'
@@ -70,19 +36,6 @@ if (Test-Path $exe) {
       $oldRunning | Stop-Process -Force
       $oldRunning | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
     }
-    # ce 已停,但它拉起的 Jupyter 是独立进程(Windows 杀父不连坐子),会活着并被新 ce
-    # 经 jupyter.json 复用 → 本次更新对 Jupyter 的改动(如终端起始目录)被旧进程挡住。
-    # 特征串 --ServerApp.allow_root=True 是 ce 独有启动参数,不误伤用户自己开的 Jupyter。
-    $ceJupyters = @(Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--ServerApp\.allow_root=True' })
-    if ($ceJupyters.Count -gt 0) {
-      $keep = Ask-Yes("[install] 旧 ce 拉起的 Jupyter 还在运行。继承 = 保留已开终端的会话,但本次更新的 Jupyter 修复(如终端起始目录)需重启它才生效。继承现有 Jupyter")
-      if ($keep) {
-        Write-Host "[install] 继承现有 Jupyter(终端会话保留;新参数待它下次重启生效)" -ForegroundColor Yellow
-      } else {
-        $ceJupyters | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-        Write-Host "[install] 已停止旧 Jupyter(新 ce 将以新参数重起)" -ForegroundColor Yellow
-      }
-    }
     Write-Host "[install] ce.exe 有更新(本地 $localHash / 远程 $remoteHash),重新下载"
     Invoke-WebRequest -Uri $dlUrl -OutFile $exe
   }
@@ -91,7 +44,7 @@ if (Test-Path $exe) {
   Invoke-WebRequest -Uri $dlUrl -OutFile $exe
 }
 
-# ③ 选盘(= Jupyter root_dir,手机文件栏的浏览根;默认有 D: 用 D:、否则 C:)+ 写 config.json(ce 启动读它,不必每次带 --relay)
+# ② 选盘(= 工作根目录,前端文件栏的浏览根;默认有 D: 用 D:、否则 C:)+ 写 config.json(ce 启动读它,不必每次带 --relay)
 $ceDir = Join-Path $env:USERPROFILE '.ce'
 New-Item -ItemType Directory -Force -Path $ceDir | Out-Null
 $cfgPath = Join-Path $ceDir 'config.json'
@@ -159,10 +112,6 @@ if ($running -and $rootChanged) {
   $running | Stop-Process -Force
   $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
   $running = $null
-  # 换盘后旧 root 的 Jupyter 不会再被复用(ce 的同根判定挡掉),留着只是泄漏的孤儿进程 → 直接停
-  Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -match '--ServerApp\.allow_root=True' } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 if ($running) {
   Write-Host "[install] ce 已在运行(PID $($running.Id -join ',')),不重复启动" -ForegroundColor Yellow

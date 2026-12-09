@@ -40,7 +40,7 @@ payload = nacl.secretbox.open(ct, nonce, sharedKey)   // 失败返回 null → �
 
 ## 5. RPC 操作契约(手机 ↔ ce,密文帧内)
 
-手机发 `RPCReq { op, ... }`,ce 回 `RPCResp { ok, data?, error? }`。除特例外,`op` 分两路:文件/终端常规 op(`listDir`/`readFile`/`createDir`/`readFileRange`/`createTerminal`/`deleteFile`/`renameFile`/`saveFile`)由 `bridge.ts` 的 `handleRpc` 分派到本地 Jupyter REST;**大文件分段上传四 op(`uploadBegin`/`uploadChunk`/`uploadEnd`/`uploadAbort`)由 `main.ts` 分派到 `uploads.ts` 直接 `node:fs` 落盘(不走 Jupyter REST)**。特例:`listTerminals`/`deleteTerminal`/`detachTerminal`(`main.ts`,访问 ce 的 terms map)。
+手机发 `RPCReq { op, ... }`,ce 回 `RPCResp { ok, data?, error? }`。常规文件/终端 op(`listDir`/`readFile`/`createDir`/`readFileRange`/`createTerminal`/`deleteFile`/`renameFile`/`saveFile`)由 `bridge.ts` 的 `handleRpc` 分派到本地文件系统(`local-files.ts`)与独立常驻 `pty-host`(`pty-host.ts` / `pty-client.ts`);**大文件分段上传四 op(`uploadBegin`/`uploadChunk`/`uploadEnd`/`uploadAbort`)由 `main.ts` 分派到 `uploads.ts` 直接 `node:fs` 落盘**。特例:`listTerminals`/`deleteTerminal`/`detachTerminal`(`main.ts`,访问 `pty-host` 与 `termRegistry`)。
 
 文件写操作(直连与中继对称,见 `useFiles.ts` ↔ `bridge.ts`):
 
@@ -182,7 +182,7 @@ Jupyter 终端只有数字名且**编号会复用**(杀 5 建 5 还是 "5",重�
    - PreToolUse 本就是 agent 事件 —— 审批请求即「带 reqId 的 PreToolUse 事件」。手机插件据 `tool`+`input` 渲染审批卡
      (如 Write → 读旧文件算 diff;Bash → 显示命令)。`reqId` 是 ce 生成、用于回程配对。
 2. **手机→ce 审批响应** = `RPCReq` 帧(=2),载荷密文 JSON:`{ op:'resolveApproval', reqId, decision:'allow'|'deny' }`。
-   - ce 内联处理(同 `listTerminals`/`butlerStart`,需 dispatcher 上下文、非 JupyterClient):`approvals.resolve(reqId, decision)`。
+   - ce 内联处理(同 `listTerminals`/`butlerStart`,需 dispatcher 上下文、非 HostBackend):`approvals.resolve(reqId, decision)`。
    - ce 回 `RPCResp { ok:true, data:{ resolved:boolean } }`。`resolved:false` = 未命中(幂等:超时后迟到 / 别的手机先解过)→ 不报错。
 3. **ce→手机 resolved 通知** = `AgentEvent` 帧,载荷:`{ kind:'approval_resolved', reqId, resolved:'approved'|'denied' }`。
    - ce 在**任何**结掉 pending 时发(手机人审 resolve / 超时 / cancelAll)。用途:多手机共连时,**没决策的那台手机**

@@ -5,7 +5,7 @@
  *  ~6 份内存拷贝同存(解密/JSON.parse/stringify/转发),几 MB 就能重蹈 readFile OOM
  *  (bridge.ts readFile 2MB 护栏的同一教训);②saveFile 撞 15s fetchTimeout。
  *  ce 直接收段 append 临时文件,内存恒定单段(~512KB),rename 收尾无超时问题。
- *  同 exec 先例:ce 本地能力用 node:* 直做,由 main.ts 分派(不进 JupyterClient 抽象)。
+ *  同 exec 先例:ce 本地能力用 node:* 直做,由 main.ts 分派(不进 HostBackend 抽象)。
  *
  * 协议(见 src/shared/spec.md §5;phone 侧 FilesStore.upload 是对端):
  *  uploadBegin  {path, totalSize}        → {uploadId}  目标同目录建 .ce-upload-{id}.part
@@ -21,8 +21,11 @@
 
 import { randomBytes } from 'node:crypto'
 import { open, readdir, rename, rm, stat } from 'node:fs/promises'
-import { dirname, join, resolve, sep } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import type { RpcRequest, RpcResponse } from './bridge'
+import { resolveInRoot } from './local-files'
+
+export { resolveInRoot }
 
 /** 临时文件过期阈值:超时未活动的 .part 视为孤儿(begin 时清理)。 */
 const MAX_AGE_MS = 60 * 60 * 1000
@@ -42,20 +45,7 @@ interface UploadEntry {
   ts: number
 }
 
-/**
- * 把手机发的 Jupyter 逻辑路径(前导 /,相对 root_dir)解析成 root 内的 OS 绝对路径。
- * 越界(../、绝对路径注入)抛错 —— 直接 fs 写的新增红线:Jupyter REST 时代由 Jupyter
- * 自己兜 root_dir 界,现在 ce 兜。resolve 是词法归一化(不跟 symlink),与 Jupyter
- * PUT 行为同水位,接受。
- */
-export function resolveInRoot(root: string, phonePath: string): string {
-  const rel = phonePath.replace(/^\/+/, '')
-  const abs = resolve(root, rel || '.')
-  if (abs !== root && !abs.startsWith(root + sep)) throw new Error('路径越界:超出机器工作区')
-  return abs
-}
-
-/** 分段上传会话管理。root = Jupyter root_dir 的 OS 路径(main.ts 解析后注入)。 */
+/** 分段上传会话管理。root = 工作根目录 OS 路径(main.ts 解析后注入)。 */
 export class UploadSessions {
   private readonly root: string
   private readonly sessions = new Map<string, UploadEntry>()
