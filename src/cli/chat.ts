@@ -2141,6 +2141,8 @@ export class ChatHub {
     /** 其他电脑连接:B 机可开远程授权,A 机数字人可挂电脑;旧 CE 缺省。 */
     remoteGrantProtocol?: 1
     botComputerProtocol?: 1
+    /** 宿主机实时硬件与进程遥测协议(host.metrics);旧 CE 缺省。 */
+    hostMetricsProtocol?: 1
     people: Array<{ phoneId: string; name: string }>
     commandSandbox: boolean
     workerAccessMode: 'full-access'
@@ -2181,7 +2183,7 @@ export class ChatHub {
       // ce 管辖的 agent 会话(cc-*):平台已知(claude),天然是「已接入候选」
       terminals.push({ id: s.sid, source: 'agent', status: 'connected', reason: 'ce 管辖的 agent 会话(已接入候选)', cwd: s.cwd })
     }
-    return { botProtocol: 1, botPolicyProtocol: 1, botOnboardingProtocol: 1, remoteGrantProtocol: 1 as const, botComputerProtocol: 1 as const, workerAccessMode: 'full-access', people: this.opts.people?.() ?? [], commandSandbox: this.opts.commandSandbox?.() === true, agents, suspects, terminals }
+    return { botProtocol: 1, botPolicyProtocol: 1, botOnboardingProtocol: 1, remoteGrantProtocol: 1 as const, botComputerProtocol: 1 as const, hostMetricsProtocol: 1 as const, workerAccessMode: 'full-access', people: this.opts.people?.() ?? [], commandSandbox: this.opts.commandSandbox?.() === true, agents, suspects, terminals }
   }
 
   private keyOf(gid: string): Uint8Array | null {
