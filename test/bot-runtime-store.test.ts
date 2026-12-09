@@ -25,6 +25,40 @@ function accepted(store: BotRuntimeStore) {
   return { input, task }
 }
 
+test('旧执行设置升级为停用并持久保存，不启用或清空待办与历史', () => {
+  const f = fixture()
+  const { input, task } = accepted(f.store)
+  f.store.saveSettings({ botId: 'modern', mode: 'router-worker', revision: 7, profile: '继续使用新运行时', model: '' })
+  f.store.close()
+  const legacy = { id: 'bot-a', botId: 'bot-a', mode: 'legacy', revision: 3, profile: '保留原人设', model: 'test-model' }
+  const db = new Database(f.path)
+  db.query('INSERT INTO settings(id,bot_id,body) VALUES(?,?,?)').run('bot-a', 'bot-a', JSON.stringify(legacy))
+  db.exec('PRAGMA user_version=6')
+  db.close()
+
+  const upgraded = new BotRuntimeStore(f.path); stores.push(upgraded)
+  expect(upgraded.settings('bot-a')).toMatchObject({ mode: 'disabled', revision: 4, profile: legacy.profile, model: legacy.model })
+  expect(upgraded.enabledBots()).toEqual(['modern'])
+  expect(upgraded.settings('modern')).toMatchObject({ mode: 'router-worker', revision: 7 })
+  expect(upgraded.inbox(input.id)?.text).toBe(input.text)
+  expect(upgraded.task(task.id)?.state).toBe('queued')
+  expect(upgraded.pendingReplies('bot-a')).toHaveLength(1)
+  upgraded.close()
+
+  const again = new BotRuntimeStore(f.path); stores.push(again)
+  expect(again.settings('bot-a')).toMatchObject({ mode: 'disabled', revision: 4 })
+  const check = new Database(f.path, { readonly: true })
+  const stored = JSON.parse((check.query('SELECT body FROM settings WHERE id=?').get('bot-a') as { body: string }).body)
+  expect(stored.mode).toBe('disabled')
+  check.close()
+})
+
+test('持久设置拒绝写回已删除的旧执行模式', () => {
+  const { store } = fixture()
+  expect(() => store.saveSettings({ ...store.settings('bot-a'), mode: 'legacy' } as any)).toThrow(/运行模式无效/)
+  expect(store.settings('bot-a')).toMatchObject({ mode: 'disabled', revision: 0 })
+})
+
 test('文件交付任务必须附真实成果；源附件消息不能跨 owner、Bot 或频道引用', () => {
   const { store } = fixture()
   const ref = { id: 'upload-one', kind: 'upload' as const, botId: 'bot-a', name: 'brief.txt', mime: 'text/plain', size: 1, hash: 'a'.repeat(64) }
@@ -120,7 +154,7 @@ test('升级迁移只执行一次，重启不把新Worker内部消息变成旧�
   store.markReplyAttempted(source.id);store.close()
   const reopened=new BotRuntimeStore(path);stores.push(reopened)
   expect(reopened.replies('bot-a')[0]).not.toHaveProperty('legacyDeliveryRecovery')
-  const db=new Database(path);expect(db.query('PRAGMA user_version').get()).toEqual({user_version:6});db.close()
+  const db=new Database(path);expect(db.query('PRAGMA user_version').get()).toEqual({user_version:7});db.close()
 })
 
 test('旧设置里的手写经验一次性迁进经验表：保留历史，展示不算采用',()=>{
@@ -135,5 +169,5 @@ test('旧设置里的手写经验一次性迁进经验表：保留历史，展�
   reopened.close()
   const again=new BotRuntimeStore(path);stores.push(again)
   expect(again.experiences('bot-a')).toHaveLength(1)
-  const check=new Database(path);expect(check.query('PRAGMA user_version').get()).toEqual({user_version:6});check.close()
+  const check=new Database(path);expect(check.query('PRAGMA user_version').get()).toEqual({user_version:7});check.close()
 })

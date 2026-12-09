@@ -2,6 +2,10 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { decodeFrame, encodeFrame, FrameType } from '../shared/frame'
 import { GroupRegistry } from './groups'
+import { RelayCustodyController } from './messaging/custody'
+import { MessagingControl } from './messaging/control'
+import { LocalSqliteControlStore } from './messaging/control-store'
+import { RelayMessagingEventsController } from './messaging/events'
 
 /** state 加密格式版本(AES-256-GCM)。 */
 const STATE_CRYPTO_VERSION = 1
@@ -96,22 +100,47 @@ function cliLeftNotice(): string {
  */
 export class Hub {
   private sessions = new Map<string, Session>()
-  private wsMeta = new Map<RelayWS, { sid: string; role: 'cli' | 'phone' | 'guest'; phoneId?: string; cid?: string; groupId?: string }>()
+  private wsMeta = new Map<RelayWS, { sid: string; role: 'cli' | 'phone' | 'guest'; connectionId:string;phoneId?: string; cid?: string; groupId?: string }>()
   private cidToEntry = new Map<string, PersistEntry>()
   private statePath: string | null
   private readonly maxEntries: number
   private readonly stateKey: Buffer | null
   /** 群聊注册表(statePath 为空则不启用;groupsPath 缺省 = statePath 同目录 groups-state.json)。 */
   readonly groups: GroupRegistry | null
+  readonly custody: RelayCustodyController | null
+  readonly messagingEvents:RelayMessagingEventsController|null
+  private closed=false
+  private readonly localControl?:LocalSqliteControlStore
 
-  constructor(statePath?: string, maxEntries = 1000, stateKey?: Buffer | null, groupsPath?: string) {
+  constructor(statePath?: string, maxEntries = 1000, stateKey?: Buffer | null, groupsPath?: string,control?:MessagingControl) {
     this.statePath = statePath ?? null
     this.maxEntries = maxEntries
     this.stateKey = stateKey ?? null
     this.loadState()
+    const messagingControl=statePath?(control??new MessagingControl(this.localControl=new LocalSqliteControlStore(`${statePath}.control.sqlite`))):undefined
+    this.custody = statePath ? new RelayCustodyController(`${statePath}.messaging.sqlite`,{
+      meta:socket=>{
+        const connection=this.wsMeta.get(socket)
+        if(!connection)return undefined
+        const sessionDeviceId=connection.role==='phone' ? [...this.cidToEntry].find(([,entry])=>entry.sid===connection.sid)?.[0] : undefined
+        return {...connection,sessionDeviceId}
+      },
+      deviceSocket:deviceId=>{const entry=this.cidToEntry.get(deviceId);return entry ? this.sessions.get(entry.sid)?.cli ?? undefined : undefined},
+      send:(socket,envelope)=>{try{socket.send(JSON.stringify({type:FrameType.GroupFrame,payload:Buffer.from(JSON.stringify(envelope)).toString('base64')}))}catch{}},
+      history:(ownerId,roomId,throughSeq)=>{if(!this.groups)throw new Error('groups unavailable');return this.groups.custodyHistory(ownerId,roomId,throughSeq)},
+      ownsRoom:(ownerId,roomId)=>this.groups?.ownsRoom(ownerId,roomId)===true,
+      onStored:ack=>this.groups?.onCustodyStored(ack),
+      onPresence:ownerId=>this.groups?.notifyStoragePresence(ownerId),
+      isPublished:async(ownerId,roomId,eventId,digest)=>this.groups?.custodyPublished(ownerId,roomId,eventId,digest)===true||await this.messagingEvents?.authority.published(ownerId,roomId,eventId,digest)===true,
+      deviceTrust:ownerId=>this.messagingEvents!.authority.trust(ownerId),
+    },2000,messagingControl) : null
     this.groups =
       statePath && groupsPath !== null
         ? new GroupRegistry({
+            custody:this.custody ?? undefined,
+            control:messagingControl,
+            authorizeOwner: (ws, ownerId) => { const meta=this.wsMeta.get(ws);return meta?.role==='cli'&&[...(this.sessions.get(meta.sid)?.phones.values()??[])].includes(ownerId) },
+            signedState: roomId => this.messagingEvents!.control.room(roomId),
             meta: (ws) => {
               const m = this.wsMeta.get(ws)
               return m ? { role: m.role, phoneId: m.phoneId, cid: m.cid } : undefined
@@ -144,7 +173,21 @@ export class Hub {
             },
           })
         : null
+    this.messagingEvents=this.groups?new RelayMessagingEventsController({path:`${statePath}.events.sqlite`,control:messagingControl,ctx:{
+      meta:socket=>this.wsMeta.get(socket),
+      send:(socket,envelopeJson)=>{try{socket.send(JSON.stringify({type:FrameType.GroupFrame,payload:Buffer.from(envelopeJson).toString('base64')}))}catch{}},
+      ownsRoom:(socket,roomId)=>{const meta=this.wsMeta.get(socket);return meta?.role==='phone'&&!!meta.phoneId&&this.groups!.ownsRoom(meta.phoneId,roomId)},
+      isMember:(socket,roomId,memberId)=>this.groups!.connectionIsMember(socket,roomId,memberId),
+      roomState:roomId=>this.groups!.controlRoomState(roomId),
+      hydrateEvent:(ownerId,roomId,eventId,digest)=>this.custody!.readPublished(ownerId,roomId,eventId,digest),
+      onControlCommitted:state=>this.groups!.fenceSignedRoom(state),
+      publishEvent:envelope=>this.custody!.publishAccepted(envelope),
+      ensureDurableEvent:envelope=>this.custody!.ensureOnlineDurable({...envelope,metadata:{...envelope.metadata,pendingPublication:true}}),
+      hasReadyCustody:ownerId=>this.custody!.hasReadyCustody(ownerId),
+    }}):null
   }
+  close():void { if(this.closed)return;this.closed=true;this.custody?.close();this.messagingEvents?.close();this.localControl?.close() }
+  onPong(socket:RelayWS):void { if(!this.closed)this.custody?.touch(socket) }
 
   /** state 文件权限 0600(防其他用户读 token)。 */
   private ensurePerms(): void {
@@ -226,6 +269,11 @@ export class Hub {
       s = { sid, token, cli, phones: new Map(), phoneBuffer: [], cliBuffer: [], directedBuffer: new Map() }
       this.sessions.set(sid, s)
     } else {
+      if(s.cli && s.cli!==cli) {
+        this.custody?.onClose(s.cli)
+        this.groups?.onClose(s.cli)
+        this.wsMeta.delete(s.cli)
+      }
       s.cli = cli // ce 重连:更新 socket
       // 补发 phone 在 ce 断线期间发的消息(含握手 phonePub);否则 ce 错过握手 → 后续解密全失败。
       // ★ 必须延后一拍(macrotask):server.ts 在 register 返回后才发 'registered',而 ce 端
@@ -246,7 +294,7 @@ export class Hub {
         }
       }, 0)
     }
-    this.wsMeta.set(cli, { sid, role: 'cli', cid })
+    this.wsMeta.set(cli, { sid, role: 'cli', cid,connectionId:randId() })
     return { sid, token }
   }
 
@@ -272,7 +320,7 @@ export class Hub {
       }
     }
     s.phones.set(phone, phoneId)
-    this.wsMeta.set(phone, { sid, role: 'phone', phoneId })
+    this.wsMeta.set(phone, { sid, role: 'phone', phoneId,connectionId:randId() })
     // ce 当前离线(session 在但 cli 断着):立即告知新接入的 phone(复用 cliLeft 明文通知)。
     // 不发则 phone 以为对端在,握手/RPC 全缓冲等 ce 回来 → 连接期只能 15s 超时,无从分辨
     // 「被控机不在线」(2026-09-21:手机端据 cliLeft 快速失败并给准确话术)。ce 回来后正常握手。
@@ -309,8 +357,10 @@ export class Hub {
 
   /** src 发来一条消息:按 role 路由(负载透传,不解密)。 */
   onMessage(src: RelayWS, data: string): void {
+    if(this.closed)return
     const meta = this.wsMeta.get(src)
     if (!meta) return
+    this.custody?.touch(src)
     // 群聊帧(GroupFrame=9):信封明文,委托 GroupRegistry(正文密文,本层不解析)。
     // 置于 session 路由之前:群跨 session,不走 phone↔ce 隧道。
     if (this.groups) {
@@ -318,6 +368,8 @@ export class Hub {
         const frame = decodeFrame(new TextEncoder().encode(data))
         if (frame.type === FrameType.GroupFrame) {
           const envelopeJson = new TextDecoder().decode(frame.payload)
+          if(this.custody?.handle(src,JSON.parse(envelopeJson)))return
+          if(this.messagingEvents?.handle(src,JSON.parse(envelopeJson)))return
           this.groups.handle(src, envelopeJson)
           return
         }
@@ -399,6 +451,7 @@ export class Hub {
   onClose(src: RelayWS): void {
     const meta = this.wsMeta.get(src)
     if (!meta) return
+    if(!this.closed)this.custody?.onClose(src)
     if (meta.role !== 'guest') {
       const s = this.sessions.get(meta.sid)
       if (s) {
@@ -438,7 +491,7 @@ export class Hub {
   guestJoin(ws: RelayWS, code: string): { ok: true; groupId: string; memberId: string; groupName: string } | { ok: false; error: string } {
     if (!this.groups) return { ok: false, error: '群注册表未启用' }
     const r = this.groups.guestHello(code, ws)
-    if (r.ok) this.wsMeta.set(ws, { sid: 'guest', role: 'guest', groupId: r.groupId })
+    if (r.ok) this.wsMeta.set(ws, { sid: 'guest', role: 'guest', groupId: r.groupId,connectionId:randId() })
     return r
   }
 }

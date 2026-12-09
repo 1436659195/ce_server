@@ -45,15 +45,41 @@ function fixture(createClient?: (role: 'router' | 'worker' | 'memory', options: 
   return { service, store, bot, probe, failProbe: () => { probeError = new Error('probe unavailable') } }
 }
 
+test('未启用的数字人保持 disabled，不能接收执行输入', () => {
+  const f = fixture()
+  expect(f.store.settings('bot')).toMatchObject({ mode: 'disabled', revision: 0 })
+  expect(f.service.enabled('bot')).toBe(false)
+  expect(() => f.service.receive('bot', { groupId: 'dm', seq: 1, senderId: 'owner', memberId: 'owner-member', text: '不能自动执行', createdAt: 1 })).toThrow(/未开启/)
+  expect(f.store.messages('bot')).toHaveLength(0)
+})
+
+test('旧执行模式不再是有效配置，非法请求不能改变持久配置', async () => {
+  const f = fixture()
+  const before = f.store.settings('bot')
+  await expect(f.service.configure('bot', 'owner', 0, { mode: 'legacy' } as any)).rejects.toThrow(/运行模式无效/)
+  expect(f.store.settings('bot')).toEqual(before)
+  expect(f.service.enabled('bot')).toBe(false)
+})
+
+test('注销持久停用 Runtime，重复注销不会产生新版本', async () => {
+  const f = fixture()
+  f.store.saveSettings({ ...f.store.settings('bot'), mode: 'router-worker', revision: 4 })
+  await f.service.retireBot('bot')
+  expect(f.store.settings('bot')).toMatchObject({ mode: 'disabled', revision: 5 })
+  expect(f.service.enabled('bot')).toBe(false)
+  await f.service.retireBot('bot')
+  expect(f.store.settings('bot')).toMatchObject({ mode: 'disabled', revision: 5 })
+})
+
 test('同一 Bot 的探测在途时拒绝并发配置，后续重试使用新版本', async () => {
   const f = fixture()
   const enabling = f.service.configure('bot', 'owner', 0, { mode: 'router-worker' })
-  await expect(f.service.configure('bot', 'owner', 0, { mode: 'legacy', profile: '新偏好' })).rejects.toThrow(/正在更新/)
+  await expect(f.service.configure('bot', 'owner', 0, { mode: 'disabled', profile: '新偏好' })).rejects.toThrow(/正在更新/)
   expect(f.store.settings('bot').revision).toBe(0)
   f.probe.release()
   expect((await enabling).settings).toMatchObject({ mode: 'router-worker', revision: 1 })
-  const latest = await f.service.configure('bot', 'owner', 1, { mode: 'legacy', profile: '新偏好' })
-  expect(latest.settings).toMatchObject({ mode: 'legacy', profile: '新偏好', revision: 2 })
+  const latest = await f.service.configure('bot', 'owner', 1, { mode: 'disabled', profile: '新偏好' })
+  expect(latest.settings).toMatchObject({ mode: 'disabled', profile: '新偏好', revision: 2 })
 })
 
 test('异步探测后的提交不能覆盖已更新的持久配置', async () => {
@@ -62,7 +88,17 @@ test('异步探测后的提交不能覆盖已更新的持久配置', async () =>
   f.store.saveSettings({ ...f.store.settings('bot'), revision: 1, profile: '较新的持久配置' })
   f.probe.release()
   await expect(enabling).rejects.toThrow(/配置或权限已变化/)
-  expect(f.store.settings('bot')).toMatchObject({ mode: 'legacy', revision: 1, profile: '较新的持久配置' })
+  expect(f.store.settings('bot')).toMatchObject({ mode: 'disabled', revision: 1, profile: '较新的持久配置' })
+})
+
+test('宿主在异步探测期间解绑时，配置不能提交或开启执行', async () => {
+  const f = fixture()
+  let detached = false
+  const enabling = f.service.configure('bot', 'owner', 0, { mode: 'router-worker' }, () => { if (detached) throw new Error('executor_detached') })
+  detached = true
+  f.probe.release()
+  await expect(enabling).rejects.toThrow('executor_detached')
+  expect(f.store.settings('bot')).toMatchObject({ mode: 'disabled', revision: 0 })
 })
 
 test('探测期间权限变化时不启用旧配置，失败后释放配置锁', async () => {
@@ -71,7 +107,7 @@ test('探测期间权限变化时不启用旧配置，失败后释放配置锁',
   f.bot.policyRevision++
   f.probe.release()
   await expect(enabling).rejects.toThrow(/配置或权限已变化/)
-  expect(f.store.settings('bot').mode).toBe('legacy')
+  expect(f.store.settings('bot').mode).toBe('disabled')
   expect((await f.service.configure('bot', 'owner', 0, { profile: '重新核对后的偏好' })).settings.revision).toBe(1)
 })
 
@@ -81,7 +117,7 @@ test('探测失败不遗留配置锁，owner 可以继续编辑配置', async ()
   const enabling = f.service.configure('bot', 'owner', 0, { mode: 'router-worker' })
   f.probe.release()
   await expect(enabling).rejects.toThrow('probe unavailable')
-  expect((await f.service.configure('bot', 'owner', 0, { profile: '继续使用旧模式' })).settings).toMatchObject({ mode: 'legacy', revision: 1 })
+  expect((await f.service.configure('bot', 'owner', 0, { profile: '保持停用' })).settings).toMatchObject({ mode: 'disabled', revision: 1 })
 })
 
 test('切换期新消息显式失败，启用后只能由 owner 按原消息重试一次', async () => {
@@ -118,7 +154,7 @@ test('切换期新消息显式失败，启用后只能由 owner 按原消息重�
   const send = (seq: number) => f.service.receive('bot', { groupId: 'dm', seq, senderId: 'owner', memberId: 'owner-member', text: `调查功能 ${seq}`, createdAt: Date.now() })
   send(1)
   await waitFor(() => f.store.runs().some(run => run.state === 'running'))
-  const disabling = f.service.configure('bot', 'owner', 1, { mode: 'legacy' })
+  const disabling = f.service.configure('bot', 'owner', 1, { mode: 'disabled' })
   let failed!: RuntimeInbox
   try {
     await waitFor(() => closeStarted)
@@ -131,7 +167,7 @@ test('切换期新消息显式失败，启用后只能由 owner 按原消息重�
     await expect(f.service.control('bot', 'owner', { action: 'retry_input', inputId: failed.id, requestId: 'during-switch' })).rejects.toThrow(/等待切换/)
     await Bun.sleep(30)
   } finally { closing.release() }
-  expect((await disabling).settings.mode).toBe('legacy')
+  expect((await disabling).settings.mode).toBe('disabled')
   expect(workers).toBe(1)
   expect(f.store.runs().every(run => run.state === 'exited')).toBe(true)
   expect(f.store.tasks().some(task => task.state === 'running')).toBe(false)

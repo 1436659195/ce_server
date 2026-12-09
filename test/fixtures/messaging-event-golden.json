@@ -1,0 +1,40 @@
+{
+  "ownerSeedHex": "0000000000000000000000000000000000000000000000000000000000000000",
+  "deviceSeedHex": "0101010101010101010101010101010101010101010101010101010101010101",
+  "ownerSigningPublicKey": "O2onvM62pC1io6jQKm8Nc2UyFXcd4kOmOsBIoYtZ2ik=",
+  "canonicalUtf8": "[\"ce.im.event\",1,\"evt_269bb964be4b611279229a3be33d1433e18eeb5d49492949dfcb6fb05ffd2590\",\"room\",\"account\",\"device\",\"operation\",1,1,1,1,1,1,null,\"text\",[\"member\"],\"039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81\",\"AQID\",null,[\"ce.im.device-authorization\",1,\"owner\",\"account\",\"device\",\"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=\",\"zo060cy2M+x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk=\",1,100,10000,\"if0yaIHJwMSbE9N8+qxK6LqDV44ycCMkrEmgRwyEGjwwW9lmIRHxM/XduXyefO3siG2v+FKx0UxlZ3BxOpi8Dw==\"]]",
+  "event": {
+    "version": 1,
+    "roomId": "room",
+    "authorAccountId": "account",
+    "authorDeviceId": "device",
+    "opKey": "operation",
+    "membershipEpoch": 1,
+    "keyEpoch": 1,
+    "controlVersion": 1,
+    "controlIndex": 1,
+    "lamportTs": 1,
+    "deviceCounter": 1,
+    "previousEventDigest": null,
+    "messageClass": "text",
+    "routes": [
+      "member"
+    ],
+    "ciphertext": "AQID",
+    "certificate": {
+      "version": 1,
+      "ownerId": "owner",
+      "accountId": "account",
+      "deviceId": "device",
+      "signingPublicKey": "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+      "encryptionPublicKey": "zo060cy2M+x7cMF4FKXHbs0CloUFDTRHRboFhw5YfVk=",
+      "serial": 1,
+      "issuedAt": 100,
+      "expiresAt": 10000,
+      "signature": "if0yaIHJwMSbE9N8+qxK6LqDV44ycCMkrEmgRwyEGjwwW9lmIRHxM/XduXyefO3siG2v+FKx0UxlZ3BxOpi8Dw=="
+    },
+    "eventId": "evt_269bb964be4b611279229a3be33d1433e18eeb5d49492949dfcb6fb05ffd2590",
+    "ciphertextDigest": "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81",
+    "signature": "4LNOjkl6CvwmNUOStWNzWm6R2qrmfHnxU8SYG6LS8MOXvNJ6rDRJr13n4yd7WY4pze/mA9Sa80/nhthYu1PJCg=="
+  }
+}

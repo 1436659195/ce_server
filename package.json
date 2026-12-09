@@ -1,6 +1,6 @@
 {
   "name": "ce-server",
-  "version": "0.1.0-directory-approval",
+  "version": "0.1.0-v3-experience-peer.20261207.1",
   "private": true,
   "type": "module",
   "description": "Coding Everywhere 中继 + ce CLI(TS,Bun 构建)",

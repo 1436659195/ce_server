@@ -30,8 +30,9 @@ function fixture(args: Record<string,unknown> = {}) {
  }})
  store.saveSettings({...store.settings('b'),mode:'router-worker',profile:'PRIVATE PROFILE SECRET',revision:1})
  const register=(id='g',patch:Record<string,unknown>={})=>service.registerConversation('b',{id,botId:'b',kind:'group',name:id,ownerPhoneId:'owner',epoch:1,revision:0,active:true,fromSeq:0,rolesReady:true,roles:[{botId:'b',memberId:'mb',machineId:'machine',name:'B',role:'',description:'',revision:0}],members:[{memberId:'human',name:'Owner',human:true,phoneId:'SECRET PHONE'}, {memberId:'mb',name:'B',botId:'b',machineId:'machine',human:false,privateProfile:'DO NOT DISCLOSE'}],...patch} as any)
+ service.configureGroupChat({verifyGroupObservation:(_botId,input)=>input.author==='human'&&input.senderId==='owner'&&input.memberId==='human'&&input.sourceMessageRef===`fixture:${input.groupId}:${input.seq}`,publishActivity:async()=>{}})
  register();register('other')
- const send=async(groupId='g')=>{const m=service.receive('b',{groupId,seq:Date.now(),text:'查看成员资料',senderId:'owner',memberId:'human',createdAt:Date.now(),mentioned:true});await until(()=>store.inbox(m.id)?.state==='routed')}
+ const send=async(groupId='g')=>{const seq=Date.now();const m=service.receive('b',{groupId,seq,sourceMessageRef:`fixture:${groupId}:${seq}`,author:'human',text:'查看成员资料',senderId:'owner',memberId:'human',createdAt:Date.now(),mentioned:true});await until(()=>store.inbox(m.id)?.state==='routed')}
  cleanups.push(async()=>{await service.close();store.close();rmSync(dir,{recursive:true,force:true})})
  return {store,service,register,send,results,errors,toolSets}
 }
@@ -40,7 +41,7 @@ test('Router exposes independent member tool alongside chat history',()=>{
 })
 test('current group query returns humans and public Bot fields without private identity or profile',async()=>{
  const f=fixture();await f.send();expect(f.errors).toEqual([]);expect(f.results[0]).toMatchObject({conversationId:'g',members:[{memberId:'human',human:true},{memberId:'mb',botId:'b',role:'',description:'',roleStatus:'unset',descriptionStatus:'unset'}],completeness:'complete'})
- expect(JSON.stringify(f.results)).not.toContain('SECRET');expect(JSON.stringify(f.results)).not.toContain('DO NOT DISCLOSE');expect(f.toolSets.some(s=>s.length===0)).toBe(true);expect(f.toolSets.some(s=>s.includes('group_members')&&s.includes('chat_search'))).toBe(true)
+ expect(JSON.stringify(f.results)).not.toContain('SECRET');expect(JSON.stringify(f.results)).not.toContain('DO NOT DISCLOSE');expect(f.toolSets.some(s=>s.length===0)).toBe(false);expect(f.toolSets.some(s=>s.includes('group_members')&&s.includes('chat_search'))).toBe(true)
  const source=f.store.conversations.policy('b',f.results[0].id)!;expect(source.audiences).toContain('g@1');expect(source.audiences).not.toContain('other@1')
 })
 test('owner DM can explicitly query a joined group, group cannot query another group',async()=>{

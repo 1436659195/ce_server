@@ -9,7 +9,15 @@ import { checkCodexProtocol, cliVersion, compatibilityKey, compatibleCapabilitie
 /** The installed CLI must expose these protocol capabilities; its version is diagnostic only. */
 export interface CodexToolSpec { name: string; description: string; inputSchema: Record<string, unknown> }
 export interface CodexToolCall { threadId: string; turnId: string; callId: string; tool: string; arguments: Record<string, unknown> }
-export interface CodexTurn { id: string; status: string; error?: { message?: string } | null; items?: Array<Record<string, unknown>> }
+export interface CodexTurnUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedTokens?: number
+  totalTokens: number
+  estCostUsd?: number
+  model?: string
+}
+export interface CodexTurn { id: string; status: string; error?: { message?: string } | null; items?: Array<Record<string, unknown>>; usage?: CodexTurnUsage }
 export interface CodexNotification { method: string; params: Record<string, unknown> }
 export interface CodexActiveTurn { threadId: string; turnId: string; done: Promise<CodexTurn> }
 /** 只有宿主显式构造此类型才会产生多模态内容；普通文件正文永远按文本处理。 */
@@ -55,6 +63,7 @@ export class CodexAppServer {
   private failure?: Error
   private version = 'unknown'
   private excludeTurns = false
+  private threadUsage = new Map<string, CodexTurnUsage>()
   constructor(private readonly options: Options) {}
 
   get closed(): boolean { return this.exited }
@@ -70,7 +79,7 @@ export class CodexAppServer {
     if (this.closing) throw this.failure ?? new Error('Codex app-server 已关闭')
     this.exited = false
     this.process = spawn(command[0], command.slice(1), {
-      cwd: this.options.cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32',
+      cwd: this.options.cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true,
       env: { ...process.env, NO_COLOR: '1' },
     })
     this.exitPromise = new Promise(resolve => {
@@ -278,10 +287,17 @@ export class CodexAppServer {
         return
       }
     }
+    if (event.method === 'thread/tokenUsage/updated') {
+      const p = event.params as { threadId?: string; tokenUsage?: Record<string, unknown>; usage?: Record<string, unknown> }
+      const raw = (p.tokenUsage as Record<string, unknown> | undefined)?.last ?? p.tokenUsage ?? p.usage
+      const parsed = this.extractUsage(raw as Record<string, unknown> | undefined)
+      if (typeof p.threadId === 'string' && parsed) this.threadUsage.set(p.threadId, parsed)
+    }
     if (event.method === 'turn/started' || event.method === 'turn/completed') {
       const p = event.params as { threadId: string; turn: CodexTurn }
       if (typeof p.threadId === 'string' && typeof p.turn?.id === 'string') {
-        p.turn = this.safeTurn(p.turn)
+        const turnUsage = this.extractUsage(p.turn.usage as unknown as Record<string, unknown> | undefined) ?? this.threadUsage.get(p.threadId)
+        p.turn = this.safeTurn(turnUsage ? { ...p.turn, usage: turnUsage } : p.turn)
         const key = this.turnKey(p.threadId, p.turn.id)
         if (event.method === 'turn/completed') {
           this.finished.set(key, p.turn)
@@ -292,6 +308,23 @@ export class CodexAppServer {
       }
     }
     try { this.options.onNotification?.(event) } catch { /* 观察者错误不能破坏 RPC 接收循环。 */ }
+  }
+
+  private extractUsage(raw: Record<string, unknown> | undefined): CodexTurnUsage | undefined {
+    if (!raw || typeof raw !== 'object') return undefined
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0)
+    const inputTokens = num(raw.inputTokens ?? raw.input_tokens)
+    const outputTokens = num(raw.outputTokens ?? raw.output_tokens)
+    const cachedTokens = num(raw.cachedTokens ?? raw.cached_input_tokens ?? raw.cachedInputTokens)
+    const totalTokens = num(raw.totalTokens ?? raw.total_tokens) || inputTokens + outputTokens
+    if (totalTokens <= 0 && inputTokens <= 0 && outputTokens <= 0) return undefined
+    return {
+      inputTokens,
+      outputTokens,
+      ...(cachedTokens > 0 ? { cachedTokens } : {}),
+      totalTokens,
+      ...(this.options.model ? { model: this.options.model } : {}),
+    }
   }
 
   private safeTurn(turn: CodexTurn): CodexTurn {

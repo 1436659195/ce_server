@@ -2,6 +2,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRelayServer } from './server'
 import { Hub, deriveStateKey } from './hub'
+import { configuredMessagingControl } from './messaging/control'
 
 // 日志统一带本地时间戳:relay.log 原先无时间戳,故障窗口只能靠文件 mtime 猜(9-19 事故排查痛点)。
 const ts = (): string => {
@@ -45,7 +46,8 @@ const stateKey = process.env.RELAY_STATE_KEY ? deriveStateKey(process.env.RELAY_
 if (!stateKey) {
   console.warn('[relay] ⚠ 未设 RELAY_STATE_KEY,relay-state.json 明文存 token(生产建议设)')
 }
-const hub = new Hub(statePath, 1000, stateKey, join(dirname(statePath), 'groups-state.json'))
+const control = await configuredMessagingControl()
+const hub = new Hub(statePath, 1000, stateKey, join(dirname(statePath), 'groups-state.json'),control)
 // --rotate:一次性维护,重置所有 token 后退出(手机需重新扫码)。
 if (process.argv.includes('--rotate')) {
   hub.rotateTokens()

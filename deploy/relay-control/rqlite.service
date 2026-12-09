@@ -1,0 +1,25 @@
+[Unit]
+Description=CE Relay consensus control store (rqlite v10.8.1)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ce-relay-control
+Group=ce-relay-control
+EnvironmentFile=/etc/ce-relay-control/node.env
+ExecStart=/opt/ce-relay-control/v10.8.1/rqlited -node-id=${RQLITE_NODE_ID} -http-addr=${RQLITE_HTTP_ADDR} -http-adv-addr=${RQLITE_HTTP_ADV_ADDR} -raft-addr=${RQLITE_RAFT_ADDR} -raft-adv-addr=${RQLITE_RAFT_ADV_ADDR} -http-ca-cert=/etc/ce-relay-control/cluster-ca.crt -http-cert=/etc/ce-relay-control/http.crt -http-key=/etc/ce-relay-control/http.key -node-cert=/etc/ce-relay-control/node.crt -node-key=/etc/ce-relay-control/node.key -node-ca-cert=/etc/ce-relay-control/cluster-ca.crt -node-verify-client -auth=/etc/ce-relay-control/auth.json -bootstrap-expect=3 -join=${RQLITE_JOIN_ADDRS} -join-as=${RQLITE_JOIN_USER} /var/lib/ce-relay-control
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+UMask=0077
+StateDirectory=ce-relay-control
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/ce-relay-control
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

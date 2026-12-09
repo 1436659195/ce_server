@@ -47,7 +47,7 @@ function run(
   timeout = ITEM_TIMEOUT_MS
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout, maxBuffer: 1 << 16 }, (err, stdout, stderr) => {
+    execFile(cmd, args, { timeout, maxBuffer: 1 << 16, windowsHide: true }, (err, stdout, stderr) => {
       if (err) {
         const e = err as NodeJS.ErrnoException
         const exitCode = e.code === 'ENOENT' ? 127 : typeof e.code === 'number' ? e.code : 1

@@ -110,7 +110,7 @@ function npmGuidance(): string {
 /** 探测 npm --version(10s 超时;win 走 shell 解析 npm.cmd)。不可用 → 抛带指引的错误。 */
 export async function ensureNpm(log: (line: string) => void): Promise<void> {
   const win = process.platform === 'win32'
-  const child = spawn('npm', ['--version'], { shell: win, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn('npm', ['--version'], { shell: win, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
   const verdict = await new Promise<string | null>((res) => {
     let out = ''
     const timer = setTimeout(() => { try { child.kill() } catch { /* */ } res(null) }, 10_000)
@@ -124,7 +124,7 @@ export async function ensureNpm(log: (line: string) => void): Promise<void> {
 
 /** spawn 跑命令并收集合并输出;exit 非零 → 抛(带输出尾部,排障可见)。 */
 async function runCollect(cmd: string, args: string[], opts: { cwd?: string; shell?: boolean; timeoutMs?: number }): Promise<string> {
-  const child = spawn(cmd, args, { cwd: opts.cwd, shell: opts.shell ?? false, stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(cmd, args, { cwd: opts.cwd, shell: opts.shell ?? false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
   return await new Promise<string>((res, rej) => {
     let buf = ''
     const timer = opts.timeoutMs ? setTimeout(() => { try { child.kill() } catch { /* */ } rej(new Error(`${cmd} 超时(${Math.round(opts.timeoutMs! / 1000)}s)`)) }, opts.timeoutMs) : null

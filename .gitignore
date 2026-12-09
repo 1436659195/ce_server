@@ -7,6 +7,7 @@ dist/
 # Runtime state(含会话 token,绝不进 git)
 relay-state.json
 relay-state.json.bak-*
+relay-state.json.*.sqlite*
 .relay.pid
 
 # 启动配置(含加密密钥,绝不进 git;模板见 .env.example)

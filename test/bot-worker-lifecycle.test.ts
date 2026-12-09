@@ -93,7 +93,7 @@ function fixture(decisions: Array<Record<string, unknown>>, optionsOrDelay: Fixt
           workerPayloads.push(text)
           if (options.finishBeforeTurnReturn) {
             const task = JSON.parse(text).task
-            await opts.onToolCall({ threadId, turnId: 'turn-worker', callId: 'early-finish', tool: 'work_finish', arguments: { revision: task.revision, text: '已完成', artifactIds: [], checks: ['核对'] } })
+            await opts.onToolCall({ threadId, turnId: 'turn-worker', callId: 'early-finish', tool: 'work_finish', arguments: { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: task.revision, text: '已完成', artifactIds: [], checks: ['核对'] } })
             return { threadId, turnId: 'turn-worker', done: Promise.resolve({ id: 'turn-worker', status: 'completed' }) }
           }
           return { threadId, turnId: 'turn-worker', done: new Promise<CodexTurn>(r => { workerDone = clientDone = r }) }
@@ -126,7 +126,7 @@ test('CLI 升级后原 Session 恢复失败，保留卷宗且不自动新开重�
   const f=fixture(decisions,{resumeFailure:'Codex thread/resume 接口不兼容'})
   f.send(1,'整理材料');await waitFor(()=>f.started()===1)
   const first=f.store.tasks(f.bot.botId)[0]
-  await f.workerCall('work_finish',{revision:first.revision,text:'材料已整理',artifactIds:[],checks:['核对']})
+  await f.workerCall('work_finish',{noLessonReason:'本次仅按既有步骤核对材料，没有新增可复用方法。',revision:first.revision,text:'材料已整理',artifactIds:[],checks:['核对']})
   f.complete();await waitFor(()=>f.workerCloses()===1)
   const originalThread=f.store.runs(f.bot.botId).find(r=>r.taskId===first.id)?.threadId
   // 会话属于工单:续接另一个工单的会话必须显式点名,不再靠"同卷宗"隐式继承。
@@ -167,7 +167,7 @@ for (const fullAccess of [false, true]) test(`工具参数升级后在原卷宗�
     finish.inputSchema = oldSchema
     f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
     const first = f.store.tasks()[0]
-    await f.workerCall('work_finish', { revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对材料'] })
+    await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对材料'] })
     f.complete(); await waitFor(() => f.workerCloses() === 1)
 
     finish.inputSchema = currentSchema
@@ -184,7 +184,7 @@ for (const fullAccess of [false, true]) test(`工具参数升级后在原卷宗�
     await waitFor(() => f.store.operation(op.operationId)?.state === 'completed')
     const poll = await f.workerCall('project_poll', { operationId: op.operationId }) as { result: string }
     const { artifactId } = JSON.parse(poll.result)
-    await f.workerCall('work_finish', { revision: 1, text: '请看附件。', artifactIds: [artifactId], checks: ['读取核对'], artifactSummaries: [{ artifactId, summary: '材料结论TXT', requirements: ['交付报告'], checks: ['读取核对'], limitations: [] }] })
+    await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '请看附件。', artifactIds: [artifactId], checks: ['读取核对'], artifactSummaries: [{ artifactId, summary: '材料结论TXT', requirements: ['交付报告'], checks: ['读取核对'], limitations: [] }] })
     f.complete(); await waitFor(() => f.workerCloses() === 2 && f.sent.includes('请看附件。'))
     const reply = f.store.replies(f.bot.botId).find(r => r.author === 'router' && r.artifactIds?.includes(artifactId))!
     expect(reply.state).toBe('sent')
@@ -203,7 +203,7 @@ test('同一卷宗的后续工单新开会话，仍带入卷宗上下文', async
   const f = fixture(decisions)
   f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
   const first = f.store.tasks()[0]
-  await f.workerCall('work_finish', { revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   decisions.push({ ...start, newCase: undefined, caseId: first.caseId, relation: 'revision' })
   f.send(2, '继续核对'); await waitFor(() => f.started() === 2)
@@ -219,7 +219,7 @@ test('工具描述变化也使旧会话失效，不仅比较工具名称', async
   const f = fixture(decisions)
   f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
   const first = f.store.tasks()[0]
-  await f.workerCall('work_finish', { revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   try {
     report.description += ' 新规则：报告须标出尚未验证的事实。'
@@ -234,7 +234,7 @@ test('只有固定执行规则变化时也不续接旧会话', async () => {
   const f = fixture(decisions, { fullAccess: true })
   f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
   const first = f.store.tasks()[0]
-  await f.workerCall('work_finish', { revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   const policy = workerPolicy.workerExecutionPolicy(f.bot.directory)
   const changed = spyOn(workerPolicy, 'workerExecutionPolicy').mockReturnValue({ ...policy, instructions: policy.instructions + '\n新增宿主固定执行规则。' })
@@ -251,7 +251,7 @@ test('挂载其他电脑改变工具和执行规则时在原卷宗新开会话',
   const f = fixture(decisions, { fullAccess: true })
   f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
   const first = f.store.tasks()[0]
-  await f.workerCall('work_finish', { revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   f.bot.computers = [{ id: 'remote', label: '其他电脑', directory: '/project', directoryAbs: '/project' }]
   decisions.push({ ...start, newCase: undefined, caseId: first.caseId, relation: 'revision' })
@@ -266,7 +266,7 @@ test('执行平台切换时不把旧平台线程交给新平台恢复', async ()
   const f = fixture(decisions)
   f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
   const first = f.store.tasks()[0]
-  await f.workerCall('work_finish', { revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '材料整理完成', artifactIds: [], checks: ['核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   f.bot.platform = 'claude'
   decisions.push({ ...start, newCase: undefined, caseId: first.caseId, relation: 'revision' })
@@ -283,7 +283,7 @@ test('换目录保护待派工与执行中任务，完成后同卷宗在新目�
   await waitFor(() => f.started() === 1)
   expect(() => f.service.assertDirectoryChangeAllowed(f.bot.botId)).toThrow(/任务|处理/)
   const first = f.store.tasks(f.bot.botId)[0]
-  await f.workerCall('work_finish', { revision: first.revision, text: '报告完成', artifactIds: [], checks: ['核对'] }); f.complete()
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: first.revision, text: '报告完成', artifactIds: [], checks: ['核对'] }); f.complete()
   await waitFor(() => { try { f.service.assertDirectoryChangeAllowed(f.bot.botId); return true } catch { return false } })
   const next = join(f.dir, 'next'); mkdirSync(next); f.bot.directory = f.bot.sourceCwd = next; f.bot.policyRevision++
   await f.service.policyChanged(f.bot.botId)
@@ -521,12 +521,12 @@ test('项目总结→设计对比→修改另存：一个卷宗，读写工单�
   f.send(1, '根据项目写总结文档'); await waitFor(() => f.started() === 1)
   const first = f.store.tasks(f.bot.botId)[0]
   await expect(f.workerCall('project_create_file', { path: 'forbidden.md', content: 'x' })).rejects.toThrow(/授权/)
-  await f.workerCall('work_finish', { revision: first.revision, text: '总结已完成', artifactIds: [], checks: ['检查实现'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: first.revision, text: '总结已完成', artifactIds: [], checks: ['检查实现'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   decisions.push({ ...start, newCase: undefined, caseId: first.caseId, goal: '核对设计差异', allowedOps: ['read'], relation: 'follow_up' })
   f.send(2, '这个文档和设计文档哪里不一致'); await waitFor(() => f.started() === 2)
   const second = f.store.tasks(f.bot.botId)[1]
-  await f.workerCall('work_finish', { revision: second.revision, text: '差异已核对', artifactIds: [], checks: ['比较设计'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: second.revision, text: '差异已核对', artifactIds: [], checks: ['比较设计'] })
   f.complete(); await waitFor(() => f.workerCloses() === 2)
   decisions.push({ ...start, newCase: undefined, caseId: first.caseId, goal: '修改并另存最新设计', allowedOps: ['read', 'create'], relation: 'revision', caseUpdate: { title: '项目文档梳理与设计修订', goal: '整理项目总结、核对设计差异，并修订设计文档' } })
   f.send(3, '不一致的地方修改下文档，另存最新设计文档'); await waitFor(() => f.started() === 3)
@@ -556,7 +556,7 @@ test('配置变化只换 Session，同卷宗旧成果仍可读取且不能读取
   const file = join(f.dir, 'snapshot.txt'); writeFileSync(file, bytes)
   const artifact = { id: 'prior-result', botId: f.bot.botId, caseId: first.caseId, taskId: first.id, title: '旧成果', name: 'report.txt', mime: 'text/plain', path: file, size: bytes.length, hash: createHash('sha256').update(bytes).digest('hex'), revision: 1, createdAt: Date.now() }
   f.store.saveArtifact(artifact)
-  await f.workerCall('work_finish', { revision: first.revision, text: '材料已整理', artifactIds: [artifact.id], artifactSummaries: [{ artifactId: artifact.id, summary: '材料原文', requirements: ['保留材料'], checks: ['核对'], limitations: [] }], checks: ['核对'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: first.revision, text: '材料已整理', artifactIds: [artifact.id], artifactSummaries: [{ artifactId: artifact.id, summary: '材料原文', requirements: ['保留材料'], checks: ['核对'], limitations: [] }], checks: ['核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   f.store.saveSettings({ ...f.store.settings(f.bot.botId), model: 'changed-model' })
   f.store.saveArtifact({ ...artifact, id: 'foreign-result', caseId: 'other-case' })
@@ -578,23 +578,23 @@ test('全权限工单持久化软隔离约束，在原目录启动，追加和�
   const task = f.store.tasks(f.bot.botId)[0]
   expect(f.workerOptions).toMatchObject({ cwd: f.dir, accessMode: 'full-access' })
   expect(task.mandate).toMatchObject({ executionMode: 'full-access', directoryIsolation: 'soft', directory: f.dir })
-  expect(task.mandate.safetyInstructions).toContain('不要更改工作目录之外的任何文件')
-  expect(task.mandate.safetyInstructions).toContain('不得破坏系统')
+  expect(task.mandate.safetyInstructions).toContain('Never modify any file outside the working directory')
+  expect(task.mandate.safetyInstructions).toContain('Do not harm the host system')
   expect(task.mandate.allowedOps).toContain('execute')
   expect(f.workerThreads[0].instructions).toContain(f.dir)
   expect(f.workerThreads[0].tools?.map(t => t.name)).not.toContain('project_read_file')
   decisions.push({ action: 'append', taskId: task.id, replyText: '可以一起处理。' })
   f.send(2, '补充一份说明'); await waitFor(() => f.steers.length === 1)
-  expect(JSON.parse(f.steers[0]).executionPolicy.instructions).toContain('不要更改工作目录之外的任何文件')
+  expect(JSON.parse(f.steers[0]).executionPolicy.instructions).toContain('Never modify any file outside the working directory')
   const input = f.store.inputs(task.id)[0]
   await f.workerCall('work_consume_input', { inputId: input.id })
   await f.workerCall('work_report', { summary: '已检查', resolutions: [{ inputId: input.id, resolution: '已补充' }] })
-  await f.workerCall('work_finish', { revision: f.store.task(task.id)!.revision, text: '检查完成', artifactIds: [], checks: ['本地核对'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: f.store.task(task.id)!.revision, text: '检查完成', artifactIds: [], checks: ['本地核对'] })
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   decisions.push({ ...start, newCase: undefined, caseId: task.caseId })
   f.send(3, '继续补充说明'); await waitFor(() => f.started() === 2)
   expect(f.workerThreads[1].method).toBe('start')
-  expect(f.workerThreads[1].instructions).toContain('不要更改工作目录之外的任何文件')
+  expect(f.workerThreads[1].instructions).toContain('Never modify any file outside the working directory')
 })
 
 test('全权限 Worker 获得已接收二进制附件的只读本地路径，可交给原生解析工具', async () => {
@@ -647,8 +647,8 @@ test('项目导出生成真实成果快照，finish 不得省略已经准备好�
   expect(artifact.name).toBe('report.html')
   expect(poll.result).not.toContain(Buffer.from('<h1>实际报告</h1>').toString('base64'))
   const task = f.store.tasks()[0]
-  await expect(f.workerCall('work_finish', { revision: task.revision, text: '报告写好了。', artifactIds: [], checks: ['读取核对'] })).rejects.toThrow('附件')
-  await f.workerCall('work_finish', { revision: task.revision, text: '报告在附件里。', artifactIds: [artifact.artifactId], artifactSummaries: [{ artifactId: artifact.artifactId, summary: '报告文件', requirements: ['分析材料'], checks: ['读取核对'], limitations: [] }], checks: ['读取核对'] })
+  await expect(f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: task.revision, text: '报告写好了。', artifactIds: [], checks: ['读取核对'] })).rejects.toThrow('附件')
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: task.revision, text: '报告在附件里。', artifactIds: [artifact.artifactId], artifactSummaries: [{ artifactId: artifact.artifactId, summary: '报告文件', requirements: ['分析材料'], checks: ['读取核对'], limitations: [] }], checks: ['读取核对'] })
   expect(f.service.replyAttachments(f.store.replies(f.bot.botId).find(r => r.purpose === 'result')!)).toMatchObject([{ kind: 'artifact', name: 'report.html' }])
 })
 
@@ -748,7 +748,7 @@ test('长工具执行中追问进度进入原 Worker，答案从统一出口发�
     expect(f.started()).toBe(1); expect(f.store.runs()[0].id).toBe(runId)
     await f.workerCall('work_report', { summary: '已回答进度，继续等待材料读取', resolutions: [{ inputId: input.id, resolution: '已直接回答当前状态，继续原任务' }] })
     toolGate.release(); await waitFor(() => f.store.operation(operation.operationId)?.state === 'completed')
-    await f.workerCall('work_finish', { revision: 2, text: '材料已核对完成。', artifactIds: [], checks: ['已确认读取结果'] })
+    await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 2, text: '材料已核对完成。', artifactIds: [], checks: ['已确认读取结果'] })
     f.complete(); await waitFor(() => f.sent.includes('材料已核对完成。'))
     expect(f.store.task(task.id)?.state).toBe('completed')
     expect(f.store.replies('bot-a').filter(r => r.author === 'router' && r.purpose === 'answer')).toHaveLength(1)
@@ -773,7 +773,7 @@ test('停止后拒绝旧 Worker 交付；未知执行记录重启时不自动重
   const task = f.store.tasks()[0]
   await f.service.control('bot-a', 'owner', { action: 'stop', taskId: task.id, expectedRevision: 1, requestId: 'stop-1' })
   expect(f.store.task(task.id)?.state).toBe('stopped')
-  await expect(f.workerCall('work_finish', { revision: 1, text: '完成。', artifactIds: [], checks: ['检查通过'] })).rejects.toThrow()
+  await expect(f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '完成。', artifactIds: [], checks: ['检查通过'] })).rejects.toThrow()
   expect(f.sent).not.toContain('完成。')
 })
 
@@ -797,7 +797,7 @@ test('必要问题的答案在旧轮次结束前到达，可立即恢复同一 W
 test('成功交付后的旧 Worker 不能再提问或重新打开已完成工单', async () => {
   const f = fixture([start]); f.send(1, '写报告'); await waitFor(() => f.started() === 1)
   const task = f.store.tasks()[0]
-  await f.workerCall('work_finish', { revision: 1, text: '报告完成。', artifactIds: [], checks: ['检查通过'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '报告完成。', artifactIds: [], checks: ['检查通过'] })
   await expect(f.workerCall('work_ask_user', { text: '还需要确认吗？' })).rejects.toThrow()
   expect(f.store.task(task.id)?.state).toBe('completed')
 })
@@ -1132,7 +1132,7 @@ test('任务完成后不再提醒', async () => {
   const task = f.store.tasks()[0]
   await f.workerCall('work_ask_user', { text: '报告面向谁？', blocks: false })
   await waitFor(() => f.sent.includes('报告面向谁？'))
-  await f.workerCall('work_finish', { revision: 1, text: '报告完成。', artifactIds: [], checks: ['检查通过'] })
+  await f.workerCall('work_finish', { noLessonReason: '本次仅按既有步骤核对材料，没有新增可复用方法。', revision: 1, text: '报告完成。', artifactIds: [], checks: ['检查通过'] })
   expect(f.store.task(task.id)?.state).toBe('completed')
   expect(f.store.task(task.id)?.followup).toBeUndefined()
   f.complete()
@@ -1195,7 +1195,7 @@ test('Router验收返工复用原卷宗会话，旧Worker退出后才启动修�
   const task=f.store.tasks()[0]
   expect(JSON.parse(f.workerPayloads[0]).task.executionGuidance).toBe('报告保留原文引用，不省略必要条件')
   resultDecisions.push({action:'revise',taskId:task.id,feedback:'缺少局限分析，按原目标补全',executionGuidance:'保留原文引用，说明未核实部分',replies:[]})
-  await f.workerCall('work_finish',{revision:1,text:'初稿完成',artifactIds:[],checks:['核对结构']})
+  await f.workerCall('work_finish',{noLessonReason:'本次仅按既有步骤核对材料，没有新增可复用方法。',revision:1,text:'初稿完成',artifactIds:[],checks:['核对结构']})
   await waitFor(()=>f.store.task(task.id)?.state==='queued')
   expect(f.started()).toBe(1)
   expect(f.store.experiences(f.bot.botId)).toHaveLength(0)
@@ -1209,7 +1209,7 @@ test('Router验收返工复用原卷宗会话，旧Worker退出后才启动修�
   const input=payload.pendingInputs[0]
   await f.workerCall('work_consume_input',{inputId:input.id})
   await f.workerCall('work_report',{summary:'已补全局限',resolutions:[{inputId:input.id,resolution:'已补全局限并保留引用'}]})
-  await f.workerCall('work_finish',{revision:2,text:'修正报告完成',artifactIds:[],checks:['核对引用及局限']})
+  await f.workerCall('work_finish',{noLessonReason:'本次仅按既有步骤核对材料，没有新增可复用方法。',revision:2,text:'修正报告完成',artifactIds:[],checks:['核对引用及局限']})
   f.complete(); await waitFor(()=>f.store.task(task.id)?.review?.state==='approved')
   expect(f.store.task(task.id)?.review).toEqual({state:'approved',rounds:1})
   await waitFor(()=>f.sent.includes('修正报告完成'))

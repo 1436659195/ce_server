@@ -477,7 +477,7 @@ export function createRelayServer(
    *  pong 归零;ping 发送抛错同判死(连接已坏)。close 时清定时器,防泄漏/防对死对象继续 ping。 */
   function startHeartbeat(ws: WebSocket): void {
     let missed = 0
-    ws.on('pong', () => (missed = 0))
+    ws.on('pong', () => { missed = 0;hub.onPong(ws as RelayWS) })
     const t = setInterval(() => {
       if (missed >= hb.maxMissed) {
         console.log('[relay] 心跳判死(terminate)')
@@ -579,7 +579,7 @@ export function createRelayServer(
           return
         }
         guestFails.delete(ip)
-        const sync = registry.callAsGuest({ op: 'group-sync', groupId: r.groupId, reqId, payload: { groupId: r.groupId, memberId: r.memberId, afterSeq: 0, markRead: false, limit: 1 } })
+        const sync = await registry.callAsGuest({ op: 'group-sync', groupId: r.groupId, reqId, payload: { groupId: r.groupId, memberId: r.memberId, afterSeq: 0, markRead: false, limit: 1 } })
         const seq = (sync.data as { seq?: number } | undefined)?.seq ?? 0
         json({ ok: true, groupId: r.groupId, memberId: r.memberId, groupName: r.groupName, seq })
         return
@@ -590,32 +590,36 @@ export function createRelayServer(
         return
       }
       if (kind === 'sync') {
-        json(registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId, afterSeq: num(body.afterSeq) ?? 0, markRead: body.markRead !== false, limit: num(body.limit) ?? 200 } }))
+        json(await registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId, afterSeq: num(body.afterSeq) ?? 0, markRead: body.markRead !== false, limit: num(body.limit) ?? 200 } }))
         return
       }
       if (kind === 'post') {
-        json(registry.callAsGuest({ op: 'group-post', groupId: seat.groupId, reqId, payload: { ct: str(body.ct), opKey: str(body.opKey) || undefined, readUpTo: num(body.readUpTo) ?? 0, replyTo: num(body.replyTo), mentions: Array.isArray(body.mentions) ? (body.mentions as unknown[]).map(String) : undefined, memberId: seat.memberId } }))
+        json(await registry.callAsGuest({ op: 'group-post', groupId: seat.groupId, reqId, payload: { ct: str(body.ct), opKey: str(body.opKey) || undefined, readUpTo: num(body.readUpTo) ?? 0, replyTo: num(body.replyTo), mentions: Array.isArray(body.mentions) ? (body.mentions as unknown[]).map(String) : undefined, memberId: seat.memberId } }))
         return
       }
       if (kind === 'ack') {
-        json(registry.callAsGuest({ op: 'group-ack', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId, upToSeq: num(body.upToSeq) ?? 0 } }))
+        json(await registry.callAsGuest({ op: 'group-ack', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId, upToSeq: num(body.upToSeq) ?? 0 } }))
         return
       }
       if (kind === 'leave') {
-        json(registry.callAsGuest({ op: 'group-leave', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId } }))
+        json(await registry.callAsGuest({ op: 'group-leave', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId } }))
         return
       }
       if (kind === 'inbox') {
         const afterSeq = num(body.afterSeq) ?? 0
         const waitSec = Math.min(Math.max(num(body.waitSec) ?? 0, 0), 25)
-        const check = (): { idle: boolean; msgs?: unknown; seq?: number } => {
-          const r = registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId: 'h_' + Math.random().toString(36).slice(2, 10), payload: { groupId: seat.groupId, memberId: seat.memberId, afterSeq, markRead: false, limit: 200 } })
+        const check = async (): Promise<{ idle: boolean; msgs?: unknown; seq?: number }> => {
+          const r = await registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId: 'h_' + Math.random().toString(36).slice(2, 10), payload: { groupId: seat.groupId, memberId: seat.memberId, afterSeq, markRead: false, limit: 200 } })
           if (!r.ok) return { idle: true }
           const all = (r.data as { msgs?: Array<{ from: { memberId: string } }>; seq: number }).msgs ?? []
           const fresh = all.filter((m) => m.from.memberId !== seat.memberId)
           return fresh.length ? { idle: false, msgs: all, seq: (r.data as { seq: number }).seq } : { idle: true }
         }
-        const first = check()
+        const first = await check()
+        if(!registry.resolveAgentSeat(str(body.code),str(body.memberId)).ok){
+          json({ok:false,error:{code:'not_member',message:'外部 agent 接入已被撤销'}})
+          return
+        }
         if (!first.idle || waitSec <= 0) {
           json({ ok: true, data: first })
           return
@@ -629,12 +633,12 @@ export function createRelayServer(
           const waiter = {
             afterSeq,
             memberId: seat.memberId,
-            wake: () => {
+            wake: () => { void (async()=>{
               clearTimeout(timer)
               waiters.get(seat.groupId)?.delete(waiter)
-              json({ ok: true, data: check() })
+              json({ ok: true, data: await check() })
               resolve()
-            },
+            })().catch(()=>resolve()) },
             revoke: () => {
               clearTimeout(timer)
               waiters.get(seat.groupId)?.delete(waiter)
@@ -666,6 +670,7 @@ export function createRelayServer(
     server,
     close: () =>
       new Promise<void>((resolve) => {
+        hub.close()
         // destroy 所有底层 socket(含残留的、ws 层已移除但 TCP 未关的);再调 server.close 停止监听。
         // 不 await server.close 的 drain 回调:Bun 下它对"有过连接"的 server 常不触发,会永久 hang。
         // server.close() 调用即释放端口;残留 socket 已被 destroy,故直接 resolve 安全。

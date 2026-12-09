@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createSdkMcpServer, query, tool, type Options as SDKOptions, type Query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod/v4'
 import { CodexToolOutput, type CodexActiveTurn, type CodexToolCall, type CodexToolSpec, type CodexTurn } from './codex'
@@ -49,6 +51,7 @@ export class ClaudeRuntime {
   private initTimer?: ReturnType<typeof setTimeout>
   private pendingWrites = new Map<string, Promise<unknown>>()
   private interruptedWrites = new Map<string, Promise<unknown>>()
+  private temporaryDirectory?: string
   constructor(private readonly options: Options) { this.executable = options.executable ?? Bun.which('claude') ?? 'claude' }
 
   initialize(): Promise<void> {
@@ -167,20 +170,26 @@ export class ClaudeRuntime {
         } catch (error) { return { isError: true, content: [{ type: 'text' as const, text: error instanceof Error ? error.message : '宿主工具失败' }] } }
       })
     })
-    this.conversation = (this.options.query ?? query)({ prompt: this.inputs, options: {
-      cwd: this.options.cwd, pathToClaudeCodeExecutable: this.executable, abortController: this.abort,
-      ...(fullAccess ? { tools: { type: 'preset' as const, preset: 'claude_code' as const }, settingSources: ['user', 'project', 'local'] as SDKOptions['settingSources'], sandbox: { enabled: false } }
-        : { tools: [], allowedTools: [], settingSources: [], strictMcpConfig: true, skills: [], agents: {}, plugins: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} } }),
-      mcpServers: { ce_runtime: createSdkMcpServer({ name: 'ce_runtime', version: '1', tools }) },
-      canUseTool: async (name, input) => this.initVerified && (fullAccess || allowed.has(name)) && !!this.active && !this.closing && !this.active.interrupted
-        ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '数字人只能使用当前宿主明确授权的工具' },
-      permissionMode: 'default',
-      systemPrompt: fullAccess ? { type: 'preset', preset: 'claude_code', append: thread.instructions } : thread.instructions, ...(thread.resume ? { resume: thread.id } : { sessionId: thread.id }),
-      persistSession: !thread.ephemeral, model: this.options.model, effort: this.options.effort ?? 'low',
-      includePartialMessages: true, extraArgs: { 'replay-user-messages': null },
-      env: { ...process.env, CLAUDECODE: undefined, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' },
-      stderr: () => { /* SDK stderr may contain auth configuration; do not forward it. */ },
-    } })
+    // Claude hashes inline settings into temporary filenames. Each runtime owns
+    // a private namespace so equal settings cannot collide across OS users.
+    const temporaryDirectory = this.temporaryDirectory = mkdtempSync(join(tmpdir(), 'ce-claude-'))
+    try {
+      this.conversation = (this.options.query ?? query)({ prompt: this.inputs, options: {
+        cwd: this.options.cwd, pathToClaudeCodeExecutable: this.executable, abortController: this.abort,
+        ...(fullAccess ? { tools: { type: 'preset' as const, preset: 'claude_code' as const }, settingSources: ['user', 'project', 'local'] as SDKOptions['settingSources'], sandbox: { enabled: false } }
+          : { tools: [], allowedTools: [], settingSources: [], strictMcpConfig: true, skills: [], agents: {}, plugins: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} } }),
+        mcpServers: { ce_runtime: createSdkMcpServer({ name: 'ce_runtime', version: '1', tools }) },
+        canUseTool: async (name, input) => this.initVerified && (fullAccess || allowed.has(name)) && !!this.active && !this.closing && !this.active.interrupted
+          ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '数字人只能使用当前宿主明确授权的工具' },
+        permissionMode: 'default',
+        systemPrompt: fullAccess ? { type: 'preset', preset: 'claude_code', append: thread.instructions } : thread.instructions, ...(thread.resume ? { resume: thread.id } : { sessionId: thread.id }),
+        persistSession: !thread.ephemeral, model: this.options.model, effort: this.options.effort ?? 'low',
+        includePartialMessages: true, extraArgs: { 'replay-user-messages': null },
+        env: { ...process.env, TMPDIR: temporaryDirectory, TMP: temporaryDirectory, TEMP: temporaryDirectory,
+          CLAUDECODE: undefined, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' },
+        stderr: () => { /* SDK stderr may contain auth configuration; do not forward it. */ },
+      } })
+    } catch (error) { this.removeTemporaryDirectory(); throw error }
     this.initTimer = setTimeout(() => this.fail(new RuntimeCompatibilityError(`Claude Code ${this.version} 未及时提供可验证的初始化信息，请检查 CLI 与 SDK 兼容性`)), 30_000)
     this.initTimer.unref?.()
     this.reading = this.read(this.conversation, thread, allowed)
@@ -207,6 +216,12 @@ export class ClaudeRuntime {
       }
       if (!this.closing) this.fail(new Error('CC 会话意外结束'))
     } catch (error) { if (!this.closing) this.fail(runtimeFailure('Claude Code', error, 'CC 运行中断，请检查工作设备的模型连接并重试')) }
+    finally {
+      // SDK return() waits for its subprocess cleanup; do not remove files while
+      // the CLI is still closing its settings or other temporary resources.
+      try { await conversation.return?.(undefined) }
+      finally { this.removeTemporaryDirectory() }
+    }
   }
   private finishResult(message: Extract<SDKMessage, { type: 'result' }>): void {
     const turn = this.active
@@ -216,11 +231,36 @@ export class ClaudeRuntime {
     // for the SDK to echo that input before treating a completion as final.
     if (!failed && !turn.interrupted && turn.pendingInputs.size) return
     this.active = undefined
+    const rawUsage = (message as { usage?: Record<string, unknown> }).usage
+    const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : 0)
+    const inputTokens = num(rawUsage?.input_tokens)
+    const outputTokens = num(rawUsage?.output_tokens)
+    const cachedTokens = num(rawUsage?.cache_read_input_tokens) + num(rawUsage?.cache_creation_input_tokens)
+    const totalTokens = inputTokens + outputTokens + cachedTokens
+    const rawCost = (message as { total_cost_usd?: unknown }).total_cost_usd
+    const estCostUsd = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0 ? Math.round(rawCost * 10000) / 10000 : undefined
+    const usage =
+      totalTokens > 0
+        ? {
+            inputTokens,
+            outputTokens,
+            ...(cachedTokens > 0 ? { cachedTokens } : {}),
+            totalTokens,
+            ...(estCostUsd !== undefined ? { estCostUsd } : {}),
+            ...(this.options.model ? { model: this.options.model } : {}),
+          }
+        : undefined
     turn.resolve({ id: turn.id, status: turn.interrupted ? 'interrupted' : failed ? 'failed' : 'completed',
       ...(failed ? { error: { message: runtimeFailure('Claude Code', 'errors' in message ? message.errors.join('\n') : '').message } } : {}),
-      ...(message.subtype === 'success' ? { items: [{ type: 'agentMessage', text: message.result }] } : {}) })
+      ...(message.subtype === 'success' ? { items: [{ type: 'agentMessage', text: message.result }] } : {}),
+      ...(usage ? { usage } : {}) })
   }
   private fail(error: Error): void { clearTimeout(this.initTimer); this.initVerified = false; this.failure ??= error; const turn = this.active; this.active = undefined; turn?.reject(error); this.inputs.end(); this.conversation?.close() }
+  private removeTemporaryDirectory(): void {
+    if (!this.temporaryDirectory) return
+    rmSync(this.temporaryDirectory, { recursive: true, force: true, maxRetries: 3 })
+    this.temporaryDirectory = undefined
+  }
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true; this.fail(new Error('CC runtime 已关闭')); this.abort.abort()

@@ -25,7 +25,7 @@ function probingClient() {
   clients.push(instance)
   return { instance, log }
 }
-function compatibleClient(settings: Record<string, unknown> = {}, reuse?: { cwd: string; executable: string; log: string; config: string }, accessMode?: 'full-access') {
+function compatibleClient(settings: Record<string, unknown> = {}, reuse?: { cwd: string; executable: string; log: string; config: string }, accessMode?: 'full-access', hooks: { onToolCall?: (call: CodexToolCall) => Promise<unknown>; onNotification?: (event: CodexNotification) => void } = {}) {
   const cwd = reuse?.cwd ?? mkdtempSync(join(tmpdir(), 'ce-compat-test-'))
   if (!reuse) dirs.push(cwd)
   const executable = reuse?.executable ?? join(cwd, 'codex')
@@ -37,7 +37,7 @@ function compatibleClient(settings: Record<string, unknown> = {}, reuse?: { cwd:
     writeFileSync(executable, `#!/bin/sh\nexec ${q(process.execPath)} ${q(join(import.meta.dir, 'fixtures/bot-app-server.ts'))} ${q('--fixture-probe-log=' + log)} ${q('--fixture-compat=' + config)} "$@"\n`)
     chmodSync(executable, 0o700)
   }
-  const instance = new CodexAppServer({ cwd, executable, accessMode, onToolCall: async () => ({}), requestTimeoutMs: 200 })
+  const instance = new CodexAppServer({ cwd, executable, accessMode, onToolCall: async () => ({}), ...hooks, requestTimeoutMs: 200 })
   clients.push(instance)
   return { instance, cwd, executable, log, config }
 }
@@ -47,6 +47,24 @@ afterEach(async () => {
 })
 
 describe('Codex app-server transport', () => {
+  test.each([true, false])('本机0.174.0联合响应协议仍保留文本图片及失败回执 success=%j', async success => {
+    let resolve!: (value: unknown) => void
+    const returned = new Promise(r => { resolve = r })
+    const contentItems = [{ type: 'inputText' as const, text: '真实工具结果' }, { type: 'inputImage' as const, imageUrl: 'data:image/png;base64,aGVsbG8=' }]
+    const { instance: c } = compatibleClient({ version: 'codex-cli 0.174.0', dynamicResponseUnion: true }, undefined, undefined, {
+      onToolCall: async () => { if (!success) throw new Error('工具调用失败'); return new CodexToolOutput(contentItems) },
+      onNotification: event => { if (event.method === 'test/tool-result') resolve(event.params) },
+    })
+    const tid = await c.startThread({ instructions: 'host', tools: [{ name: 'report', description: 'report', inputSchema: { type: 'object' } }] })
+    const turn = await c.startTurn(tid, 'tool')
+    expect(await returned).toEqual({ contentItems: success ? contentItems : [{ type: 'inputText', text: '工具调用失败' }], success })
+    await c.interrupt(tid, turn.turnId)
+  })
+  test.each([false, true].flatMap(dynamicResponseUnion => ['contentItems', 'success', 'newRequired', 'rootRequired'].map(badToolResponse => ({ dynamicResponseUnion, badToolResponse }))))('新旧工具回执的类型、失败及新增必填能力不兼容时拒绝 %j', async settings => {
+    const { instance: c, log } = compatibleClient(settings)
+    await expect(c.initialize()).rejects.toThrow('DynamicToolCallResponse.json')
+    expect(readFileSync(log, 'utf8')).not.toContain('app-server:start')
+  })
   test('带大图片历史的原 Session 只恢复元数据，能力缓存后仍可继续同一线程', async () => {
     const first = compatibleClient({ largeHistory: true })
     for (const c of [first.instance, compatibleClient({ largeHistory: true }, first).instance]) {

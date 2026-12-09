@@ -15,7 +15,9 @@
  * 持久化经 Hub 注入的 load/save 回调(加密落盘,与 sid/token state 同机制);
  * wire 编解码复用 shared/frame(本模块只见信封 JSON 串)。
  */
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
+import { CustodyError, custodyEnvelopeForMessage, custodyInventoryDigest, type CustodyAck } from '../shared/custody'
+import type { RelayCustodyController, CustodyHistory } from './messaging/custody'
 import {
   GROUP_LIMITS,
   type GroupAckReq,
@@ -46,6 +48,10 @@ interface GroupWS {
 
 /** Hub 提供的上下文(连接身份 + 发送 + 持久化回调)。 */
 export interface GroupRegistryCtx {
+  custody?: RelayCustodyController
+  control?:import('./messaging/control').MessagingControl
+  authorizeOwner?(src: GroupWS, ownerId: string): boolean
+  signedState?(roomId: string): Promise<import('./messaging/control').RoomControlState | undefined>
   /** 连接身份(未注册 ws → undefined)。cid 即被控机标识(register(cid) 的同一标识)。 */
   meta(src: GroupWS): { role: 'cli' | 'phone' | 'guest'; phoneId?: string; cid?: string } | undefined
   /** 发原始 wire 字符串(实现内自 try/catch)。 */
@@ -57,6 +63,8 @@ export interface GroupRegistryCtx {
 
 /** 内存中的群状态(成员/opKeys 用 Map,持久化时转数组)。 */
 interface GroupStore {
+  signedMode?:boolean
+  pendingPost?: { eventId:string;message:GroupStoredMsg;dedupKey:string;markRead?:boolean }
   meta: GroupMeta
   /** Removed v2 seats preserve identity/windows, never participate in active fanout. */
   archivedMembers?: Map<string, GroupMember>
@@ -103,7 +111,7 @@ function err(code: string, message: string): GroupResult {
 /** 客户端可发起的 op(relay 单向下发的四个排除在外)。 */
 type ClientOp = Exclude<
   import('../shared/group').GroupOp,
-  'group-msg' | 'group-meta' | 'group-result' | 'group-keyslot'
+  'group-msg' | 'group-meta' | 'group-result' | 'group-keyslot' | 'vault-read' | 'vault-response' | import('../shared/custody').CustodyOp | import('../shared/messaging-event').MessagingEventOp
 >
 
 /** 连接身份(hub wsMeta 的形状;本地重声明避免循环依赖)。 */
@@ -118,6 +126,7 @@ export class GroupRegistry {
   private connMembers = new Map<GroupWS, Array<[string, string]>>()
   /** 内存已退群但尚未确认落盘的成员；只供原身份重试，不参与收发鉴权。 */
   private pendingLeaves = new Map<string, Map<string, GroupMember>>()
+  private pendingJoins = new Map<string, Set<Promise<unknown>>>()
   private readonly ctx: GroupRegistryCtx
 
   constructor(ctx: GroupRegistryCtx) {
@@ -139,6 +148,8 @@ export class GroupRegistry {
         const hire = s.hire as { code: string; createdAt: number } | undefined
         this.groups.set(s.id, {
           meta: s.meta as GroupMeta,
+          signedMode:s.signedMode===true,
+          pendingPost:s.pendingPost as GroupStore['pendingPost'],
           archivedMembers: new Map((s.archivedMembers as [string, GroupMember][]) ?? []),
           ownerPhoneId: s.ownerPhoneId as string,
           members: new Map(s.members as [string, GroupMember][]),
@@ -162,6 +173,8 @@ export class GroupRegistry {
       const groups = Array.from(this.groups.entries()).map(([id, g]) => ({
         id,
         meta: g.meta,
+        signedMode:g.signedMode,
+        pendingPost:g.pendingPost,
         archivedMembers: Array.from(g.archivedMembers?.entries() ?? []),
         ownerPhoneId: g.ownerPhoneId,
         members: Array.from(g.members.entries()),
@@ -194,6 +207,60 @@ export class GroupRegistry {
   groupIds(): string[] {
     return Array.from(this.groups.keys())
   }
+  ownsRoom(ownerId:string,roomId:string):boolean { return this.groups.get(roomId)?.ownerPhoneId===ownerId }
+  connectionIsMember(src:GroupWS,roomId:string,memberId:string):boolean {
+    const g=this.groups.get(roomId),id=this.ctx.meta(src)
+    return !!g&&!!id&&this.member(id,g,memberId,src)?.memberId===memberId
+  }
+  controlRoomState(roomId:string):import('./messaging/control').RoomControlState|undefined {
+    const g=this.groups.get(roomId)
+    if(!g)return undefined
+    const members=[...g.members.values()]
+    return {roomId,ownerId:g.ownerPhoneId,version:1,membershipEpoch:g.meta.membershipEpoch??1,keyEpoch:g.meta.keyEpoch??1,members:members.map(member=>member.memberId),
+      memberOwners:Object.fromEntries(members.flatMap(member=>{const owner=member.human?member.phoneId:member.ownerPhoneId;return owner?[[member.memberId,owner]]:[]})),
+      memberProfiles:Object.fromEntries(members.map(member=>{const accountId=member.human?member.phoneId:member.botId;return[member.memberId,{name:member.name,human:member.human===true,...(accountId?{accountId}:{}),...(member.machineId?{deviceId:member.machineId}:{})}]})),
+      keyRotationRequired:g.meta.keyRotationRequired}
+  }
+  fenceSignedRoom(state:import('./messaging/control').RoomControlState):void {
+    const g=this.groups.get(state.roomId)
+    // A second Relay may know this room only through the shared control authority.
+    if(!g)return
+    if(g.ownerPhoneId!==state.ownerId)throw new CustodyError('not_room_owner')
+    const previous=g.signedMode;g.signedMode=true
+    if(!this.save()){g.signedMode=previous;throw new CustodyError('storage_error')}
+  }
+  private async assertLegacyRoom(roomId:string):Promise<void>{
+    if(this.groups.get(roomId)?.signedMode||this.ctx.control&&await this.ctx.control.room(roomId))throw new CustodyError('upgrade_required','this room requires signed messaging events')
+  }
+  custodyPublished(ownerId:string,roomId:string,eventId:string,digest:string):boolean {
+    const g=this.groups.get(roomId)
+    return g?.ownerPhoneId===ownerId && g.msgs.some(message=>message.eventId===eventId && message.ciphertextDigest===digest)===true
+  }
+  custodyHistory(ownerId:string,roomId:string,throughSeq?:number):CustodyHistory {
+    const g=this.groups.get(roomId)
+    if(!g || g.ownerPhoneId!==ownerId)throw new CustodyError('custody_forbidden')
+    if(g.meta.storageMode)throw new CustodyError('storage_already_upgraded')
+    const through=throughSeq ?? g.seq
+    if(!Number.isSafeInteger(through)||through<0||through>g.seq)throw new CustodyError('invalid_inventory_cursor')
+    const envelopes=g.msgs.filter(message=>message.seq<=through).map(message=>custodyEnvelopeForMessage(ownerId,roomId,message))
+    return {envelopes,throughSeq:through,baseSeq:g.baseSeq,count:envelopes.length,inventoryDigest:custodyInventoryDigest(envelopes)}
+  }
+  notifyStoragePresence(ownerId:string):void {
+    if(!this.ctx.custody)return
+    for(const [groupId,g] of this.groups)if(g.ownerPhoneId===ownerId&&g.meta.storageMode==='custody-v1') this.broadcast(groupId,{op:'group-meta',groupId,payload:{event:'offline-buffer-updated',groupId,meta:g.meta,offlineBuffer:this.ctx.custody.status(ownerId,groupId)} satisfies GroupMetaEvent})
+  }
+  onCustodyStored(ack:CustodyAck):void {
+    const g=this.groups.get(ack.roomId)
+    if(!g||g.ownerPhoneId!==ack.ownerId||g.meta.storageMode!=='custody-v1')return
+    if(g.pendingPost?.eventId===ack.eventId&&!this.ctx.control) {
+      try { this.commitCustodyPost(ack.roomId,g) } catch { /* retained for the sender's exact retry */ }
+    }
+    const message=g.msgs.find(message=>message.eventId===ack.eventId)
+    if(message && message.ct && custodyEnvelopeForMessage(ack.ownerId,ack.roomId,message).digest===ack.digest) {
+      message.ct='';message.custodyStored=true;this.save()
+    }
+    if(message?.ciphertextDigest===ack.digest)this.ctx.custody?.notifyCommitted(ack.ownerId,ack.roomId,ack.eventId,ack.digest)
+  }
 
   // ─── 入口 ──────────────────────────────────────────────────────────────────
 
@@ -218,7 +285,7 @@ export class GroupRegistry {
       this.reply(src, err('no_group', `${env.op} 是 relay 单向下发 op`))
       return true
     }
-    const id = this.metaOverride ? this.metaOverride(src) : this.ctx.meta(src)
+    const id:Ctx|undefined = this.guestShims.has(src) ? {role:'guest'} : this.ctx.meta(src)
     if (!id) {
       this.reply(src, err('not_member', '连接未注册'), env.reqId)
       return true
@@ -238,6 +305,16 @@ export class GroupRegistry {
         this.reply(src, err(participant ? 'group_dissolved' : 'no_group', participant ? '群已解散，不能继续发送或执行任务' : '群不存在'), env.reqId)
       }
       return true
+    }
+    const write=!['group-sync','group-list','group-membership-resolve','group-ack','group-storage-capabilities','group-revoke'].includes(env.op)
+    const roomId=env.groupId??(env.op==='group-join'?this.findInvite(String((env.payload as GroupJoinReq|undefined)?.inviteCode??''))?.groupId:undefined)
+    if(write&&roomId){
+      if(this.groups.get(roomId)?.signedMode){this.reply(src,err('upgrade_required','该房间已启用签名通信协议'),env.reqId);return true}
+      if(this.ctx.control){
+        const pending=this.assertLegacyRoom(roomId).then(()=>fn.call(this,src,id,env)).catch(error=>this.reply(src,err(error instanceof CustodyError?error.code:'quota_authority_unavailable',String(error)),env.reqId))
+        if(env.op==='group-join'&&id.cid){const joins=this.pendingJoins.get(id.cid)??new Set();joins.add(pending);this.pendingJoins.set(id.cid,joins);void pending.finally(()=>{joins.delete(pending);if(!joins.size)this.pendingJoins.delete(id.cid!)})}
+        return true
+      }
     }
     fn.call(this, src, id, env)
     return true
@@ -287,7 +364,7 @@ export class GroupRegistry {
     if (id.role === 'guest') {
       const m = asserted ? members.get(asserted) : undefined
       // HTTP shim 的身份已由接入码验证；真实 WS 必须只使用自己已绑定的座位。
-      const bound = this.metaOverride || (src && this.connMembers.get(src)?.some(([gid, mid]) => this.groups.get(gid) === g && mid === asserted))
+      const bound = src && (this.guestShims.has(src) || this.connMembers.get(src)?.some(([gid, mid]) => this.groups.get(gid) === g && mid === asserted))
       return m && m.guest && bound ? m : undefined
     }
     if (asserted) {
@@ -370,6 +447,51 @@ export class GroupRegistry {
   // ─── op 实现(表驱动,与 handle 的分发对齐)────────────────────────────────────
 
   private ops: { [K in ClientOp]: (src: GroupWS, id: Ctx, env: GroupEnvelope) => void } = {
+    'group-membership-resolve': (src,id,env) => {
+      const payload=env.payload as {accountId?:unknown;ownerId?:unknown}|undefined
+      if(id.role!=='cli'||!id.cid||typeof payload?.accountId!=='string'||!payload.accountId||payload.accountId.length>150||typeof payload.ownerId!=='string'||!payload.ownerId||Object.keys(payload).some(key=>!['accountId','ownerId'].includes(key))){this.reply(src,err('not_member','需要已认证的本机账号'),env.reqId);return}
+      const accountId=payload.accountId,ownerId=payload.ownerId,cid=id.cid
+      const ownerKnown=()=>this.ctx.authorizeOwner?.(src,ownerId)||[...this.groups.values()].some(group=>[...group.members.values(),...(group.archivedMembers?.values()??[])].some(member=>!member.human&&member.machineId===cid&&member.ownerPhoneId===ownerId))
+      void Promise.allSettled([...(this.pendingJoins.get(cid)??[])]).then(async()=>{
+        if(!ownerKnown())throw new Error('not_member')
+        const rooms:Array<{roomId:string;member:GroupMember;meta:GroupMeta;signedOnly?:boolean}>=[]
+        for(const [roomId,group]of this.groups){
+          const member=[...group.members.values()].find(member=>!member.human&&member.machineId===cid&&member.botId===accountId&&member.ownerPhoneId===ownerId)
+          if(!member)continue
+          const state=await this.ctx.signedState?.(roomId)
+          if(group.signedMode||state){
+            if(!state)throw new Error('room_control_required')
+            if(!state.members.includes(member.memberId)||(state.memberOwners as Record<string,string>|undefined)?.[member.memberId]!==ownerId)continue
+            rooms.push({roomId,member:{...member},meta:{...group.meta,membershipEpoch:state.membershipEpoch,keyEpoch:state.keyEpoch,keyRotationRequired:state.keyRotationRequired},signedOnly:true})
+          }else rooms.push({roomId,member:{...member},meta:{...group.meta}})
+        }
+        this.reply(src,{reqId:env.reqId??'',ok:true,data:{rooms}},env.reqId)
+      }).catch(error=>this.reply(src,err(error instanceof Error?error.message:'membership_resolution_unavailable','成员确认暂不可用，请重试'),env.reqId))
+    },
+    'group-storage-capabilities':(src,id,env)=>{
+      const g=env.groupId ? this.groups.get(env.groupId) : undefined
+      const p=env.payload as {custody?:number;readCoverage?:number;memberId?:string}|undefined
+      const member=g&&this.member(id,g,p?.memberId,src)
+      if(!g||!member||p?.custody!==1||p.readCoverage!==1){this.reply(src,err('upgrade_required','当前成员需要支持custody和显式已读'),env.reqId);return}
+      const before=member.storageCapability;member.storageCapability=1
+      if(!this.save()){member.storageCapability=before;this.reply(src,err('storage_error','能力保存失败'),env.reqId);return}
+      this.reply(src,{reqId:env.reqId??'',ok:true,data:{custodyVersion:1,storageMode:g.meta.storageMode??'legacy'}})
+    },
+    'group-storage-upgrade':(src,id,env)=>{
+      const g=env.groupId ? this.groups.get(env.groupId) : undefined
+      if(!g||id.role!=='phone'||id.phoneId!==g.ownerPhoneId){this.reply(src,err('not_member','只有群主能升级存储'),env.reqId);return}
+      if(!this.ctx.custody){this.reply(src,err('upgrade_required','中继未启用持久托管'),env.reqId);return}
+      if(g.meta.storageMode==='custody-v1'){this.reply(src,{reqId:env.reqId??'',ok:true,data:{storageMode:'custody-v1',offlineBuffer:this.ctx.custody.status(g.ownerPhoneId,env.groupId!)}});return}
+      const p=env.payload as {v?:number;migration?:{throughSeq:number;inventoryDigest:string;deviceId:string}}|undefined
+      if(p?.v!==1||[...g.members.values()].some(member=>member.storageCapability!==1)){this.reply(src,err('upgrade_required','所有当前成员须先声明新存储能力'),env.reqId);return}
+      try{this.ctx.custody.validateMigration(g.ownerPhoneId,env.groupId!,p.migration!)}catch(error){this.reply(src,err(error instanceof CustodyError?error.code:'storage_migration_required',String(error)),env.reqId);return}
+      const before=structuredClone(g)
+      for(const message of g.msgs){message.eventId??=`legacy:${env.groupId}:${message.seq}`;message.postDigest??=this.postDigest(message);message.ciphertextDigest=custodyEnvelopeForMessage(g.ownerPhoneId,env.groupId!,message).digest;message.ct='';message.custodyStored=true}
+      g.meta.storageMode='custody-v1'
+      if(!this.save()){Object.assign(g,before);this.reply(src,err('storage_error','升级状态保存失败'),env.reqId);return}
+      this.notifyStoragePresence(g.ownerPhoneId)
+      this.reply(src,{reqId:env.reqId??'',ok:true,data:{storageMode:'custody-v1',offlineBuffer:this.ctx.custody.status(g.ownerPhoneId,env.groupId!)}})
+    },
     'group-role-set': (src, id, env) => {
       const g = env.groupId ? this.groups.get(env.groupId) : undefined
       if (!g || !this.unified(g)) { this.reply(src, err('no_group', '需要新版群'), env.reqId); return }
@@ -522,22 +644,28 @@ export class GroupRegistry {
         this.reply(src, err('not_member', '不在群内'), env.reqId)
         return
       }
+      if(g.meta.storageMode==='custody-v1'&&p?.storageVersion!==1){this.reply(src,err('upgrade_required','该房间需升级到支持自有历史仓的客户端'),env.reqId);return}
       // markRead=false(心跳/偷看)不刷 lastSeenAt(2026-11-20 真机抓出的卫兵污染):
       // daemon bootSync 对所有注册群周期发 markRead:false 的 sync,若无条件刷新,
       // CC 死后身份也永远「活跃」→ reclaim 15 分钟卫兵永久失效(agent 搬不了家)。
       // presence 语义同步修正:没真读就不算在场。
-      if (p?.markRead !== false) m.lastSeenAt = now()
+      if (p?.readMode !== 'explicit' && p?.markRead !== false) m.lastSeenAt = now()
       this.fanoutAdd(env.groupId!, src)
       if (this.unified(g)) this.bindMember(env.groupId!, m.memberId, src)
       const after = Math.max(p?.afterSeq ?? 0, g.baseSeq - 1)
       const limit = p?.limit ?? GROUP_LIMITS.syncDefaultLimit
-      const msgs = this.visibleMessages(g, m).filter((msg) => msg.seq > after).slice(0, Math.max(1, Math.min(200, limit)))
+      if(g.meta.storageMode==='custody-v1'&&this.ctx.custody){
+        void this.syncCustody(src,g,m,p,env,after,limit).catch(error=>this.reply(src,err(error instanceof CustodyError?error.code:'storage_error',String(error)),env.reqId));return
+      }
+      const msgs = this.visibleMessages(g, m).filter((msg) => msg.seq > after && (!msg.custodyStored || !!msg.revokedAt)).slice(0, Math.max(1, Math.min(200, limit)))
       // markRead=false 是「偷看」(inbox 预览):不推进已读游标(缺省 true,读即标读)
-      if (p?.markRead !== false) m.readUpTo = Math.max(m.readUpTo, msgs.length ? msgs[msgs.length - 1].seq : 0)
+      if (p?.readMode !== 'explicit' && p?.markRead !== false) m.readUpTo = Math.max(m.readUpTo, msgs.length ? msgs[msgs.length - 1].seq : 0)
       this.save()
       // members 随行(2026-11-20):手机/客户端成员名单不能只靠实时广播 —— 掉线错过
       // member-joined 就永久陈旧;sync 是重连自愈路,顺手对齐名单(只加不破)。
-      this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { msgs, seq: g.seq, baseSeq: g.baseSeq, historyFromSeq: m.historyFromSeq, historyIncomplete: (p?.afterSeq ?? 0) < g.baseSeq - 1, members: Array.from(g.members.values()), meta: g.meta } })
+      const respond=()=>this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { messengerApiVersion: 1, messagingEventVersion: 1, msgs, seq: g.seq, baseSeq: g.baseSeq, historyFromSeq: m.historyFromSeq, historyIncomplete: (p?.afterSeq ?? 0) < g.baseSeq - 1 || this.visibleMessages(g,m).some(message=>message.seq>after&&message.custodyStored&&!message.revokedAt), members: Array.from(g.members.values()), meta: g.meta,...(g.meta.storageMode==='custody-v1'&&this.ctx.custody?{offlineBuffer:this.ctx.custody.status(g.ownerPhoneId,env.groupId!),historySources:this.ctx.custody.historySources(g.ownerPhoneId)}:{storageMode:'legacy'}) } })
+      if(g.meta.storageMode==='custody-v1'&&this.ctx.custody?.coordinated)void this.ctx.custody.refreshStatus(g.ownerPhoneId,env.groupId!).then(respond,error=>this.reply(src,err(error instanceof CustodyError?error.code:'quota_authority_unavailable',String(error)),env.reqId))
+      else respond()
     },
 
     'group-ack': (src, id, env) => {
@@ -551,6 +679,29 @@ export class GroupRegistry {
       if (!m) {
         this.reply(src, err('not_member', '不在群内'), env.reqId)
         return
+      }
+      if (p?.readMode === 'explicit') {
+        const seqs = p.seqs ?? []
+        const visible = this.visibleMessages(g, m)
+        if (!Array.isArray(seqs) || seqs.length > 512 || seqs.some(seq => !Number.isInteger(seq) || !visible.some(msg => msg.seq === seq)) || p.reason && !['context_read', 'backlog_archive', 'human_read'].includes(p.reason)) {
+          this.reply(src, err('not_member', '已读覆盖包含不可见消息或格式无效'), env.reqId); return
+        }
+        const before = structuredClone(m)
+        const covered = new Set([...(m.explicitReadSeqs ?? []), ...seqs])
+        const archived = new Set(m.archivedReadSeqs ?? [])
+        for (const seq of seqs) p.reason === 'backlog_archive' ? archived.add(seq) : archived.delete(seq)
+        let prefix = m.explicitReadUpTo ?? Math.max(0, (m.historyFromSeq ?? 1) - 1)
+        for (const msg of visible.filter(msg => msg.seq > prefix)) {
+          if (msg.from.memberId !== m.memberId && !covered.has(msg.seq) && !msg.revokedAt) break
+          prefix = msg.seq
+        }
+        m.explicitReadUpTo = prefix
+        m.explicitReadSeqs = [...covered].filter(seq => seq > prefix && seq >= g.baseSeq).sort((a, b) => a - b)
+        m.archivedReadSeqs = [...archived].filter(seq => seq >= g.baseSeq).sort((a, b) => a - b)
+        m.lastSeenAt = now()
+        if (!this.save()) { Object.assign(m, before); this.reply(src, err('storage_error', '已读保存失败'), env.reqId); return }
+        this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'read-updated', groupId: env.groupId!, member: { ...m } } satisfies GroupMetaEvent })
+        this.reply(src, { reqId: env.reqId ?? '', ok: true }); return
       }
       m.readUpTo = Math.max(m.readUpTo, p?.upToSeq ?? 0)
       m.lastSeenAt = now()
@@ -896,35 +1047,35 @@ export class GroupRegistry {
   }
 
   /**
-   * HTTP guest API 的适配入口(2026-11-20):以 guest 身份执行一条信封,同步拿回应答。
+   * HTTP guest API 的适配入口:以独立 guest 身份执行并等待持久控制操作应答。
    * WS 访客页与 HTTP 外部 agent 走同一套 op/纪律/限速/持久化 —— 零协议分叉。
    * 不落任何连接状态(shim 即弃);op 白名单/未读纪律全由 handle 原路径执行。
    */
-  callAsGuest(env: GroupEnvelope): GroupResult {
-    const sent: string[] = []
-    const shim: GroupWS = { send: (d) => sent.push(d) }
-    this.metaOverride = () => ({ role: 'guest' })
+  async callAsGuest(env: GroupEnvelope): Promise<GroupResult> {
+    let settle!:(result:GroupResult)=>void
+    const response=new Promise<GroupResult>(resolve=>{settle=resolve})
+    const shim: GroupWS = { send:wire=>{
+      try{
+        const frame=JSON.parse(wire) as {type:number;payload:string}
+        if(frame.type!==9)return
+        const envelope=JSON.parse(Buffer.from(frame.payload,'base64').toString('utf8')) as GroupEnvelope
+        const result=envelope.payload as GroupResult|undefined
+        if(envelope.op==='group-result'&&result&&result.reqId===env.reqId)settle(result)
+      }catch{/* Ignore non-response notifications. */}
+    } }
+    const timeout=setTimeout(()=>settle({reqId:env.reqId??'',ok:false,error:{code:'relay_timeout',message:'guest operation timed out'}}),5000)
+    this.guestShims.add(shim)
     try {
       this.handle(shim, JSON.stringify(env))
+      return await response
     } finally {
-      this.metaOverride = undefined
+      clearTimeout(timeout)
+      this.guestShims.delete(shim)
       this.onClose(shim)
     }
-    for (const w of sent) {
-      try {
-        const f = JSON.parse(w) as { type: number; payload: string }
-        if (f.type !== 9) continue
-        const inner = JSON.parse(Buffer.from(f.payload, 'base64').toString('utf8')) as GroupEnvelope
-        const r = inner.payload as GroupResult | undefined
-        if (inner.op === 'group-result' && r && r.reqId === env.reqId) return r
-      } catch {
-        /* 忽略非应答帧 */
-      }
-    }
-    return { reqId: env.reqId ?? '', ok: false, error: { code: 'no_group', message: '无应答' } }
   }
 
-  private metaOverride?: (src: GroupWS) => Ctx | undefined
+  private readonly guestShims=new WeakSet<GroupWS>()
 
   /** 外部 agent HTTP API 的凭据解析:接入码 → 房间 + 绑定成员(校验调用方断言的 memberId)。 */
   resolveAgentSeat(
@@ -978,6 +1129,10 @@ export class GroupRegistry {
       this.reply(src, err('no_group', '群不存在'), env.reqId)
       return
     }
+    if(p.member.botId!==undefined||p.member.ownerPhoneId!==undefined){
+      if(typeof p.member.botId!=='string'||!p.member.botId||p.member.botId.length>150||typeof p.member.ownerPhoneId!=='string'||!p.member.ownerPhoneId||p.member.ownerPhoneId.length>256){this.reply(src,err('not_member','通信账号身份不完整'),env.reqId);return}
+      if(!this.unified(g)&&p.member.ownerPhoneId!==g.ownerPhoneId&&!this.ctx.authorizeOwner?.(src,p.member.ownerPhoneId)&&![...this.groups.values()].some(group=>[...group.members.values(),...(group.archivedMembers?.values()??[])].some(member=>!member.human&&member.machineId===cid&&member.ownerPhoneId===p.member.ownerPhoneId))){this.reply(src,err('not_member','需要通信账号主人的已认证连接'),env.reqId);return}
+    }
     if (this.unified(g)) {
       if (p.member.protocol !== 2 || typeof p.member.botId !== 'string' || !p.member.botId || p.member.botId.length > 150 || p.member.ownerPhoneId !== g.ownerPhoneId) {
         this.reply(src, err('not_member', '新版群需要同主人数字人及协议2能力'), env.reqId); return
@@ -1001,6 +1156,7 @@ export class GroupRegistry {
         this.reply(src, err('member_exists', `群里没有叫「${p.member.name}」的 agent 身份`), env.reqId)
         return
       }
+      if(old.botId&&(old.botId!==p.member.botId||old.ownerPhoneId!==p.member.ownerPhoneId)){this.reply(src,err('not_member','不能按名字覆盖已有通信账号身份'),env.reqId);return}
       if (t - old.lastSeenAt < GROUP_LIMITS.reclaimActiveGuardMs) {
         this.reply(src, err('member_active', '该身份 15 分钟内仍活跃,疑似双开;请在手机端处理'), env.reqId)
         return
@@ -1008,6 +1164,7 @@ export class GroupRegistry {
       old.machineId = cid
       old.cwd = p.member.cwd ?? old.cwd
       old.platform = p.member.platform ?? old.platform
+      if(p.member.botId&&p.member.ownerPhoneId){old.botId=p.member.botId;old.ownerPhoneId=p.member.ownerPhoneId}
       member = old
     } else {
       if (Array.from(g.members.values()).some((m) => m.name === p.member.name)) {
@@ -1026,6 +1183,7 @@ export class GroupRegistry {
       if (this.unified(g)) this.changeMembership(g)
       member = {
         memberId: archived?.memberId ?? 'm_' + randId(4),
+        ...(!this.unified(g)&&p.member.botId&&p.member.ownerPhoneId?{botId:p.member.botId,ownerPhoneId:p.member.ownerPhoneId}:{}),
         ...(this.unified(g) ? { botId: p.member.botId, ownerPhoneId: g.ownerPhoneId, protocol: 2 as const, roleRevision: archived?.roleRevision ?? 0,
           historyFromSeq: g.seq + 1, membershipWindows: [...(archived?.membershipWindows ?? []), { fromSeq: g.seq + 1, epoch: g.meta.membershipEpoch! }] } : {}),
         name: p.member.name,
@@ -1061,7 +1219,7 @@ export class GroupRegistry {
 
   private doPost(src: GroupWS, g: GroupStore, m: GroupMember, p: GroupPostReq, env: GroupEnvelope): void {
     if (this.unified(g)) {
-      if (typeof p.ct !== 'string' || !p.ct || p.ct.length > GROUP_LIMITS.plaintextMaxChars * 2 || p.opKey !== undefined && (typeof p.opKey !== 'string' || !p.opKey || p.opKey.length > 300)) {
+      if (typeof p.ct !== 'string' || !p.ct || p.ct.length > GROUP_LIMITS.encryptedRecordMaxBase64Chars || p.opKey !== undefined && (typeof p.opKey !== 'string' || !p.opKey || p.opKey.length > 300)) {
         this.reply(src, err('too_large', '正文或幂等编号格式无效'), env.reqId); return
       }
       if (p.protocol !== 2 || p.membershipEpoch !== g.meta.membershipEpoch || p.keyEpoch !== g.meta.keyEpoch || g.meta.keyRotationRequired) {
@@ -1079,6 +1237,10 @@ export class GroupRegistry {
         this.reply(src, err('not_member', '协作需要有效单一目标及关联编号'), env.reqId); return
       }
       if (!peer && p.cooperation !== undefined) { this.reply(src, err('not_member', '普通消息不可冒充协作事件'), env.reqId); return }
+    }
+    if(g.meta.storageMode==='custody-v1') {
+      void this.doPostCustody(src,g,m,p,env).catch(error=>this.reply(src,err(error instanceof CustodyError?error.code:'storage_error',String(error)),env.reqId))
+      return
     }
     const dedupKey = p.opKey && this.unified(g) ? `${m.memberId}:${p.opKey}` : p.opKey
     // 幂等:同 opKey 直接回已存 seq
@@ -1100,7 +1262,7 @@ export class GroupRegistry {
     }
     const visible = this.visibleMessages(g, m)
     const othersLatest = [...visible].reverse().find((msg) => msg.from.memberId !== m.memberId)?.seq ?? 0
-    if (othersLatest > (p.readUpTo ?? 0)) {
+    if (p.readMode !== 'explicit' && othersLatest > (p.readUpTo ?? 0)) {
       const unread = visible.filter((msg) => msg.seq > (p.readUpTo ?? 0) && msg.from.memberId !== m.memberId)
       m.readUpTo = Math.max(m.readUpTo, othersLatest)
       m.lastSeenAt = now()
@@ -1113,8 +1275,8 @@ export class GroupRegistry {
       })
       return
     }
-    if (p.ct.length > GROUP_LIMITS.plaintextMaxChars * 2) {
-      this.reply(src, err('too_large', '正文超限'))
+    if (p.ct.length > (this.unified(g) ? GROUP_LIMITS.encryptedRecordMaxBase64Chars : GROUP_LIMITS.plaintextMaxChars * 2)) {
+      this.reply(src, err('too_large', '正文超限'), env.reqId)
       return
     }
     const beforePost = this.unified(g) ? structuredClone(g) : undefined
@@ -1134,7 +1296,7 @@ export class GroupRegistry {
       g.baseSeq = g.msgs[0].seq
     }
     if (dedupKey) g.opKeys.set(dedupKey, msg.seq)
-    m.readUpTo = Math.max(m.readUpTo, msg.seq)
+    if (p.readMode !== 'explicit') m.readUpTo = Math.max(m.readUpTo, msg.seq)
     m.lastSeenAt = now()
     if (!this.save() && beforePost) { Object.assign(g, beforePost); this.reply(src, err('storage_error', '消息保存失败'), env.reqId); return }
     this.broadcast(env.groupId!, { op: 'group-msg', groupId: env.groupId, payload: msg })
@@ -1149,12 +1311,105 @@ export class GroupRegistry {
     this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { seq: msg.seq, ...(hint?.length ? { mentionHint: hint } : {}) } })
   }
 
+  private postDigest(message:Pick<GroupStoredMsg,'ct'|'replyTo'|'mentions'|'targetMemberIds'|'eventKind'|'cooperation'>):string {
+    const c=message.cooperation
+    return createHash('sha256').update(JSON.stringify([message.ct,message.replyTo??null,message.mentions??[],message.targetMemberIds??[],message.eventKind??null,c?[c.rootId,c.requestId,c.parentTaskId??null,c.resultId??null]:null])).digest('hex')
+  }
+
+  private async syncCustody(src:GroupWS,g:GroupStore,member:GroupMember,p:GroupSyncReq|undefined,env:GroupEnvelope,after:number,limit:number):Promise<void> {
+    const custody=this.ctx.custody!,groupId=env.groupId!
+    await custody.refreshStatus(g.ownerPhoneId,groupId)
+    const selected=this.visibleMessages(g,member).filter(message=>message.seq>after).slice(0,Math.max(1,Math.min(200,limit)))
+    const msgs:GroupStoredMsg[]=[],gaps:Array<{from:number;to?:number}>=[]
+    if((p?.afterSeq??0)<g.baseSeq-1)gaps.push({from:(p?.afterSeq??0)+1,to:g.baseSeq-1})
+    let bytes=0
+    for(let offset=0;offset<selected.length;offset+=4) {
+      const results=await Promise.allSettled(selected.slice(offset,offset+4).map(async message=>{
+        if(!message.custodyStored||message.revokedAt)return structuredClone(message)
+        const envelope=await custody.readPublished(g.ownerPhoneId,groupId,message.eventId!,message.ciphertextDigest!)
+        const metadata=envelope.metadata?.message as Partial<GroupStoredMsg>|undefined
+        if(metadata?.seq!==message.seq)throw new CustodyError('custody_digest_mismatch')
+        return {...structuredClone(message),ct:envelope.ciphertext}
+      }))
+      let stop=false
+      for(let index=0;index<results.length;index++) {
+        const result=results[index],original=selected[offset+index]
+        if(result.status==='rejected'){gaps.push({from:original.seq,to:selected.at(-1)!.seq});stop=true;break}
+        // Membership and revocation can change while a storage device is replying.
+        if(this.groups.get(groupId)!==g||!g.members.has(member.memberId))throw new CustodyError('not_member')
+        if(!this.visibleMessages(g,member).some(message=>message.seq===original.seq))throw new CustodyError('version_conflict')
+        const message=original.revokedAt?structuredClone(original):result.value
+        const size=Buffer.byteLength(JSON.stringify(message))
+        if(bytes+size>512*1024&&msgs.length){stop=true;break}
+        msgs.push(message);bytes+=size
+      }
+      if(stop)break
+    }
+    this.reply(src,{reqId:env.reqId??'',ok:true,data:{messengerApiVersion:1,messagingEventVersion:1,msgs,seq:g.seq,baseSeq:g.baseSeq,historyFromSeq:member.historyFromSeq,historyIncomplete:gaps.length>0,gaps,members:[...g.members.values()],meta:g.meta,offlineBuffer:custody.status(g.ownerPhoneId,groupId),historySources:custody.historySources(g.ownerPhoneId)}})
+  }
+
+  private async doPostCustody(src:GroupWS,g:GroupStore,m:GroupMember,p:GroupPostReq,env:GroupEnvelope):Promise<void> {
+    const custody=this.ctx.custody
+    if(!custody||p.storageVersion!==1)throw new CustodyError('upgrade_required')
+    if(typeof p.opKey!=='string'||!p.opKey||p.opKey.length>300||!['text','attachment'].includes(p.messageClass??''))throw new CustodyError('invalid_envelope')
+    const groupId=env.groupId!,dedupKey=`${m.memberId}:${p.opKey}`
+    const eventKind=this.unified(g)?p.eventKind??(m.human?'human_message' as const:'bot_message' as const):undefined
+    const fingerprint=this.postDigest({...p,eventKind})
+    const seen=g.opKeys.get(dedupKey)
+    if(seen!==undefined) {
+      if(g.msgs.find(message=>message.seq===seen)?.postDigest!==fingerprint)throw new CustodyError('event_conflict')
+      this.reply(src,{reqId:env.reqId??'',ok:true,data:{seq:seen,dedup:true,offlineBuffer:custody.status(g.ownerPhoneId,groupId)}});return
+    }
+    const eventId=`evt_${createHash('sha256').update(JSON.stringify([groupId,m.memberId,p.opKey])).digest('hex')}`
+    if(g.pendingPost && (g.pendingPost.eventId!==eventId||g.pendingPost.message.postDigest!==fingerprint))throw new CustodyError(g.pendingPost.eventId===eventId?'event_conflict':'custody_pending')
+    if(!g.pendingPost) {
+      if(m.guest&&g.msgs.filter(message=>message.from.memberId===m.memberId&&message.ts>now()-3_600_000).length>=GROUP_LIMITS.guestMsgsPerHour)throw new CustodyError('rate_limited')
+      if(p.readMode!=='explicit')throw new CustodyError('upgrade_required','custody rooms require explicit read acknowledgement')
+      const message:GroupStoredMsg={seq:g.seq+1,ts:now(),eventId,messageClass:p.messageClass,postDigest:fingerprint,
+        from:{memberId:m.memberId,name:m.name,human:m.human,guest:m.guest||undefined,...(this.unified(g)&&!m.human?{botId:m.botId,machineId:m.machineId}:{})},
+        ct:p.ct,opKey:p.opKey,replyTo:p.replyTo,mentions:p.mentions,
+        ...(this.unified(g)?{protocol:2 as const,membershipEpoch:g.meta.membershipEpoch,keyEpoch:g.meta.keyEpoch,targetMemberIds:p.targetMemberIds??[],eventKind,...(p.cooperation?{cooperation:{...p.cooperation}}:{})}:{})}
+      message.ciphertextDigest=custodyEnvelopeForMessage(g.ownerPhoneId,groupId,message).digest
+      g.pendingPost={eventId,message,dedupKey}
+      if(!this.save()){g.pendingPost=undefined;throw new CustodyError('storage_error')}
+    }
+    const envelope=custodyEnvelopeForMessage(g.ownerPhoneId,groupId,g.pendingPost.message)
+    envelope.metadata={...envelope.metadata,pendingPublication:true}
+    await custody.ensureDurable(envelope)
+    await this.assertLegacyRoom(groupId)
+    if(this.groups.get(groupId)!==g)throw new CustodyError('no_group')
+    const message=g.pendingPost?.eventId===eventId?this.commitCustodyPost(groupId,g):g.msgs.find(message=>message.eventId===eventId)
+    if(!message)throw new CustodyError('version_conflict')
+    this.reply(src,{reqId:env.reqId??'',ok:true,data:{seq:message.seq,offlineBuffer:custody.status(g.ownerPhoneId,groupId)}})
+  }
+
+  private commitCustodyPost(groupId:string,g:GroupStore):GroupStoredMsg|undefined {
+    const pending=g.pendingPost
+    if(!pending)return undefined
+    const message=pending.message,member=g.members.get(message.from.memberId),custody=this.ctx.custody!
+    if(g.signedMode||!member||message.seq!==g.seq+1||this.unified(g)&&(g.meta.keyRotationRequired||message.membershipEpoch!==g.meta.membershipEpoch||message.keyEpoch!==g.meta.keyEpoch)) {
+      g.pendingPost=undefined;this.save();throw new CustodyError('version_conflict')
+    }
+    const before=structuredClone(g),broadcast=structuredClone(message)
+    // A custody receipt permits immediate removal of the Relay copy; the event metadata stays queryable.
+    if(custody.ledger.hasCustodyReceipt(g.ownerPhoneId,groupId,message.eventId!,message.ciphertextDigest!)){message.ct='';message.custodyStored=true}
+    g.seq=message.seq;g.msgs.push(message);g.opKeys.set(pending.dedupKey,message.seq);g.pendingPost=undefined
+    member.lastSeenAt=now()
+    if(!this.save()){Object.assign(g,before);throw new CustodyError('storage_error')}
+    this.broadcast(groupId,{op:'group-msg',groupId,payload:broadcast})
+    for(const listener of this.postListeners){try{listener(groupId,broadcast)}catch{}}
+    custody.notifyCommitted(g.ownerPhoneId,groupId,message.eventId!,message.ciphertextDigest!)
+    return message
+  }
+
   private snapshot(g: GroupStore, member?: GroupMember): GroupSnapshot {
+    const groupId=[...this.groups].find(([,value])=>value===g)?.[0]??''
     return {
       meta: g.meta,
       members: Array.from(g.members.values()),
       seq: g.seq,
-      msgs: (member ? this.visibleMessages(g, member) : g.msgs).slice(-GROUP_LIMITS.snapshotTail),
+      msgs: (member ? this.visibleMessages(g, member) : g.msgs).filter(message=>!message.custodyStored||!!message.revokedAt).slice(-GROUP_LIMITS.snapshotTail),
+      ...(g.meta.storageMode==='custody-v1'&&this.ctx.custody?{offlineBuffer:this.ctx.custody.status(g.ownerPhoneId,groupId),historySources:this.ctx.custody.historySources(g.ownerPhoneId),historyIncomplete:g.msgs.some(message=>message.custodyStored&&!message.revokedAt)}:{}),
     }
   }
 }

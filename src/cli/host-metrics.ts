@@ -89,7 +89,7 @@ function readDefaultNvidiaSmi(): Promise<string> {
         '--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total',
         '--format=csv,noheader,nounits',
       ],
-      { timeout: 3000, maxBuffer: 16384 },
+      { timeout: 3000, maxBuffer: 16384, windowsHide: true },
       (err, stdout) => (err ? reject(err) : resolve(stdout)),
     )
   })
@@ -125,7 +125,7 @@ function readDefaultTopProcesses(): Promise<HostProcessMetric[]> {
     execFile(
       'ps',
       ['-eo', 'pid=,pcpu=,rss=,comm='],
-      { timeout: 3000, maxBuffer: 256 * 1024 },
+      { timeout: 3000, maxBuffer: 256 * 1024, windowsHide: true },
       (err, stdout) => {
         if (err || !stdout) {
           resolve([])
