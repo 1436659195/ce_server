@@ -19,7 +19,13 @@ import { readDaemonInfo, staleStarting, STALE_STARTING_MS, type DaemonInfo } fro
 import { resolveWorkdir } from './paths'
 import { saveWorkdir } from './config'
 
-interface PairedPhone { id: string; name: string; pairedAt: number }
+interface PairedPhone {
+  id: string
+  name: string
+  pairedAt: number
+  kind?: 'phone' | 'desktop'
+  workspaceId?: string
+}
 interface State {
   running: boolean; pid: number; version: string; relay: string; workdir: string
   ptyHost?: { ok: boolean; pid?: number; platform?: string; terminalCount?: number }
@@ -618,18 +624,34 @@ async function whitelist(d: DaemonInfo): Promise<Notice | null> {
   const st = await api<State>(d, '/control/state')
   const w = cardWidth()
   const online = new Set(st.phones.map((p) => p.id))
+  // 统计每个工作区关联了多少台设备,用于标出「共享工作区」
+  const wsCount = new Map<string, number>()
+  const wsOwnerName = new Map<string, string>()
+  for (const p of st.paired) {
+    const ws = p.workspaceId || p.id
+    wsCount.set(ws, (wsCount.get(ws) ?? 0) + 1)
+    if (p.id === ws && p.name) wsOwnerName.set(ws, p.name)
+  }
   const lines: string[] = []
   if (st.paired.length === 0) {
-    lines.push(`${C.dim}暂无已配对手机。返回主菜单按 [c] 扫码配对第一台设备。${C.reset}`)
+    lines.push(`${C.dim}暂无已配对设备。返回主菜单按 [c] 扫码配对第一台设备。${C.reset}`)
   } else {
     st.paired.forEach((p, i) => {
       const when = p.pairedAt ? new Date(p.pairedAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间'
       const badge = online.has(p.id) ? `${C.green}● 在线${C.reset}` : `${C.dim}○ 离线${C.reset}`
-      lines.push(`${C.cyan}[${i}]${C.reset} ${C.bold}${p.name || '(未命名设备)'}${C.reset}  ${badge}  ${C.dim}${when}${C.reset}`)
+      const kindTag = p.kind === 'desktop' ? `${C.brightCyan}PC${C.reset}` : `${C.dim}手机${C.reset}`
+      const ws = p.workspaceId || p.id
+      const shared = (wsCount.get(ws) ?? 1) > 1
+      const wsTag = shared
+        ? ` ${C.yellow}[共享工作区:${wsOwnerName.get(ws) || ws.slice(0, 6)}]${C.reset}`
+        : ''
+      lines.push(`${C.cyan}[${i}]${C.reset} ${C.bold}${p.name || '(未命名设备)'}${C.reset} ${kindTag} ${badge}${wsTag}  ${C.dim}${when}${C.reset}`)
     })
+    lines.push('')
+    lines.push(`${C.dim}操作：输入序号解绑（如 1）；输入 m 源序号 目标序号 共享工作区（如 m 1 0）${C.reset}`)
   }
   const card = renderCard({
-    title: '已配对设备管理',
+    title: '已配对设备与工作区管理',
     rightTag: `${C.dim}共 ${st.paired.length} 台${C.reset}`,
     width: w,
     lines,
@@ -640,10 +662,26 @@ async function whitelist(d: DaemonInfo): Promise<Notice | null> {
     await readKey()
     return null
   }
-  const idx = await prompt(`${C.cyan}输入设备序号可解绑该设备（直接回车返回）: ${C.reset}`)
-  if (!idx) return null
-  const p = st.paired[Number(idx)]
-  if (!p) return { kind: 'err', text: `序号无效：${idx}` }
+  const input = await prompt(`${C.cyan}输入操作（直接回车返回）: ${C.reset}`)
+  if (!input) return null
+
+  const mergeMatch = /^m\s+(\d+)\s+(\d+)$/i.exec(input)
+  if (mergeMatch) {
+    const src = st.paired[Number(mergeMatch[1])]
+    const dst = st.paired[Number(mergeMatch[2])]
+    if (!src || !dst) return { kind: 'err', text: `序号无效：${input}` }
+    const targetWs = dst.workspaceId || dst.id
+    const res = await api<{ ok: boolean; error?: string }>(d, '/control/link-workspace', {
+      method: 'POST',
+      body: JSON.stringify({ deviceId: src.id, targetWorkspaceId: targetWs }),
+    })
+    return res.ok
+      ? { kind: 'ok', text: `已将「${src.name || src.id}」并入「${dst.name || dst.id}」的共享工作区` }
+      : { kind: 'err', text: res.error || '工作区绑定失败' }
+  }
+
+  const p = st.paired[Number(input)]
+  if (!p) return { kind: 'err', text: `无效指令或序号：${input}` }
   await api(d, '/control/unpair', { method: 'POST', body: JSON.stringify({ phoneId: p.id }) })
   return { kind: 'ok', text: `已解绑设备：${p.name || p.id}` }
 }

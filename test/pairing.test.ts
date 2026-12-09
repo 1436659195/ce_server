@@ -3,8 +3,9 @@ import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  authorize, loadAuthorized, loadPaired, addAuthorized, removeAuthorized,
-  loadPin, savePin,
+  authorize, loadAuthorized, loadPaired, addAuthorized, authorizeDelegatedDevice,
+  linkDeviceWorkspace, removeAuthorized, resolveWorkspaceId, devicesInWorkspace,
+  WorkspaceLinkCodes, loadPin, savePin,
 } from '../src/cli/pairing'
 
 const tmp = () => join(mkdtempSync(join(tmpdir(), 'pair-')), 'auth.json')
@@ -95,4 +96,63 @@ test('loadPin/savePin: round-trip + 非法值不落盘 + 缺文件 null', () => 
   savePin('12345', p) // 5 位 → 忽略
   expect(loadPin(p)).toBe('654321')
   expect(JSON.parse(readFileSync(p, 'utf8'))).toEqual({ pin: '654321' })
+})
+
+// ─── 多设备共享工作区与手机代授权 PC 客户端 ───────────────────────────────────
+
+test('authorizeDelegatedDevice: 手机代授权 PC 入白名单并共享工作区，过期自动失效', () => {
+  const p = tmp()
+  addAuthorized('phone-A', '主手机', p)
+  const pc = authorizeDelegatedDevice(
+    { deviceId: 'pc-win-1', name: '公司 Windows', kind: 'desktop', workspaceId: 'phone-A', authorizedBy: 'phone-A' },
+    p,
+  )
+  expect(pc.kind).toBe('desktop')
+  expect(pc.workspaceId).toBe('phone-A')
+  expect(pc.authorizedBy).toBe('phone-A')
+
+  const list = loadPaired(p)
+  expect(resolveWorkspaceId('phone-A', list)).toBe('phone-A')
+  expect(resolveWorkspaceId('pc-win-1', list)).toBe('phone-A')
+  expect(devicesInWorkspace('phone-A', list).map((d) => d.id).sort()).toEqual(['pc-win-1', 'phone-A'])
+
+  // 临时授权过期后自动不出现在有效白名单中
+  authorizeDelegatedDevice(
+    { deviceId: 'pc-temp', name: '公用机', kind: 'desktop', workspaceId: 'phone-A', authorizedBy: 'phone-A', ttlMs: 1000 },
+    p,
+  )
+  expect(loadAuthorized(p, Date.now() + 500).has('pc-temp')).toBe(true)
+  expect(loadAuthorized(p, Date.now() + 5000).has('pc-temp')).toBe(false)
+})
+
+test('linkDeviceWorkspace + removeAuthorized: 合并双手机并正确统计工作区剩余设备数', () => {
+  const p = tmp()
+  addAuthorized('phone-A', '手机 A', p)
+  addAuthorized('phone-B', '手机 B', p)
+  const linked = linkDeviceWorkspace('phone-B', 'phone-A', p)
+  expect(linked?.workspaceId).toBe('phone-A')
+
+  // 移除手机 B 时，手机 A 仍在同工作区 → remainingInWorkspace = 1（不杀终端）
+  const r1 = removeAuthorized('phone-B', p)
+  expect(r1).toEqual({ removed: true, workspaceId: 'phone-A', remainingInWorkspace: 1 })
+
+  // 再移除手机 A 时，工作区无剩余设备 → remainingInWorkspace = 0（可清理终端）
+  const r2 = removeAuthorized('phone-A', p)
+  expect(r2).toEqual({ removed: true, workspaceId: 'phone-A', remainingInWorkspace: 0 })
+})
+
+test('WorkspaceLinkCodes: 6 位接管码单次消费且超时失效', () => {
+  const codes = new WorkspaceLinkCodes()
+  const now = 1_000_000
+  const issued = codes.create('ws-1', 'phone-A', 60_000, now)
+  expect(/^\d{6}$/.test(issued.code)).toBe(true)
+
+  // 首次消费成功
+  expect(codes.redeem(issued.code, now + 10_000)).toEqual({ workspaceId: 'ws-1', creatorDeviceId: 'phone-A' })
+  // 二次消费失败（单次有效）
+  expect(codes.redeem(issued.code, now + 10_001)).toBeNull()
+
+  // 超时失效
+  const expired = codes.create('ws-2', 'phone-B', 60_000, now)
+  expect(codes.redeem(expired.code, now + 60_001)).toBeNull()
 })

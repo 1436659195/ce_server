@@ -31,14 +31,27 @@ import { generateHooksConfig, handleHookBody } from './cc-hooks'
 import { TermBuffers } from './term-buffers'
 import { loadOrCreateIdentity } from './identity'
 import { handleHttpProxy, type HttpProxyRequest } from './http-proxy'
-import { tryAcquire } from './ownership'
 import { TermRegistry, gateAttach, type AttachGate } from './term-registry'
 import { RemoteGrants, cwdWithinGrant, grantHandshake, grantUsable, grantRpcAllowed, grantTerminalAllowed, grantTicket, normalizeLogical, resolveGrantDirectory, type RemoteGrant, type RemoteCollaborationScope } from './remote-grants'
 import { sameCollaborationScope } from './remote-peer'
 import { collaborationGrantScope } from './bot-runtime/collaboration'
 import { executeGrantFileOperation, type GrantFileRequest } from './remote-provider'
 import { CloseProbe } from './close-probe'
-import { loadAuthorized, loadPaired, addAuthorized, removeAuthorized, authorize, loadPin, savePin, type PairingMode } from './pairing'
+import {
+  loadAuthorized,
+  loadPaired,
+  addAuthorized,
+  authorizeDelegatedDevice,
+  linkDeviceWorkspace,
+  removeAuthorized,
+  devicesInWorkspace,
+  authorize,
+  loadPin,
+  savePin,
+  WorkspaceLinkCodes,
+  type DeviceKind,
+  type PairingMode,
+} from './pairing'
 import { spawn, execFile } from 'node:child_process'
 import { createServer } from 'node:net'
 import { promisify } from 'node:util'
@@ -303,19 +316,44 @@ async function main(): Promise<void> {
   //   ② PIN 持久 ~/.ce/pin.json(此前每次启动随机 → 白名单意外丢条目即"必须重扫")。
   const pairingMode = (arg('pairing-mode') ?? 'pin') as PairingMode
   const authorized = loadAuthorized()
+  const deviceWorkspaceMap = new Map<string, string>()
+  const workspaceLinkCodes = new WorkspaceLinkCodes()
+  let localDesktopUnlock: {
+    unlocked: true
+    desktopId: string
+    desktopName: string
+    workspaceId: string
+    unlockedBy: string
+    unlockedAt: number
+  } | null = null
+  const syncPairedCache = () => {
+    const list = loadPaired()
+    authorized.clear()
+    deviceWorkspaceMap.clear()
+    for (const p of list) {
+      authorized.add(p.id)
+      deviceWorkspaceMap.set(p.id, p.workspaceId || p.id)
+    }
+    return list
+  }
+  syncPairedCache()
+  /** 解析某设备所属工作区 ID:远程授权独立按 peerId 隔离;普通设备按共享 workspaceId 映射。 */
+  const wsOf = (deviceId: string): string => (peerGrant(deviceId) ? deviceId : (deviceWorkspaceMap.get(deviceId) ?? deviceId))
+
   let currentPin = pairingMode === 'pin' ? (arg('pin') ?? loadPin() ?? randomPin()) : ''
   if (currentPin) savePin(currentPin) // 显式 --pin 也落盘:下次不带参启动沿用同一枚,手机记住的 PIN 不作废
-  // 一手机 = 一工作区:内部按 `${workspaceId}\0${localName}` 隔离,对外每台手机各自 1, 2, 3, 4... 独立编号。
+  // 按工作区隔离:内部按 `${workspaceId}\0${localName}` 隔离,对外每工作区各自 1, 2, 3, 4... 独立编号。
+  // 同一工作区内的多台设备(如两台手机 + Windows PC)共享同一套终端与 512KB 历史并实时镜像输出。
   const TERM_KEY_SEP = '\0'
   const termKey = (wsId: string, name: string): string => `${wsId}${TERM_KEY_SEP}${name}`
   const parseTermKey = (key: string): { wsId: string; name: string } | null => {
     const idx = key.indexOf(TERM_KEY_SEP)
     return idx > 0 ? { wsId: key.slice(0, idx), name: key.slice(idx + 1) } : null
   }
-  const terminalOwner = new Map<string, string>() // termKey(wsId, name) → wsId
+  const workspaceViewers = new Map<string, Set<string>>() // termKey(wsId, name) → 正在查看该终端的同工作区 deviceId 集
   const attachedTerms = new Set<string>() // 已向 pty-host 订阅实时流的 termKey
-  const replayedFor = new Map<string, Set<string>>() // termKey → 本次连接内已回放过历史快照的 phoneId
-  const inFlightAttach = new Map<string, Promise<void>>() // 并发 attach 去重(key: termKey)
+  const replayedFor = new Map<string, Set<string>>() // termKey → 本次连接内已回放过历史快照的 deviceId
+  const inFlightAttach = new Map<string, Promise<void>>() // 并发 attach 去重(key: termKey\0deviceId)
 
   // managed 终端集落盘(~/.ce/managed-terminals.json):terms 是内存态,daemon 重启即空 →
   // listTerminals 全员 managed=false → 手机杀 app 重开不自动恢复(会话管理「清空」观感)。
@@ -351,17 +389,20 @@ async function main(): Promise<void> {
       readTerminal: () => '',
       send: async () => {},
     },
-    depsForOwner: (owner) => ({
-      listTerminals: async () => {
-        try {
-          return (await ptyClient.listTerminals(owner)).map((t) => t.name)
-        } catch {
-          return []
-        }
-      },
-      readTerminal: (name, n) => buffers.read(termKey(owner, name), n),
-      send: async (name, text) => { await ptyClient.write(name, text, owner) },
-    }),
+    depsForOwner: (owner) => {
+      const wsId = wsOf(owner)
+      return {
+        listTerminals: async () => {
+          try {
+            return (await ptyClient.listTerminals(wsId)).map((t) => t.name)
+          } catch {
+            return []
+          }
+        },
+        readTerminal: (name, n) => buffers.read(termKey(wsId, name), n),
+        send: async (name, text) => { await ptyClient.write(name, text, wsId) },
+      }
+    },
     claudeBin,
   })
   // CC 对话 agent-runner(Agent SDK,「通用口子」):一机一个 cc 会话,跑在 ce 启动目录(= 用户项目)。
@@ -566,8 +607,9 @@ async function main(): Promise<void> {
           ptyHost: await ptyClient.health(),
           pairingMode,
           pin: currentPin,
-          phones: [...phoneKeys.entries()].filter(([, v]) => !v.grant).map(([id, v]) => ({ id, name: v.name })),
-          paired: loadPaired(), // 带名字+配对时间(控制台白名单页用;此前只是内存 id 集,重启前配对的不显示)
+          phones: [...phoneKeys.entries()].filter(([, v]) => !v.grant).map(([id, v]) => ({ id, name: v.name, workspaceId: wsOf(id) })),
+          paired: syncPairedCache(),
+          localDesktop: localDesktopUnlock,
           wsConnected: ws?.readyState === WebSocket.OPEN,
           connectionCode,
         })
@@ -593,20 +635,19 @@ async function main(): Promise<void> {
       if (path === '/control/unpair' && req.method === 'POST') {
         const { phoneId } = await req.json() as { phoneId?: string }
         if (!phoneId) return json({ ok: false, error: '缺 phoneId' }, 400)
-        removeAuthorized(phoneId)
-        authorized.delete(phoneId) // 内存同步:此前踢掉的手机在 ce 不重启期间仍能白名单命中重连
-        // 一手机一工作区:解绑时清理该手机工作区的全部终端(不同工作区互不可接管,防止永久孤儿)
-        await ptyClient.killWorkspace(phoneId).catch(() => {})
-        const prefix = `${phoneId}${TERM_KEY_SEP}`
-        for (const k of [...attachedTerms]) if (k.startsWith(prefix)) attachedTerms.delete(k)
-        for (const k of [...replayedFor.keys()]) if (k.startsWith(prefix)) replayedFor.delete(k)
-        for (const k of [...terminalOwner.keys()]) if (k.startsWith(prefix)) terminalOwner.delete(k)
-        for (const k of [...managedTerms.values()]) if (k.startsWith(prefix)) managedTerms.remove(k)
-        const removed = termRegistry.namesOwnedBy(phoneId)
-        for (const k of removed) termRegistry.remove(k)
-        phoneKeys.delete(phoneId)
-        if (removed.length > 0) console.log(`[ce] 解绑 ${phoneId}:已清理工作区终端 ${removed.length} 个`)
-        return json({ ok: true, paired: loadPaired() })
+        await revokePairedDevice(phoneId)
+        return json({ ok: true, paired: syncPairedCache() })
+      }
+      if (path === '/control/link-workspace' && req.method === 'POST') {
+        const { deviceId, targetWorkspaceId } = await req.json() as { deviceId?: string; targetWorkspaceId?: string }
+        if (!deviceId || !targetWorkspaceId) return json({ ok: false, error: '缺 deviceId 或 targetWorkspaceId' }, 400)
+        const updated = linkDeviceWorkspace(deviceId, targetWorkspaceId)
+        if (!updated) return json({ ok: false, error: '设备不在已配对名单中' }, 404)
+        const paired = syncPairedCache()
+        for (const viewers of workspaceViewers.values()) viewers.delete(deviceId)
+        for (const replayed of replayedFor.values()) replayed.delete(deviceId)
+        console.log(`[ce] 工作区关联: device=${deviceId} → workspace=${targetWorkspaceId}`)
+        return json({ ok: true, device: updated, paired })
       }
       if (path === '/control/logs') {
         const n = Number(url.searchParams.get('n') ?? 80)
@@ -733,12 +774,45 @@ async function main(): Promise<void> {
     )
   }
 
-  /** 接管成功登记(仅限自己工作区):transient 占用 + 持久归属。 */
-  function acquireTerm(wsId: string, name: string): boolean {
+  /** 通知某工作区内所有在线设备某终端已死亡(不跨工作区广播)。 */
+  function sendTermGoneToWorkspace(wsId: string, name: string): void {
+    for (const deviceId of phoneKeys.keys()) {
+      if (wsOf(deviceId) === wsId) sendTermGone(name, deviceId)
+    }
+  }
+
+  /** 移除某已配对设备:若该工作区还有其他共享设备则保活终端;若为工作区最后一台设备则清理终端。 */
+  async function revokePairedDevice(deviceId: string): Promise<void> {
+    const { workspaceId, remainingInWorkspace } = removeAuthorized(deviceId)
+    syncPairedCache()
+    phoneKeys.delete(deviceId)
+    for (const viewers of workspaceViewers.values()) viewers.delete(deviceId)
+    for (const replayed of replayedFor.values()) replayed.delete(deviceId)
+    if (localDesktopUnlock?.desktopId === deviceId) localDesktopUnlock = null
+    if (remainingInWorkspace === 0) {
+      await ptyClient.killWorkspace(workspaceId).catch(() => {})
+      const prefix = `${workspaceId}${TERM_KEY_SEP}`
+      for (const k of [...attachedTerms]) if (k.startsWith(prefix)) attachedTerms.delete(k)
+      for (const k of [...replayedFor.keys()]) if (k.startsWith(prefix)) replayedFor.delete(k)
+      for (const k of [...workspaceViewers.keys()]) if (k.startsWith(prefix)) workspaceViewers.delete(k)
+      for (const k of [...managedTerms.values()]) if (k.startsWith(prefix)) managedTerms.remove(k)
+      const removed = termRegistry.namesOwnedBy(workspaceId)
+      for (const k of removed) termRegistry.remove(k)
+      if (removed.length > 0) console.log(`[ce] 解绑 ${deviceId}:工作区已无剩余设备,清理终端 ${removed.length} 个`)
+    } else {
+      console.log(`[ce] 解绑 ${deviceId}:工作区 ${workspaceId} 仍有 ${remainingInWorkspace} 台设备,终端保持运行`)
+    }
+  }
+
+  /** 登记同工作区设备为当前终端在线查看者(同工作区多设备无感镜像接力,不互报抢占)。 */
+  function joinTermViewer(wsId: string, name: string, deviceId: string): void {
     const k = termKey(wsId, name)
-    if (!tryAcquire(terminalOwner, k, wsId).ok) return false
-    termRegistry.setOwner(k, { id: wsId, name: phoneKeys.get(wsId)?.name ?? '' })
-    return true
+    let set = workspaceViewers.get(k)
+    if (!set) workspaceViewers.set(k, (set = new Set()))
+    set.add(deviceId)
+    if (!termRegistry.ownerOf(k)) {
+      termRegistry.setOwner(k, { id: wsId, name: phoneKeys.get(deviceId)?.name ?? '' })
+    }
   }
 
   /** 现拉一次 pty-host live 列表并按工作区键 observe。 */
@@ -747,7 +821,6 @@ async function main(): Promise<void> {
       const live = await ptyClient.listTerminals()
       const keys = live.map((t) => termKey(t.workspaceId ?? 'default', t.name))
       termRegistry.observe(keys)
-      // 为 pty-host 存量终端自动补齐其所属工作区 owner
       for (const t of live) {
         const wsId = t.workspaceId ?? 'default'
         const k = termKey(wsId, t.name)
@@ -760,11 +833,16 @@ async function main(): Promise<void> {
     }
   }
 
-  /** 终端输出寻路:严格仅发给所属工作区 phoneId(不同工作区不可互相观看)。 */
+  /** 终端输出寻路:实时镜像给同一工作区内所有在线查看设备(不同工作区 100% 隔离不可见)。 */
   function sendTermOutput(wsId: string, name: string, out: string): void {
     const k = termKey(wsId, name)
-    if (terminalOwner.get(k) === wsId) {
-      encryptThenSend(FrameType.TermOutput, enc.encode(out), { sid: name, targetPhoneId: wsId })
+    const viewers = workspaceViewers.get(k)
+    if (!viewers || viewers.size === 0) return
+    const encoded = enc.encode(out)
+    for (const deviceId of viewers) {
+      if (wsOf(deviceId) === wsId && phoneKeys.has(deviceId)) {
+        encryptThenSend(FrameType.TermOutput, encoded, { sid: name, targetPhoneId: deviceId })
+      }
     }
   }
   /** 硬删某个工作区内的原生 PTY 终端:通知 pty-host 杀进程并等待退出确认、出册。cc 会话不走这里。 */
@@ -775,21 +853,22 @@ async function main(): Promise<void> {
     catch (error) { expectedCloses.delete(k); throw error }
     attachedTerms.delete(k)
     replayedFor.delete(k)
-    terminalOwner.delete(k)
+    workspaceViewers.delete(k)
     termRegistry.remove(k)
     managedTerms.remove(k)
   }
   /**
    * 接上某终端前的统一裁决(resize 与 stdin 共用):
-   * 一手机一工作区:只允许操作自己工作区(srcPhone)下的终端,不同工作区不可接管也不可旁观。
+   * 按工作区(wsOf(srcPhone))严格校验:同工作区多设备全部放行,不同工作区不可接管也不可观看。
    */
   async function judgeAttach(name: string, srcPhone: string, presentedFinger?: string): Promise<AttachGate> {
-    const k = termKey(srcPhone, name)
+    const wsId = wsOf(srcPhone)
+    const k = termKey(wsId, name)
     let owner = termRegistry.ownerOf(k)
     if (peerGrant(srcPhone) && (!grantUsable(currentPeerGrant(srcPhone)) || !grantTerminalAllowed(owner, srcPhone, name, currentPeerGrant(srcPhone)))) {
       return { verdict: 'denied', occupiedBy: owner?.name ?? '' }
     }
-    const input = { owner, finger: termRegistry.fingerOf(k), presentedFinger, phoneId: srcPhone, agentOwned: false }
+    const input = { owner, finger: termRegistry.fingerOf(k), presentedFinger, phoneId: wsId, agentOwned: false }
     let gate = gateAttach(input)
     if (gate.verdict === 'unknown') {
       await refreshRegistry()
@@ -832,11 +911,11 @@ async function main(): Promise<void> {
       for (const k of died) {
         attachedTerms.delete(k)
         replayedFor.delete(k)
-        terminalOwner.delete(k)
+        workspaceViewers.delete(k)
         const parsed = parseTermKey(k)
         if (parsed) {
-          console.log(`[ce] 终端死亡 ws=${parsed.wsId} name=${parsed.name} → 通知 termGone`)
-          sendTermGone(parsed.name, parsed.wsId)
+          console.log(`[ce] 终端死亡 ws=${parsed.wsId} name=${parsed.name} → 通知工作区 termGone`)
+          sendTermGoneToWorkspace(parsed.wsId, parsed.name)
         }
       }
     } catch {
@@ -860,13 +939,13 @@ async function main(): Promise<void> {
     const k = termKey(wsId, name)
     attachedTerms.delete(k)
     replayedFor.delete(k)
-    terminalOwner.delete(k)
+    workspaceViewers.delete(k)
     if (expectedCloses.delete(k)) return
     if (termRegistry.fingerOf(k)) {
       termRegistry.remove(k)
       managedTerms.remove(k)
-      console.log(`[ce] 终端退出 ws=${wsId} name=${name} → 通知 termGone`)
-      sendTermGone(name, wsId)
+      console.log(`[ce] 终端退出 ws=${wsId} name=${name} → 通知工作区 termGone`)
+      sendTermGoneToWorkspace(wsId, name)
     } else {
       closeProbe.trigger()
     }
@@ -878,16 +957,16 @@ async function main(): Promise<void> {
   })
 
   /**
-   * 订阅 pty-host 终端并在本次连接内为所属工作区 phoneId 精确回放一次原始 ANSI 历史快照:
-   * - 手机关 App 重开 / 断网重连 / ce daemon 重启后首次 attach:必回放完整 512KB 原始历史;
-   * - 同连接内连续 resize / stdin:不重复回放;
-   * - 并发 resize + stdin:通过 inFlightAttach 去重。
+   * 订阅 pty-host 终端并在本次连接内为当前设备 deviceId 精确回放一次原始 ANSI 历史快照:
+   * - 同工作区多台设备(如手机 + PC)各自首次打开终端时都会独立获得完整 512KB 历史回放;
+   * - 同连接内连续 resize / stdin 不重复回放。
    */
-  async function ensureTermAttached(wsId: string, name: string): Promise<void> {
+  async function ensureTermAttached(wsId: string, name: string, deviceId: string): Promise<void> {
     const k = termKey(wsId, name)
-    const alreadyReplayed = replayedFor.get(k)?.has(wsId) ?? false
+    const alreadyReplayed = replayedFor.get(k)?.has(deviceId) ?? false
     if (attachedTerms.has(k) && alreadyReplayed) return
-    const existing = inFlightAttach.get(k)
+    const reqKey = `${k}${TERM_KEY_SEP}${deviceId}`
+    const existing = inFlightAttach.get(reqKey)
     if (existing) return existing
     const task = (async () => {
       const snapshot = await ptyClient.attach(name, wsId)
@@ -895,19 +974,19 @@ async function main(): Promise<void> {
       managedTerms.add(k)
       let set = replayedFor.get(k)
       if (!set) replayedFor.set(k, (set = new Set()))
-      set.add(wsId)
+      set.add(deviceId)
       if (snapshot.byteLength > 0) {
         if (!buffers.read(k, 1)) buffers.append(k, snapshot)
-        encryptThenSend(FrameType.TermOutput, snapshot, { sid: name, targetPhoneId: wsId })
+        encryptThenSend(FrameType.TermOutput, snapshot, { sid: name, targetPhoneId: deviceId })
       }
     })()
       .catch((e) => {
         console.error(`[ce] 终端 attach 失败 ws=${wsId} name=${name}:`, (e as Error).message)
       })
       .finally(() => {
-        inFlightAttach.delete(k)
+        inFlightAttach.delete(reqKey)
       })
-    inFlightAttach.set(k, task)
+    inFlightAttach.set(reqKey, task)
     return task
   }
 
@@ -957,9 +1036,7 @@ async function main(): Promise<void> {
             // 【保留 phoneKeys(sharedKey)】:让 ce 在手机离线期间仍能加密推 AgentEvent 帧 → 中继 per-phone
             //   缓冲 → 手机重连补发(治「锁屏丢回复」)。sharedKey 配对时建立、持久,重连复用同一把,保留无安全风险
             //   (中继零信任只转密文、不解密)。重连握手时 phoneKeys 被同 key 覆盖,无残留。
-            for (const [k, owner] of terminalOwner) {
-              if (owner === notice.phoneId) terminalOwner.delete(k) // 终端占用随连接重置
-            }
+            for (const viewers of workspaceViewers.values()) viewers.delete(notice.phoneId) // 在线查看关系随连接重置(不影响同工作区其他设备)
             for (const replayed of replayedFor.values()) replayed.delete(notice.phoneId) // 重连重开 App 时重新回放历史快照
             // 【不杀管家/agent】。手机瞬时断连(后台/切应用致 WS 冻结重连)极常见,此时杀进程会让重连后接到
             //   已死 sid → 发消息无响应。留活,重连后续接同一会话。「移除服务器不回来」→ 6h 回收计时兜底(重连取消)。
@@ -1023,11 +1100,11 @@ async function main(): Promise<void> {
                 denyAttach(frame.sid, srcPhone, gate.occupiedBy)
               } else if (gate.verdict === 'gone' || gate.verdict === 'unknown') {
                 sendTermGone(frame.sid, srcPhone)
-              } else if (acquireTerm(srcPhone, frame.sid)) {
-                await ensureTermAttached(srcPhone, frame.sid)
-                await ptyClient.resize(frame.sid, msg.cols, msg.rows, srcPhone).catch(() => {})
               } else {
-                denyAttach(frame.sid, srcPhone, phoneKeys.get(terminalOwner.get(termKey(srcPhone, frame.sid)) ?? '')?.name ?? '?')
+                const wsId = wsOf(srcPhone)
+                joinTermViewer(wsId, frame.sid, srcPhone)
+                await ensureTermAttached(wsId, frame.sid, srcPhone)
+                await ptyClient.resize(frame.sid, msg.cols, msg.rows, wsId).catch(() => {})
               }
             }
             return
@@ -1087,10 +1164,11 @@ async function main(): Promise<void> {
           }
           if (auth.pair) {
             addAuthorized(phoneId, name)
-            authorized.add(phoneId) // 内存同步:同进程内该手机断线重连(杀 app 重开)白名单直接命中
+            syncPairedCache()
           } else if (name) {
-            // 白名单命中也刷新名字(手机端改名由此传播到落盘)
+            // 白名单命中也刷新名字(手机端改名由此传播到落盘,保留原 workspaceId)
             addAuthorized(phoneId, name)
+            syncPairedCache()
           }
           const sharedKey = sharedSecret(cliPriv, unb64(phonePubB64))
           phoneKeys.set(phoneId, { sharedKey, name })
@@ -1147,35 +1225,35 @@ async function main(): Promise<void> {
               resp = { ok: false, error: (error as Error).message }
             }
           } else if (req.op === 'listTerminals') {
-            // 一手机一工作区:只返回当前 srcPhone 自己工作区下的终端(独立 1,2,3,4 序号),不同工作区互不可见/不可接管/不可观看。
+            // 按共享工作区(wsOf(srcPhone))隔离:同工作区多台设备(双手机/PC)共享同一套 1,2,3,4 终端,不同工作区互不可见。
+            const wsId = wsOf(srcPhone)
             let mine: { name: string; last_activity?: string; cwd?: string }[] = []
             let listOk = false
             try {
-              mine = await listTerminalsRetry({ listTerminals: () => ptyClient.listTerminals(srcPhone) })
+              mine = await listTerminalsRetry({ listTerminals: () => ptyClient.listTerminals(wsId) })
               listOk = true
             } catch (e) {
               console.error('[ce] 列终端失败(重试后仍失败),退化为空列表:', (e as Error).message)
             }
-            const liveKeys = new Set(mine.map((t) => termKey(srcPhone, t.name)))
+            const liveKeys = new Set(mine.map((t) => termKey(wsId, t.name)))
             if (listOk) {
-              // 仅对账当前工作区(不误伤其他工作区)
-              const prefix = `${srcPhone}${TERM_KEY_SEP}`
+              const prefix = `${wsId}${TERM_KEY_SEP}`
               for (const t of mine) {
-                const k = termKey(srcPhone, t.name)
+                const k = termKey(wsId, t.name)
                 if (!termRegistry.fingerOf(k)) termRegistry.assign(k)
                 if (!termRegistry.ownerOf(k)) {
-                  termRegistry.setOwner(k, { id: srcPhone, name: phoneKeys.get(srcPhone)?.name ?? '' })
+                  termRegistry.setOwner(k, { id: wsId, name: phoneKeys.get(srcPhone)?.name ?? '' })
                 }
               }
-              for (const k of termRegistry.namesOwnedBy(srcPhone)) {
+              for (const k of termRegistry.namesOwnedBy(wsId)) {
                 if (k.startsWith(prefix) && !liveKeys.has(k)) {
                   termRegistry.remove(k)
                   managedTerms.remove(k)
                   attachedTerms.delete(k)
                   replayedFor.delete(k)
-                  terminalOwner.delete(k)
+                  workspaceViewers.delete(k)
                   const parsed = parseTermKey(k)
-                  if (parsed) sendTermGone(parsed.name, srcPhone)
+                  if (parsed) sendTermGoneToWorkspace(wsId, parsed.name)
                 }
               }
               for (const k of [...managedTerms.values()]) {
@@ -1184,11 +1262,11 @@ async function main(): Promise<void> {
             }
             const managedLocal = new Set<string>()
             for (const t of mine) {
-              const k = termKey(srcPhone, t.name)
+              const k = termKey(wsId, t.name)
               if (attachedTerms.has(k) || managedTerms.has(k)) managedLocal.add(t.name)
             }
             const terminals = toRemoteTerminals(mine, managedLocal).map((t) => {
-              const k = termKey(srcPhone, t.name)
+              const k = termKey(wsId, t.name)
               return {
                 ...t,
                 finger: termRegistry.fingerOf(k),
@@ -1196,7 +1274,6 @@ async function main(): Promise<void> {
                 occupiedBy: termRegistry.ownerOf(k)?.name ?? null,
               }
             })
-            // 仅补入当前 srcPhone 自己的 CC 对话 agent 会话(cc-*)
             for (const a of agentRunner.forPhone(srcPhone)) {
               if (!terminals.some((t) => t.name === a.sid)) {
                 terminals.push({ name: a.sid, lastActivityAt: Date.now(), managed: true, occupiedBy: null, cwd: a.cwd, finger: a.sid, ownedByMe: true })
@@ -1204,9 +1281,9 @@ async function main(): Promise<void> {
             }
             resp = { ok: true, data: { terminals } }
           } else if (req.op === 'deleteTerminal' && (req as { name?: string }).name) {
-            // 手机「关闭终端」:只允许关闭自己工作区下的终端
+            const wsId = wsOf(srcPhone)
             const termName = (req as { name?: string }).name!
-            const k = termKey(srcPhone, termName)
+            const k = termKey(wsId, termName)
             const owner = termRegistry.ownerOf(k)
             if (!termName.startsWith('cc-') && !owner) {
               resp = { ok: true }
@@ -1216,32 +1293,35 @@ async function main(): Promise<void> {
               agentRunner.stop(termName)
               resp = { ok: true }
             } else {
-              await destroyTerminal(srcPhone, termName)
+              await destroyTerminal(wsId, termName)
               resp = { ok: true }
             }
           } else if (req.op === 'detachTerminal' && (req as { name?: string }).name) {
-            // 软移除功能保留(不同工作区不可接管,仅在自己工作区内生效)
+            // 软移除功能保留(仅在所属工作区内生效,不释放给他人工作区)
+            const wsId = wsOf(srcPhone)
             const termName = (req as { name?: string }).name!
-            const k = termKey(srcPhone, termName)
+            const k = termKey(wsId, termName)
             const termOwner = termRegistry.ownerOf(k)
             if (grant && !grantTerminalAllowed(termOwner, srcPhone, termName, grant)) {
               resp = { ok: false, error: '远程授权只能移除自己创建的终端' }
             } else if (grant) {
-              await destroyTerminal(srcPhone, termName)
+              await destroyTerminal(wsId, termName)
               resp = { ok: true }
             } else if (termName.startsWith('cc-')) {
               agentRunner.stop(termName)
               resp = { ok: true }
             } else {
-              await ptyClient.detach(termName, srcPhone).catch(() => {})
-              attachedTerms.delete(k)
-              replayedFor.delete(k)
-              terminalOwner.delete(k)
-              managedTerms.remove(k)
-              // 保留工作区归属(不释放为全局游离,确保其他工作区无法接管或观看)
+              workspaceViewers.get(k)?.delete(srcPhone)
+              replayedFor.get(k)?.delete(srcPhone)
+              if (!workspaceViewers.get(k)?.size) {
+                await ptyClient.detach(termName, wsId).catch(() => {})
+                attachedTerms.delete(k)
+                managedTerms.remove(k)
+              }
               resp = { ok: true }
             }
           } else if (req.op === 'createTerminal') {
+            const wsId = wsOf(srcPhone)
             const termType = (req as { type?: string }).type
             let denied: string | undefined
             let createCwd = (req as { cwd?: string }).cwd ?? '/'
@@ -1262,14 +1342,13 @@ async function main(): Promise<void> {
               console.log(`[ce] createTerminal(${termType}) → agentRunner sid=${sid} (phone=${srcPhone})`)
               resp = { ok: true, data: { name: sid, finger: sid } }
             } else {
-              // 在当前手机独立工作区下创建原生 PTY(每台手机各自 1, 2, 3, 4... 序号)
               try {
-                const created = await ptyClient.createTerminal(resolveInRoot(root, createCwd), undefined, undefined, srcPhone)
+                const created = await ptyClient.createTerminal(resolveInRoot(root, createCwd), undefined, undefined, wsId)
                 const newName = created.name
-                const k = termKey(srcPhone, newName)
-                terminalOwner.set(k, srcPhone)
+                const k = termKey(wsId, newName)
+                joinTermViewer(wsId, newName, srcPhone)
                 const finger = termRegistry.assign(k)
-                termRegistry.setOwner(k, { id: srcPhone, name: phoneKeys.get(srcPhone)?.name ?? '' })
+                termRegistry.setOwner(k, { id: wsId, name: phoneKeys.get(srcPhone)?.name ?? '' })
                 managedTerms.add(k)
                 resp = { ok: true, data: { name: newName, finger } }
               } catch (e) {
@@ -1405,6 +1484,96 @@ async function main(): Promise<void> {
                 },
               )
             }
+          } else if (req.op === 'pairing.authorizeDevice') {
+            // 手机远程代授权新设备(如 Windows PC 或第二台手机)入白名单,并可选绑定同一工作区(免输 PIN)
+            const q = req as { deviceId?: string; name?: string; kind?: DeviceKind; shareWorkspace?: boolean; ttlMs?: number }
+            const callerWs = wsOf(srcPhone)
+            const targetWs = q.shareWorkspace === false ? (q.deviceId?.trim() || '') : callerWs
+            try {
+              const device = authorizeDelegatedDevice({
+                deviceId: q.deviceId ?? '',
+                name: q.name,
+                kind: q.kind === 'phone' ? 'phone' : 'desktop',
+                workspaceId: targetWs,
+                authorizedBy: srcPhone,
+                ttlMs: q.ttlMs,
+              })
+              syncPairedCache()
+              console.log(`[ce] 设备代授权: ${srcPhone} → ${device.id} (${device.name || device.kind}) workspace=${device.workspaceId}`)
+              resp = { ok: true, data: { deviceId: device.id, workspaceId: device.workspaceId || device.id, device } }
+            } catch (e) {
+              resp = { ok: false, error: (e as Error).message }
+            }
+          } else if (req.op === 'pairing.revokeDevice') {
+            const q = req as { deviceId?: string }
+            const targetId = q.deviceId?.trim()
+            if (!targetId) {
+              resp = { ok: false, error: '缺少 deviceId' }
+            } else {
+              const list = syncPairedCache()
+              const target = list.find((d) => d.id === targetId)
+              const callerWs = wsOf(srcPhone)
+              if (!target) {
+                resp = { ok: true }
+              } else if ((target.workspaceId || target.id) !== callerWs && target.authorizedBy !== srcPhone) {
+                resp = { ok: false, error: '无权撤销其他工作区的设备' }
+              } else {
+                await revokePairedDevice(targetId)
+                resp = { ok: true }
+              }
+            }
+          } else if (req.op === 'pairing.listDevices') {
+            const callerWs = wsOf(srcPhone)
+            const list = devicesInWorkspace(callerWs, syncPairedCache()).map((d) => ({
+              ...d,
+              workspaceId: d.workspaceId || d.id,
+              online: phoneKeys.has(d.id),
+            }))
+            resp = { ok: true, data: { workspaceId: callerWs, devices: list } }
+          } else if (req.op === 'workspace.createLinkCode') {
+            const q = req as { ttlMs?: number }
+            const callerWs = wsOf(srcPhone)
+            resp = { ok: true, data: workspaceLinkCodes.create(callerWs, srcPhone, q.ttlMs) }
+          } else if (req.op === 'workspace.redeemLinkCode') {
+            const q = req as { code?: string }
+            const hit = workspaceLinkCodes.redeem(q.code ?? '')
+            if (!hit) {
+              resp = { ok: false, error: '接管码无效或已过期' }
+            } else {
+              const updated = linkDeviceWorkspace(srcPhone, hit.workspaceId)
+              syncPairedCache()
+              for (const viewers of workspaceViewers.values()) viewers.delete(srcPhone)
+              for (const replayed of replayedFor.values()) replayed.delete(srcPhone)
+              console.log(`[ce] 接管码生效: ${srcPhone} 并入工作区 ${hit.workspaceId}`)
+              resp = { ok: true, data: { workspaceId: hit.workspaceId, device: updated } }
+            }
+          } else if (req.op === 'desktop.unlockLocal') {
+            const q = req as { desktopId?: string; desktopName?: string; ttlMs?: number }
+            const desktopId = q.desktopId?.trim()
+            if (!desktopId) {
+              resp = { ok: false, error: '缺少 desktopId' }
+            } else {
+              const callerWs = wsOf(srcPhone)
+              const device = authorizeDelegatedDevice({
+                deviceId: desktopId,
+                name: q.desktopName || '本机桌面端',
+                kind: 'desktop',
+                workspaceId: callerWs,
+                authorizedBy: srcPhone,
+                ttlMs: q.ttlMs,
+              })
+              syncPairedCache()
+              localDesktopUnlock = {
+                unlocked: true,
+                desktopId: device.id,
+                desktopName: device.name,
+                workspaceId: callerWs,
+                unlockedBy: srcPhone,
+                unlockedAt: Date.now(),
+              }
+              console.log(`[ce] 本机 PC 客户端已由 ${srcPhone} 解锁: desktopId=${device.id} workspace=${callerWs}`)
+              resp = { ok: true, data: localDesktopUnlock }
+            }
           } else if (req.op === 'host.metrics') {
             try {
               resp = { ok: true, data: await hostMetrics.sample() }
@@ -1536,7 +1705,8 @@ async function main(): Promise<void> {
         case FrameType.TermStdin: {
           const name = frame.sid
           if (!name) break
-          if (peerGrant(srcPhone) && (!grantUsable(currentPeerGrant(srcPhone)) || !grantTerminalAllowed(termRegistry.ownerOf(termKey(srcPhone, name)), srcPhone, name, currentPeerGrant(srcPhone)))) break
+          const wsId = wsOf(srcPhone)
+          if (peerGrant(srcPhone) && (!grantUsable(currentPeerGrant(srcPhone)) || !grantTerminalAllowed(termRegistry.ownerOf(termKey(wsId, name)), srcPhone, name, currentPeerGrant(srcPhone)))) break
           const text = dec.decode(plaintext)
           if (name.startsWith('cc-')) {
             const ccText = text.replace(/\r+$/, '')
@@ -1553,12 +1723,9 @@ async function main(): Promise<void> {
             sendTermGone(name, srcPhone)
             break
           }
-          if (!acquireTerm(srcPhone, name)) {
-            denyAttach(name, srcPhone, phoneKeys.get(terminalOwner.get(termKey(srcPhone, name)) ?? '')?.name ?? '?')
-            break
-          }
-          await ensureTermAttached(srcPhone, name)
-          await ptyClient.write(name, text, srcPhone).catch(() => {})
+          joinTermViewer(wsId, name, srcPhone)
+          await ensureTermAttached(wsId, name, srcPhone)
+          await ptyClient.write(name, text, wsId).catch(() => {})
           break
         }
         case FrameType.ButlerStdin: {
@@ -1623,8 +1790,8 @@ async function main(): Promise<void> {
       hb?.stop() // 心跳随连接结束;hb 置 null 防重连前旧定时器误触发 terminate
       hb = null
       console.log(`[ce] 中继断开,${reconnectDelay}ms 后重连`)
-      phoneKeys.clear() // 中继断了:所有 phone 通道失效,重连后手机重新握手派生
-      terminalOwner.clear() // 占用随连接重置(手机重连后重新 attach/tryAcquire)
+      phoneKeys.clear() // 中继断了:所有设备通道失效,重连后重新握手派生
+      workspaceViewers.clear() // 在线查看关系随连接重置(重连后自动恢复并回放历史)
       replayedFor.clear() // 中继重连后前端重新 attach 时重新回放历史快照
       // 【不清 termRegistry】:指纹/归属是磁盘态,跨断连/重启存活 —— 归属保护不因中继抖动失效。
       approvals.cancelAll('deny') // 挂起的 hook 审批全拒:手机此刻不可达,deny 让 CC 早结(不干等 55s 超时)
