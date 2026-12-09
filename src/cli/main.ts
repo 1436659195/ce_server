@@ -1463,7 +1463,7 @@ async function main(): Promise<void> {
                   execFile(
                     tokens[0],
                     tokens.slice(1),
-                    { cwd: cwd || undefined, timeout: 15000, maxBuffer: 1 << 20 },
+                    { cwd: cwd || undefined, timeout: 15000, maxBuffer: 1 << 20, windowsHide: true },
                     (err, stdout, stderr) => {
                       if (err) {
                         const e = err as NodeJS.ErrnoException

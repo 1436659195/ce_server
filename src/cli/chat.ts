@@ -876,7 +876,7 @@ export class ChatHub {
       // stdout/stderr 落 ~/.ce/twin-<名>.log(headless 运行唯一可观测点,排障依据)
       const logFd = openSync(join(this.opts.statePath, '..', `twin-${name}.log`), 'a')
       writeSync(logFd, `\n===== 唤醒 ${new Date().toISOString()} 群[${groupName}] 来自[${fromName}] =====\n`)
-      const child = spawn('claude', args, { cwd, detached: true, stdio: ['ignore', logFd, logFd] })
+      const child = spawn('claude', args, { cwd, detached: true, stdio: ['ignore', logFd, logFd], windowsHide: true })
       child.unref?.()
       closeSync(logFd) // 父进程 spawn 后即可关;子进程持有自己的副本
     } catch (e) {

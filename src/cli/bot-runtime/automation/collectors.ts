@@ -16,7 +16,7 @@ const defaults:CollectorDependencies={
   wait:async(ms,signal)=>{await pause(ms,undefined,{signal})},
   disk:()=>statfs(process.cwd()),
   gpu:signal=>new Promise((resolve,reject)=>{
-    execFile('nvidia-smi',['--query-gpu=utilization.gpu','--format=csv,noheader,nounits'],{timeout:5000,maxBuffer:8192,signal},(error,stdout)=>error?reject(error):resolve(stdout))
+    execFile('nvidia-smi',['--query-gpu=utilization.gpu','--format=csv,noheader,nounits'],{timeout:5000,maxBuffer:8192,signal,windowsHide:true},(error,stdout)=>error?reject(error):resolve(stdout))
   }),
   now:Date.now,
 }

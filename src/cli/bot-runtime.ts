@@ -34,7 +34,7 @@ export interface BotTurn {
 export interface BotTurnResult { text: string; sessionId?: string; usage?: { inputTokens: number; outputTokens: number } }
 
 export async function botCliAvailable(platform: BotPlatform, executable: string = platform): Promise<boolean> {
-  const result = spawnSync(executable, ['--version'], { timeout: 5000, stdio: 'ignore' })
+  const result = spawnSync(executable, ['--version'], { timeout: 5000, stdio: 'ignore', windowsHide: true })
   return !result.error && result.status === 0
 }
 
@@ -80,7 +80,7 @@ function botBridgeCommand(): { command: string; args: string[] } {
 }
 
 function inheritedMcpServers(executable: string): string[] {
-  const result = spawnSync(executable, ['mcp', 'list', '--json'], { timeout: 10000, encoding: 'utf8', maxBuffer: 1000000, stdio: ['ignore', 'pipe', 'ignore'] })
+  const result = spawnSync(executable, ['mcp', 'list', '--json'], { timeout: 10000, encoding: 'utf8', maxBuffer: 1000000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
   if (result.error || result.status !== 0) throw new Error('无法确认 Codex 的工具配置，未启动 BOT')
   const servers: unknown = JSON.parse(result.stdout)
   if (!Array.isArray(servers) || servers.some(item => !item || typeof item.name !== 'string')) throw new Error('Codex MCP 配置格式不兼容，未启动 BOT')
@@ -105,7 +105,7 @@ export async function runBot(turn: BotTurn): Promise<BotTurnResult> {
   if (turn.signal?.aborted) throw new Error('数字员工运行已取消')
   if (claudeSession) turn.onSessionId?.(claudeSession)
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd: turn.cwd, stdio: ['ignore', 'pipe', 'pipe'], env, detached: process.platform !== 'win32' })
+    const child = spawn(command, args, { cwd: turn.cwd, stdio: ['ignore', 'pipe', 'pipe'], env, detached: process.platform !== 'win32', windowsHide: true })
     let stdout = ''; let stderr = ''; let settled = false; let stopError: Error | undefined
     let sessionLines = ''; let reportedSession = turn.sessionId
     let force: ReturnType<typeof setTimeout> | undefined

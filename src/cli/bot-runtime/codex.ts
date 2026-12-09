@@ -70,7 +70,7 @@ export class CodexAppServer {
     if (this.closing) throw this.failure ?? new Error('Codex app-server 已关闭')
     this.exited = false
     this.process = spawn(command[0], command.slice(1), {
-      cwd: this.options.cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32',
+      cwd: this.options.cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true,
       env: { ...process.env, NO_COLOR: '1' },
     })
     this.exitPromise = new Promise(resolve => {
