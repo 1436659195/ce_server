@@ -14,10 +14,12 @@ export interface DeliverableDoc {
 
 export interface ChatMessage {
   id: string;
+  seq?: number;
   type?: 'sep';
   text?: string;
   side?: 'self' | 'peer';
   botId?: string;
+  fromName?: string;
   continuation?: boolean;
   time?: string;
   read?: boolean;
@@ -53,6 +55,9 @@ export interface ChatThread {
 export interface TodoItem {
   id: string;
   botId: string;
+  botName?: string;
+  machineId?: string;
+  approvalId?: string;
   source: string;
   title: string;
   kv: Array<[string, string]>;
@@ -65,6 +70,7 @@ export interface DigitalPerson {
   engine: EngineKind;
   avatar: string;
   machine: string;
+  machineId?: string;
   working: boolean;
   role: string;
   kpis: { tokens: string; tasks: string; cost: string };

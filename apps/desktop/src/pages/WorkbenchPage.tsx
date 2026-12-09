@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { getAllFilesOfMachine, useDesktop } from '@/state/DesktopContext';
 import {
   CheckIcon,
@@ -25,7 +25,6 @@ export const WorkbenchPage: React.FC = () => {
     closeFileTab,
     selectTerminalTab,
     clearTerminal,
-    runTerminalCommand,
     sendLiveTerminalData,
     resizeLiveTerminal,
     openModal,
@@ -33,8 +32,6 @@ export const WorkbenchPage: React.FC = () => {
   } = useDesktop();
 
   const [dropupOpen, setDropupOpen] = useState(false);
-  const [cmdDraft, setCmdDraft] = useState('');
-  const termOutputRef = useRef<HTMLDivElement | null>(null);
 
   const isLocalStopped = activeMachine.kind === 'local' && !serviceRunning;
   const allFiles = useMemo(() => getAllFilesOfMachine(activeMachine), [activeMachine]);
@@ -49,7 +46,7 @@ export const WorkbenchPage: React.FC = () => {
 
   const activeTerm =
     activeTab?.kind === 'term'
-      ? activeMachine.terminals.find((t) => t.id === activeTab.id) ?? activeMachine.terminals[0]
+      ? activeMachine.terminals.find((t) => t.id === activeTab.id) ?? activeMachine.terminals[0] ?? null
       : null;
 
   const activeFile =
@@ -61,12 +58,6 @@ export const WorkbenchPage: React.FC = () => {
   }, [activeMachine]);
 
   useEffect(() => {
-    if (termOutputRef.current) {
-      termOutputRef.current.scrollTop = termOutputRef.current.scrollHeight;
-    }
-  }, [activeTerm?.id, activeTerm?.lines.length]);
-
-  useEffect(() => {
     const onDocClick = () => setDropupOpen(false);
     document.addEventListener('click', onDocClick);
     return () => document.removeEventListener('click', onDocClick);
@@ -75,12 +66,6 @@ export const WorkbenchPage: React.FC = () => {
   const cpuVal = isLocalStopped ? 0 : activeMachine.metrics.cpu;
   const memVal = isLocalStopped ? 0 : activeMachine.metrics.mem;
   const diskVal = activeMachine.metrics.disk;
-
-  const promptPrefix = activeTerm
-    ? activeMachine.kind === 'local'
-      ? `PS ${activeTerm.cwd}>`
-      : `${activeMachine.id}:${activeTerm.cwd}$`
-    : '';
 
   return (
     <div className="page-host">
@@ -94,45 +79,51 @@ export const WorkbenchPage: React.FC = () => {
         </div>
 
         <div className="wb-file-tree">
-          {activeMachine.files.map((group, gi) => (
-            <React.Fragment key={group.folder}>
-              <button
-                className="tree-item"
-                type="button"
-                onClick={() => toggleFolder(activeMachine.id, gi)}
-              >
-                <ChevronRightIcon
-                  size={12}
-                  style={{
-                    color: 'var(--ink-3)',
-                    transform: group.open ? 'rotate(90deg)' : 'rotate(0deg)',
-                    transition: 'transform 0.14s ease',
-                  }}
-                />
-                <FolderIcon size={15} style={{ color: 'var(--pine)' }} />
-                <span>{group.folder}</span>
-              </button>
+          {activeMachine.files.length === 0 ? (
+            <div style={{ padding: '24px 16px', color: 'var(--ink-3)', fontSize: 12.5 }}>
+              {activeMachine.liveConnected ? '当前目录为空' : '正在连接目录...'}
+            </div>
+          ) : (
+            activeMachine.files.map((group, gi) => (
+              <React.Fragment key={group.folder}>
+                <button
+                  className="tree-item"
+                  type="button"
+                  onClick={() => toggleFolder(activeMachine.id, gi)}
+                >
+                  <ChevronRightIcon
+                    size={12}
+                    style={{
+                      color: 'var(--ink-3)',
+                      transform: group.open ? 'rotate(90deg)' : 'rotate(0deg)',
+                      transition: 'transform 0.14s ease',
+                    }}
+                  />
+                  <FolderIcon size={15} style={{ color: 'var(--pine)' }} />
+                  <span>{group.folder}</span>
+                </button>
 
-              {group.open &&
-                group.items.map((file) => {
-                  const isFileActive = activeTab?.kind === 'file' && activeTab.path === file.path;
-                  return (
-                    <button
-                      key={file.path}
-                      className={`tree-item indent ${isFileActive ? 'active' : ''}`}
-                      type="button"
-                      onClick={() => openFileTab(activeMachine.id, file.path)}
-                    >
-                      <DocIcon
-                        size={14}
-                        style={{ color: isFileActive ? 'var(--pine)' : 'var(--ink-3)' }}
-                      />
-                      <span>{file.name}</span>
-                    </button>
-                  );
-                })}
-            </React.Fragment>
-          ))}
+                {group.open &&
+                  group.items.map((file) => {
+                    const isFileActive = activeTab?.kind === 'file' && activeTab.path === file.path;
+                    return (
+                      <button
+                        key={file.path}
+                        className={`tree-item indent ${isFileActive ? 'active' : ''}`}
+                        type="button"
+                        onClick={() => openFileTab(activeMachine.id, file.path)}
+                      >
+                        <DocIcon
+                          size={14}
+                          style={{ color: isFileActive ? 'var(--pine)' : 'var(--ink-3)' }}
+                        />
+                        <span>{file.name}</span>
+                      </button>
+                    );
+                  })}
+              </React.Fragment>
+            ))
+          )}
         </div>
 
         {/* Bottom 2-Row Compact Host Card (Row 1: CPU/MEM/Disk, Row 2: Machine Picker -> Drop-Up) */}
@@ -140,7 +131,7 @@ export const WorkbenchPage: React.FC = () => {
           {dropupOpen && (
             <div className="wb-machine-dropup" role="listbox" aria-label="切换电脑">
               {machines.map((m) => {
-                const offline = m.kind === 'local' && !serviceRunning;
+                const offline = m.kind === 'local' ? !serviceRunning : !m.liveConnected;
                 const selected = m.id === activeMachine.id;
                 return (
                   <button
@@ -156,7 +147,7 @@ export const WorkbenchPage: React.FC = () => {
                       <span className={`status-dot ${offline ? 'off' : 'pulsing'}`} />
                       <span className="wb-dropup-meta">
                         <strong>{m.name}</strong>
-                        <small>{offline ? '已停止' : `${m.shell} · ${m.terminals.length} 终端`}</small>
+                        <small>{offline ? '未连接' : `${m.shell} · ${m.terminals.length} 终端`}</small>
                       </span>
                     </span>
                     <span className="wb-dropup-right">
@@ -205,7 +196,7 @@ export const WorkbenchPage: React.FC = () => {
               onClick={() => setDropupOpen((v) => !v)}
             >
               <span className="wb-host-picker-left">
-                <span className={`status-dot ${isLocalStopped ? 'off' : 'pulsing'}`} />
+                <span className={`status-dot ${isLocalStopped || !activeMachine.liveConnected ? 'off' : 'pulsing'}`} />
                 <strong>{activeMachine.name}</strong>
               </span>
               <span className="wb-host-picker-right">
@@ -219,7 +210,7 @@ export const WorkbenchPage: React.FC = () => {
         </div>
       </section>
 
-      {/* Right Stage: VS Code Unified Top Tab Bar (Terminals + Open Files) + Terminal/Code Body */}
+      {/* Right Stage: VS Code Unified Top Tab Bar (Terminals + Open Files) + Real PTY Terminal/Code Body */}
       <main className="workbench-stage">
         <div className="wb-vsc-tabbar">
           {activeMachine.terminals.map((t) => {
@@ -289,16 +280,21 @@ export const WorkbenchPage: React.FC = () => {
               <div className="code-pane-head">
                 <strong>{activeFile.path}</strong>
                 <span className="tag neutral">
-                  {activeFile.lang} · {activeFile.size}
+                  {activeFile.lang}
+                  {activeFile.size ? ` · ${activeFile.size}` : ''}
                 </span>
               </div>
               <div className="code-viewer">
-                {activeFile.content.split('\n').map((line, i) => (
-                  <div key={i} className="code-line">
-                    <span className="code-ln">{i + 1}</span>
-                    <span className="code-src">{line}</span>
-                  </div>
-                ))}
+                {activeFile.loaded === false ? (
+                  <div style={{ padding: 20, color: 'var(--ink-3)', fontSize: 13 }}>正在读取文件...</div>
+                ) : (
+                  activeFile.content.split('\n').map((line, i) => (
+                    <div key={i} className="code-line">
+                      <span className="code-ln">{i + 1}</span>
+                      <span className="code-src">{line}</span>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           ) : isLocalStopped ? (
@@ -310,68 +306,45 @@ export const WorkbenchPage: React.FC = () => {
                 </button>
               </div>
             </div>
-          ) : (
-            activeTerm && (
-              <div className="terminal-surface">
-                <div className="term-head">
-                  <div className="term-head-left">
-                    <span className="status-dot" />
-                    <span className="term-cwd">{activeTerm.cwd}</span>
-                    <span>· {activeMachine.shell}</span>
-                    {activeMachine.liveConnected && activeTerm.remoteSid && (
-                      <span className="tag pine">实时 PTY</span>
-                    )}
-                  </div>
-                  <button
-                    className="term-clear-btn"
-                    type="button"
-                    onClick={() => clearTerminal(activeMachine.id, activeTerm.id)}
-                  >
-                    清屏
-                  </button>
+          ) : activeTerm && activeMachine.liveConnected && activeTerm.remoteSid ? (
+            <div className="terminal-surface">
+              <div className="term-head">
+                <div className="term-head-left">
+                  <span className="status-dot" />
+                  <span className="term-cwd">{activeTerm.cwd}</span>
+                  <span>· {activeMachine.shell}</span>
+                  <span className="tag pine">实时 PTY</span>
                 </div>
+                <button
+                  className="term-clear-btn"
+                  type="button"
+                  onClick={() => clearTerminal(activeMachine.id, activeTerm.id)}
+                >
+                  清屏
+                </button>
+              </div>
 
-                {activeMachine.liveConnected && activeTerm.remoteSid ? (
-                  <XtermView
-                    machineId={activeMachine.id}
-                    remoteSid={activeTerm.remoteSid}
-                    finger={activeTerm.finger}
-                    onData={(data) => sendLiveTerminalData(activeMachine.id, activeTerm.remoteSid!, data)}
-                    onResize={(rows, cols, finger) =>
-                      resizeLiveTerminal(activeMachine.id, activeTerm.remoteSid!, rows, cols, finger)
-                    }
-                  />
-                ) : (
-                  <>
-                    <div className="term-output" ref={termOutputRef}>
-                      {activeTerm.lines.map((l, idx) => (
-                        <div key={idx} className={l.cls || ''}>
-                          {l.text}
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="term-input-bar">
-                      <span className="term-prompt">{promptPrefix}</span>
-                      <input
-                        className="term-input"
-                        type="text"
-                        value={cmdDraft}
-                        onChange={(e) => setCmdDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            runTerminalCommand(activeMachine.id, activeTerm.id, cmdDraft);
-                            setCmdDraft('');
-                          }
-                        }}
-                        placeholder="输入命令，如 ls / git status / clear"
-                        autoComplete="off"
-                      />
-                    </div>
-                  </>
+              <XtermView
+                machineId={activeMachine.id}
+                remoteSid={activeTerm.remoteSid}
+                finger={activeTerm.finger}
+                onData={(data) => sendLiveTerminalData(activeMachine.id, activeTerm.remoteSid!, data)}
+                onResize={(rows, cols, finger) =>
+                  resizeLiveTerminal(activeMachine.id, activeTerm.remoteSid!, rows, cols, finger)
+                }
+              />
+            </div>
+          ) : (
+            <div className="terminal-surface">
+              <div className="term-offline">
+                <strong>{activeMachine.liveConnected ? '暂无运行中的终端' : '正在连接本机终端...'}</strong>
+                {activeMachine.liveConnected && (
+                  <button className="btn-obsidian" type="button" onClick={() => openModal('terminal')}>
+                    + 新建终端
+                  </button>
                 )}
               </div>
-            )
+            </div>
           )}
         </div>
       </main>

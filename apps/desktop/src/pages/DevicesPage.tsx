@@ -19,7 +19,9 @@ export const DevicesPage: React.FC = () => {
     logoutAll,
   } = useDesktop();
 
-  const onlineMachines = machines.filter((m) => m.kind !== 'local' || serviceRunning).length;
+  const localMachine = machines.find((m) => m.kind === 'local') ?? machines[0];
+  const onlineMachines = machines.filter((m) => (m.kind === 'local' ? serviceRunning : m.liveConnected)).length;
+  const totalTerminals = machines.reduce((sum, m) => sum + m.terminals.length, 0);
 
   return (
     <div className="page-host">
@@ -30,11 +32,11 @@ export const DevicesPage: React.FC = () => {
               <div className="me-hero-user">
                 <div className="me-hero-avatar">我</div>
                 <div>
-                  <h2>Win-Studio · Windows 端</h2>
+                  <h2>{localMachine?.name || '本机电脑'} · Windows 端</h2>
                   <small>
                     <LockIcon size={12} />
                     <span>
-                      端到端加密 · {daemon?.running ? `已连本机 ce v${daemon.version ?? '2'}` : '本机直连'}
+                      端到端加密 · {daemon?.running ? `已连本机 ce v${daemon.version ?? '2'}` : '等待本机服务'}
                     </span>
                   </small>
                 </div>
@@ -52,8 +54,8 @@ export const DevicesPage: React.FC = () => {
                 <span>数字人</span>
               </div>
               <div>
-                <strong>825.4k</strong>
-                <span>本月 Token</span>
+                <strong>{totalTerminals} 个</strong>
+                <span>活跃终端</span>
               </div>
             </div>
           </section>
@@ -70,7 +72,9 @@ export const DevicesPage: React.FC = () => {
                 <span className={`status-dot ${serviceRunning ? 'pulsing' : 'off'}`} />
                 <strong>ce 守护进程</strong>
                 <code>
-                  {daemon?.running ? `PID ${daemon.pid} · PTY Host v${daemon.ptyHost?.protocolVersion ?? 2}` : '127.0.0.1:32841 · PTY Host v2'}
+                  {daemon?.running
+                    ? `PID ${daemon.pid} · PTY Host v${daemon.ptyHost?.protocolVersion ?? 2}`
+                    : '未运行'}
                 </code>
               </div>
               <div className="service-actions">
@@ -101,7 +105,7 @@ export const DevicesPage: React.FC = () => {
               </button>
             </div>
             {machines.map((m) => {
-              const off = m.kind === 'local' && !serviceRunning;
+              const off = m.kind === 'local' ? !serviceRunning : !m.liveConnected;
               return (
                 <div key={m.id} className="device-item">
                   <div className="device-item-left">
@@ -138,31 +142,37 @@ export const DevicesPage: React.FC = () => {
               <h3>同工作区设备</h3>
               <span className="tag neutral">{pairedDevices.length} 台</span>
             </div>
-            {pairedDevices.map((d) => (
-              <div key={d.id} className="device-item">
-                <div className="device-item-left">
-                  <span className="status-dot" />
-                  <div>
-                    <strong>{d.name}</strong>
-                    <small>{d.detail}</small>
+            {pairedDevices.length === 0 ? (
+              <div className="rule-row">
+                <span style={{ color: 'var(--ink-3)' }}>暂无已配对设备</span>
+              </div>
+            ) : (
+              pairedDevices.map((d) => (
+                <div key={d.id} className="device-item">
+                  <div className="device-item-left">
+                    <span className="status-dot" />
+                    <div>
+                      <strong>{d.name}</strong>
+                      <small>{d.detail}</small>
+                    </div>
+                  </div>
+                  <div className="service-actions">
+                    <span className={`tag ${d.roleCls}`}>{d.role}</span>
+                    {d.removable && (
+                      <button
+                        className="circle-icon-btn"
+                        type="button"
+                        title="断开"
+                        aria-label={`断开 ${d.name}`}
+                        onClick={() => void disconnectDevice(d.id)}
+                      >
+                        <CloseIcon size={14} />
+                      </button>
+                    )}
                   </div>
                 </div>
-                <div className="service-actions">
-                  <span className={`tag ${d.roleCls}`}>{d.role}</span>
-                  {d.removable && (
-                    <button
-                      className="circle-icon-btn"
-                      type="button"
-                      title="断开"
-                      aria-label={`断开 ${d.name}`}
-                      onClick={() => void disconnectDevice(d.id)}
-                    >
-                      <CloseIcon size={14} />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </section>
 
           <div className="security-actions">

@@ -1016,3 +1016,20 @@ button, input, textarea, select { font-family: inherit; }
   z-index: 120;
   pointer-events: none;
 }
+
+.mori-empty-stage {
+  flex: 1;
+  min-height: 280px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: var(--ink-2);
+}
+.mori-empty-stage strong {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink-2);
+}

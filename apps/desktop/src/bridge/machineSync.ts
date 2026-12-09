@@ -1,4 +1,5 @@
 import { DesktopTunnel, type PairRejectReason } from './relay/tunnel';
+import { desktopGroupChat } from './relay/groupChat';
 import { terminalStreams } from './relay/terminalStreams';
 import type { RelayServerConfig } from './relay/qrParse';
 
@@ -26,12 +27,54 @@ export interface LiveHostMetrics {
   platform?: string;
 }
 
-export interface LiveRosterBot {
-  id: string;
+export interface LiveRosterAgent {
   name: string;
-  engine: 'Claude Code' | 'Codex' | 'Gemini';
+  platform?: string;
   cwd?: string;
-  online?: boolean;
+  groups?: string[];
+}
+
+export interface LiveBotRuntime {
+  assistantDetached?: boolean;
+  settings?: {
+    botId?: string;
+    mode?: string;
+    model?: string;
+    profile?: string;
+    avatarId?: string;
+    scope?: string;
+    revision?: number;
+  };
+  onboarding?: {
+    status?: string;
+    guidance?: { role?: string; responsibilities?: string; scope?: string };
+  };
+  tasks?: Array<{
+    id: string;
+    title?: string;
+    goal?: string;
+    state?: string;
+    summary?: string;
+    updatedAt?: number;
+    tokens?: { totalTokens?: number; estCostUsd?: number };
+  }>;
+  memory?: {
+    active?: Array<{ id: string; prompt: string }>;
+  };
+  automations?: Array<{
+    id: string;
+    name: string;
+    schedule?: { expr?: string; at?: string; everyMs?: number };
+    status?: string;
+  }>;
+}
+
+export interface LiveBotApproval {
+  id: string;
+  tool?: string;
+  summary?: string;
+  operation?: string;
+  createdAt?: number;
 }
 
 const DEVICE_ID_KEY = 'mori_desktop_device_id';
@@ -60,6 +103,10 @@ export class MachineTunnelHub {
   private readonly deviceId = getOrCreateDesktopId();
   private readonly deviceName = 'Mori Desktop';
 
+  getDeviceId(): string {
+    return this.deviceId;
+  }
+
   ensure(
     machineId: string,
     relay: RelayServerConfig,
@@ -68,7 +115,6 @@ export class MachineTunnelHub {
       onStatusChange?: (connected: boolean, reason?: string) => void;
       onPairRejected?: (reason: PairRejectReason) => void;
       onTermGone?: (sid: string) => void;
-      onGroupFrame?: (env: Record<string, unknown>) => void;
     },
   ): DesktopTunnel {
     const existing = this.tunnels.get(machineId);
@@ -92,6 +138,11 @@ export class MachineTunnelHub {
       onStatusChange: (connected, reason) => {
         const entry = this.tunnels.get(machineId);
         if (entry) entry.connected = connected;
+        if (connected) {
+          desktopGroupChat.attachServer(machineId, (env) => tunnel.sendGroupFrame(env));
+        } else {
+          desktopGroupChat.detachServer(machineId);
+        }
         opts?.onStatusChange?.(connected, reason);
       },
       onPairRejected: opts?.onPairRejected,
@@ -99,7 +150,9 @@ export class MachineTunnelHub {
         terminalStreams.write(machineId, sid, chunk);
       },
       onTermGone: opts?.onTermGone,
-      onGroupFrame: opts?.onGroupFrame,
+      onGroupFrame: (env) => {
+        desktopGroupChat.handleIncomingFrame(machineId, env);
+      },
     });
 
     this.tunnels.set(machineId, { machineId, relay, tunnel, connected: false });
@@ -117,6 +170,7 @@ export class MachineTunnelHub {
   close(machineId: string): void {
     const entry = this.tunnels.get(machineId);
     if (entry) {
+      desktopGroupChat.detachServer(machineId);
       entry.tunnel.close();
       this.tunnels.delete(machineId);
     }
@@ -131,9 +185,10 @@ export class MachineTunnelHub {
   async listTerminals(machineId: string): Promise<LiveTerminalMeta[] | null> {
     const t = this.get(machineId);
     if (!t) return null;
-    const r = await t.rpc<{ terminals?: LiveTerminalMeta[] }>({ op: 'listTerminals' });
-    if (!r.ok || !Array.isArray(r.data?.terminals)) return null;
-    return r.data.terminals;
+    const r = await t.rpc<{ terminals?: LiveTerminalMeta[] } | LiveTerminalMeta[]>({ op: 'listTerminals' });
+    if (!r.ok || !r.data) return null;
+    if (Array.isArray(r.data)) return r.data;
+    return Array.isArray(r.data.terminals) ? r.data.terminals : [];
   }
 
   async createTerminal(machineId: string, cwd = '/'): Promise<{ name: string; finger?: string } | null> {
@@ -184,35 +239,100 @@ export class MachineTunnelHub {
     return r.data;
   }
 
-  async fetchRoster(machineId: string): Promise<LiveRosterBot[]> {
+  async fetchRoster(machineId: string): Promise<LiveRosterAgent[]> {
     const t = this.get(machineId);
     if (!t) return [];
-    const r = await t.rpc<{ registered?: Array<Record<string, unknown>>; candidates?: Array<Record<string, unknown>> }>({
-      op: 'chat.roster',
-    });
-    if (!r.ok || !r.data) return [];
-    const rawList = [...(r.data.registered ?? []), ...(r.data.candidates ?? [])];
-    const seen = new Set<string>();
-    const out: LiveRosterBot[] = [];
-    for (const item of rawList) {
-      const name = String(item.name ?? item.agent ?? item.id ?? '').trim();
-      if (!name || seen.has(name)) continue;
-      seen.add(name);
-      const rawEng = String(item.engine ?? item.kind ?? '').toLowerCase();
-      const engine: LiveRosterBot['engine'] = rawEng.includes('codex')
-        ? 'Codex'
-        : rawEng.includes('gemini')
-          ? 'Gemini'
-          : 'Claude Code';
-      out.push({
-        id: `live-${machineId}-${name}`,
-        name,
-        engine,
-        cwd: item.cwd ? String(item.cwd) : undefined,
-        online: item.online !== false,
-      });
-    }
-    return out;
+    const r = await t.rpc<{ agents?: LiveRosterAgent[] }>({ op: 'chat.roster' }, 8000);
+    if (!r.ok || !Array.isArray(r.data?.agents)) return [];
+    return r.data.agents;
+  }
+
+  async fetchBotRuntime(machineId: string, name: string): Promise<LiveBotRuntime | null> {
+    const t = this.get(machineId);
+    if (!t) return null;
+    const r = await t.rpc<LiveBotRuntime>({ op: 'chat.botRuntime', name }, 8000);
+    return r.ok && r.data ? r.data : null;
+  }
+
+  async fetchBotApprovals(machineId: string, name: string): Promise<LiveBotApproval[]> {
+    const t = this.get(machineId);
+    if (!t) return [];
+    const r = await t.rpc<{ canManage?: boolean; approvals?: LiveBotApproval[] }>({ op: 'chat.botPolicy', name }, 6000);
+    if (!r.ok || r.data?.canManage === false || !Array.isArray(r.data?.approvals)) return [];
+    return r.data.approvals;
+  }
+
+  async approveBotTool(machineId: string, name: string, approvalId: string, allow: boolean): Promise<boolean> {
+    const t = this.get(machineId);
+    if (!t) return false;
+    const r = await t.rpc({ op: 'chat.botApprove', name, approvalId, allow }, 8000);
+    return r.ok;
+  }
+
+  async addAgentToGroup(
+    machineId: string,
+    params: {
+      code: string;
+      groupId: string;
+      name: string;
+      cwd: string;
+      platform: 'claude' | 'codex';
+      role: string;
+    },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const t = this.get(machineId);
+    if (!t) return { ok: false, error: '目标电脑未连接' };
+    const r = await t.rpc(
+      {
+        op: 'chat.addAgent',
+        botProtocol: 1,
+        botPolicyProtocol: 1,
+        code: params.code,
+        groupId: params.groupId,
+        name: params.name,
+        cwd: params.cwd,
+        platform: params.platform,
+        permissions: {
+          version: 1,
+          directory: '.',
+          read: 'allow',
+          create: 'allow',
+          edit: 'allow',
+          delete: 'ask',
+          execute: 'allow',
+          commanders: 'owner',
+          allowedPhoneIds: [],
+        },
+        onboarding: {
+          version: 1,
+          creationId: `desk_${Date.now().toString(36)}`,
+          directory: params.cwd,
+          identity: { gender: '未指定', age: 26 },
+          guidance: {
+            role: params.role,
+            responsibilities: params.role,
+            scope: params.role,
+            exclusions: '',
+          },
+        },
+      },
+      120_000,
+    );
+    return { ok: r.ok, error: r.error };
+  }
+
+  async updateBotAvatar(machineId: string, name: string, avatarId: string): Promise<void> {
+    const t = this.get(machineId);
+    if (!t) return;
+    await t.rpc({ op: 'chat.botRuntimeUpdate', name, expectedRevision: -1, patch: { avatarId } }, 6000).catch(() => undefined);
+  }
+
+  async addBotMemory(machineId: string, name: string, prompt: string): Promise<void> {
+    const t = this.get(machineId);
+    if (!t) return;
+    await t
+      .rpc({ op: 'chat.botMemoryControl', name, control: { action: 'add', tier: 'long', prompt } }, 6000)
+      .catch(() => undefined);
   }
 }
 

@@ -40,12 +40,13 @@ export const ContactsPage: React.FC = () => {
     );
   }, [bots, search]);
 
-  const bot = getBot(activeBotId);
+  const bot = getBot(activeBotId) ?? bots[0];
 
   const commitMemory = () => {
-    if (!memoryDraft.trim()) return;
-    addMemoryRule(bot.id, memoryDraft);
+    if (!bot || !memoryDraft.trim()) return;
+    const val = memoryDraft;
     setMemoryDraft('');
+    void addMemoryRule(bot.id, val);
   };
 
   return (
@@ -83,7 +84,7 @@ export const ContactsPage: React.FC = () => {
             <button
               key={b.id}
               type="button"
-              className={`chat-row ${b.id === bot.id ? 'active' : ''}`}
+              className={`chat-row ${b.id === bot?.id ? 'active' : ''}`}
               onClick={() => {
                 setActiveBotId(b.id);
                 setAvatarPopOpen(false);
@@ -115,212 +116,232 @@ export const ContactsPage: React.FC = () => {
 
       {/* Right Digital Person Dossier */}
       <main className="scroll-canvas">
-        <div className="dossier-inner">
-          <section className="dossier-hero">
-            <div className="dossier-av-col">
-              <span className="av-felt lg">
-                <img src={bot.avatar} alt={bot.name} />
-              </span>
-              <button
-                className="swap-av-btn"
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setAvatarPopOpen((v) => !v);
-                }}
-              >
-                换形象
+        {!bot ? (
+          <div className="mori-empty-stage">
+            <span className="av-felt lg">
+              <img src={ALL_FELT_SRCS[6]} alt="数字人" />
+            </span>
+            <strong>暂无数字人</strong>
+            <button className="btn-obsidian" type="button" onClick={() => openModal('bot')}>
+              + 新建数字人
+            </button>
+          </div>
+        ) : (
+          <div className="dossier-inner">
+            <section className="dossier-hero">
+              <div className="dossier-av-col">
+                <span className="av-felt lg">
+                  <img src={bot.avatar} alt={bot.name} />
+                </span>
+                <button
+                  className="swap-av-btn"
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAvatarPopOpen((v) => !v);
+                  }}
+                >
+                  换形象
+                </button>
+              </div>
+
+              {avatarPopOpen && (
+                <div className="avatar-popover" onClick={(e) => e.stopPropagation()}>
+                  {ALL_FELT_SRCS.map((src) => (
+                    <button
+                      key={src}
+                      type="button"
+                      className={`avatar-choice ${bot.avatar === src ? 'active' : ''}`}
+                      onClick={() => {
+                        void swapBotAvatar(bot.id, src);
+                        setAvatarPopOpen(false);
+                      }}
+                    >
+                      <img src={src} alt="" />
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="dossier-meta">
+                <div className="dossier-title-row">
+                  <h2>{bot.name}</h2>
+                  <span className="tag indigo">助手</span>
+                  <span className={`tag ${engineTagCls(bot.engine)}`}>{bot.engine}</span>
+                </div>
+                <p className="dossier-role">{bot.role}</p>
+                <div className="dossier-host-row">
+                  <span className={`status-dot ${bot.working ? 'pulsing' : 'off'}`} />
+                  <span>
+                    {bot.machine} · {bot.perms.cwd}
+                  </span>
+                </div>
+              </div>
+
+              <button className="btn-obsidian" type="button" onClick={() => void openDmWithBot(bot.id)}>
+                发消息
               </button>
+            </section>
+
+            <div className="seg-bar">
+              {(
+                [
+                  ['tasks', '任务'],
+                  ['memory', '记忆'],
+                  ['schedule', '定时'],
+                  ['perms', '权限'],
+                ] as const
+              ).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`seg-btn ${subTab === k ? 'active' : ''}`}
+                  onClick={() => setSubTab(k)}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
-            {avatarPopOpen && (
-              <div className="avatar-popover" onClick={(e) => e.stopPropagation()}>
-                {ALL_FELT_SRCS.map((src) => (
-                  <button
-                    key={src}
-                    type="button"
-                    className={`avatar-choice ${bot.avatar === src ? 'active' : ''}`}
-                    onClick={() => {
-                      swapBotAvatar(bot.id, src);
-                      setAvatarPopOpen(false);
-                    }}
-                  >
-                    <img src={src} alt="" />
-                  </button>
+            {subTab === 'tasks' && (
+              <>
+                <div className="kpi-strip">
+                  <div className="kpi-cell">
+                    <strong>{bot.kpis.tokens}</strong>
+                    <span>本月 Token</span>
+                  </div>
+                  <div className="kpi-cell">
+                    <strong>{bot.kpis.tasks}</strong>
+                    <span>完成任务</span>
+                  </div>
+                  <div className="kpi-cell">
+                    <strong>{bot.kpis.cost}</strong>
+                    <span>预估消耗</span>
+                  </div>
+                </div>
+                {bot.deliverables.length > 0 ? (
+                  bot.deliverables.map((d, idx) => (
+                    <div key={`${d.title}-${idx}`} className="task-item-card">
+                      <div>
+                        <strong>{d.title}</strong>
+                        <small>{d.meta}</small>
+                      </div>
+                      <span className={`tag ${d.cls}`}>{d.status}</span>
+                    </div>
+                  ))
+                ) : (
+                  <div className="mori-card">
+                    <div className="rule-row">
+                      <span style={{ color: 'var(--ink-3)' }}>暂无任务记录</span>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {subTab === 'memory' && (
+              <div className="mori-card">
+                <div className="mori-card-head">
+                  <h3>长期记忆</h3>
+                  <span className="tag neutral">{bot.memories.length} 条</span>
+                </div>
+                {bot.memories.map((rule, i) => (
+                  <div key={i} className="rule-row">
+                    <span>{rule}</span>
+                  </div>
                 ))}
+                <div className="rule-input-row">
+                  <input
+                    className="field-input"
+                    type="text"
+                    value={memoryDraft}
+                    onChange={(e) => setMemoryDraft(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && commitMemory()}
+                    placeholder="输入新规则，回车添加"
+                  />
+                  <button className="btn-obsidian" type="button" onClick={commitMemory}>
+                    添加
+                  </button>
+                </div>
               </div>
             )}
 
-            <div className="dossier-meta">
-              <div className="dossier-title-row">
-                <h2>{bot.name}</h2>
-                <span className="tag indigo">助手</span>
-                <span className={`tag ${engineTagCls(bot.engine)}`}>{bot.engine}</span>
-              </div>
-              <p className="dossier-role">{bot.role}</p>
-              <div className="dossier-host-row">
-                <span className={`status-dot ${bot.working ? 'pulsing' : 'off'}`} />
-                <span>
-                  {bot.machine} · {bot.perms.cwd}
-                </span>
-              </div>
-            </div>
-
-            <button className="btn-obsidian" type="button" onClick={() => openDmWithBot(bot.id)}>
-              发消息
-            </button>
-          </section>
-
-          <div className="seg-bar">
-            {(
-              [
-                ['tasks', '任务'],
-                ['memory', '记忆'],
-                ['schedule', '定时'],
-                ['perms', '权限'],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                className={`seg-btn ${subTab === k ? 'active' : ''}`}
-                onClick={() => setSubTab(k)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          {subTab === 'tasks' && (
-            <>
-              <div className="kpi-strip">
-                <div className="kpi-cell">
-                  <strong>{bot.kpis.tokens}</strong>
-                  <span>本月 Token</span>
+            {subTab === 'schedule' && (
+              <div className="mori-card">
+                <div className="mori-card-head">
+                  <h3>定时任务</h3>
+                  <span className="tag neutral">{bot.crons.length} 项</span>
                 </div>
-                <div className="kpi-cell">
-                  <strong>{bot.kpis.tasks}</strong>
-                  <span>完成任务</span>
-                </div>
-                <div className="kpi-cell">
-                  <strong>{bot.kpis.cost}</strong>
-                  <span>预估消耗</span>
-                </div>
-              </div>
-              {bot.deliverables.map((d) => (
-                <div key={d.title} className="task-item-card">
-                  <div>
-                    <strong>{d.title}</strong>
-                    <small>{d.meta}</small>
-                  </div>
-                  <span className={`tag ${d.cls}`}>{d.status}</span>
-                </div>
-              ))}
-            </>
-          )}
-
-          {subTab === 'memory' && (
-            <div className="mori-card">
-              <div className="mori-card-head">
-                <h3>长期记忆</h3>
-                <span className="tag neutral">{bot.memories.length} 条</span>
-              </div>
-              {bot.memories.map((rule, i) => (
-                <div key={i} className="rule-row">
-                  <span>{rule}</span>
-                </div>
-              ))}
-              <div className="rule-input-row">
-                <input
-                  className="field-input"
-                  type="text"
-                  value={memoryDraft}
-                  onChange={(e) => setMemoryDraft(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && commitMemory()}
-                  placeholder="输入新规则，回车添加"
-                />
-                <button className="btn-obsidian" type="button" onClick={commitMemory}>
-                  添加
-                </button>
-              </div>
-            </div>
-          )}
-
-          {subTab === 'schedule' && (
-            <div className="mori-card">
-              <div className="mori-card-head">
-                <h3>定时任务</h3>
-                <span className="tag neutral">{bot.crons.length} 项</span>
-              </div>
-              {bot.crons.length > 0 ? (
-                bot.crons.map((c, i) => (
-                  <div key={c.title} className="rule-row">
-                    <div>
-                      <strong style={{ display: 'block', fontSize: 13.5 }}>{c.title}</strong>
-                      <small style={{ color: 'var(--ink-3)', fontSize: 12 }}>{c.schedule}</small>
+                {bot.crons.length > 0 ? (
+                  bot.crons.map((c, i) => (
+                    <div key={c.title} className="rule-row">
+                      <div>
+                        <strong style={{ display: 'block', fontSize: 13.5 }}>{c.title}</strong>
+                        <small style={{ color: 'var(--ink-3)', fontSize: 12 }}>{c.schedule}</small>
+                      </div>
+                      <button
+                        type="button"
+                        className={`switch ${c.on ? 'on' : ''}`}
+                        aria-label={c.title}
+                        onClick={() => toggleBotCron(bot.id, i)}
+                      />
                     </div>
-                    <button
-                      type="button"
-                      className={`switch ${c.on ? 'on' : ''}`}
-                      aria-label={c.title}
-                      onClick={() => toggleBotCron(bot.id, i)}
-                    />
+                  ))
+                ) : (
+                  <div className="rule-row">
+                    <span style={{ color: 'var(--ink-3)' }}>暂无定时任务</span>
                   </div>
-                ))
-              ) : (
-                <div className="rule-row">
-                  <span style={{ color: 'var(--ink-3)' }}>暂无定时任务</span>
-                </div>
-              )}
-            </div>
-          )}
+                )}
+              </div>
+            )}
 
-          {subTab === 'perms' && (
-            <>
-              <div className="mori-card">
-                <div className="mori-card-head">
-                  <h3>工作目录</h3>
-                </div>
-                <div className="perm-row">
-                  <span>主工作目录</span>
-                  <code>{bot.perms.cwd}</code>
-                </div>
-              </div>
-              <div className="mori-card">
-                <div className="mori-card-head">
-                  <h3>运行设置与职责边界</h3>
-                </div>
-                <div className="perm-row">
-                  <span>文件权限</span>
-                  <span className="tag pine">{bot.perms.access}</span>
-                </div>
-                <div className="perm-row">
-                  <span>自动读取上下文</span>
-                  <span className={`tag ${bot.perms.autoRead ? 'pine' : 'neutral'}`}>
-                    {bot.perms.autoRead ? '已开启' : '关闭'}
-                  </span>
-                </div>
-                <div className="perm-row">
-                  <span>写入 / 分支变更前审批</span>
-                  <span className={`tag ${bot.perms.confirmWrite ? 'warn' : 'neutral'}`}>
-                    {bot.perms.confirmWrite ? '需待办箱同意' : '自动执行'}
-                  </span>
-                </div>
-              </div>
-              <div className="mori-card">
-                <div className="mori-card-head">
-                  <h3>跨电脑授权</h3>
-                </div>
-                {bot.perms.hosts.map((h) => (
-                  <div key={h.name} className="perm-row">
-                    <strong>{h.name}</strong>
-                    <span className={`tag ${h.cls}`}>{h.badge}</span>
+            {subTab === 'perms' && (
+              <>
+                <div className="mori-card">
+                  <div className="mori-card-head">
+                    <h3>工作目录</h3>
                   </div>
-                ))}
-              </div>
-            </>
-          )}
-        </div>
+                  <div className="perm-row">
+                    <span>主工作目录</span>
+                    <code>{bot.perms.cwd}</code>
+                  </div>
+                </div>
+                <div className="mori-card">
+                  <div className="mori-card-head">
+                    <h3>运行设置与职责边界</h3>
+                  </div>
+                  <div className="perm-row">
+                    <span>文件权限</span>
+                    <span className="tag pine">{bot.perms.access}</span>
+                  </div>
+                  <div className="perm-row">
+                    <span>自动读取上下文</span>
+                    <span className={`tag ${bot.perms.autoRead ? 'pine' : 'neutral'}`}>
+                      {bot.perms.autoRead ? '已开启' : '关闭'}
+                    </span>
+                  </div>
+                  <div className="perm-row">
+                    <span>写入 / 分支变更前审批</span>
+                    <span className={`tag ${bot.perms.confirmWrite ? 'warn' : 'neutral'}`}>
+                      {bot.perms.confirmWrite ? '需待办箱同意' : '自动执行'}
+                    </span>
+                  </div>
+                </div>
+                <div className="mori-card">
+                  <div className="mori-card-head">
+                    <h3>跨电脑授权</h3>
+                  </div>
+                  {bot.perms.hosts.map((h) => (
+                    <div key={h.name} className="perm-row">
+                      <strong>{h.name}</strong>
+                      <span className={`tag ${h.cls}`}>{h.badge}</span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
       </main>
     </div>
   );

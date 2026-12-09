@@ -1,20 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { ALL_FELT_SRCS } from '@/data/avatars';
-import { REMOTE_MACHINE_CATALOG } from '@/data/seedData';
 import { useDesktop } from '@/state/DesktopContext';
 import type { EngineKind } from '@/types/mori';
-import { CheckIcon, CloseIcon } from './Icons';
+import { CloseIcon } from './Icons';
 import { QrCodeBox } from './QrCodeBox';
 
 export const Modals: React.FC = () => {
   const {
     modal,
     closeModal,
+    daemon,
     machines,
     activeMachine,
     bots,
     previewDoc,
-    importRemoteMachines,
     connectMachineByCode,
     createDigitalPerson,
     createTerminal,
@@ -22,9 +21,7 @@ export const Modals: React.FC = () => {
     showToast,
   } = useDesktop();
 
-  // Add machine modal state
-  const [addMachineTab, setAddMachineTab] = useState<'phone' | 'code'>('phone');
-  const [selectedRemotes, setSelectedRemotes] = useState<string[]>(['aliyun-l20', 'mac-studio']);
+  // Add remote machine modal state (100% real connection code + PIN)
   const [rawConnCode, setRawConnCode] = useState('');
   const [rawPairPin, setRawPairPin] = useState('');
 
@@ -32,7 +29,7 @@ export const Modals: React.FC = () => {
   const [botName, setBotName] = useState('');
   const [botRole, setBotRole] = useState('');
   const [botEngine, setBotEngine] = useState<EngineKind>('Claude Code');
-  const [botMachine, setBotMachine] = useState('Win-Studio');
+  const [botMachineId, setBotMachineId] = useState('local-pc');
   const [botAvatar, setBotAvatar] = useState(ALL_FELT_SRCS[7]);
 
   // New terminal modal state (strictly empty default name!)
@@ -41,22 +38,21 @@ export const Modals: React.FC = () => {
 
   // New group modal state (strictly empty default name!)
   const [groupName, setGroupName] = useState('');
-  const [groupMembers, setGroupMembers] = useState<string[]>(['xiaowei', 'xiaohei']);
+  const [groupMembers, setGroupMembers] = useState<string[]>([]);
 
   useEffect(() => {
     if (modal === 'machine') {
-      setAddMachineTab('phone');
       setRawConnCode('');
       setRawPairPin('');
     } else if (modal === 'bot') {
       setBotName('');
       setBotRole('');
       setBotEngine('Claude Code');
-      setBotMachine(machines[0]?.name ?? 'Win-Studio');
+      setBotMachineId(machines[0]?.id ?? 'local-pc');
       setBotAvatar(ALL_FELT_SRCS[7]);
     } else if (modal === 'terminal') {
       setTermName('');
-      setTermDir(activeMachine.defaultDir);
+      setTermDir(activeMachine.defaultDir || '/');
     } else if (modal === 'group') {
       setGroupName('');
       setGroupMembers(bots.slice(0, 2).map((b) => b.id));
@@ -88,77 +84,54 @@ export const Modals: React.FC = () => {
           <div className="modal-body">
             <div className="add-machine-split">
               <div className="qr-col">
-                <QrCodeBox value={`mori-import-machines:${Date.now()}`} size={184} />
-                <span className="tag pine">手机扫码</span>
+                {daemon?.connectionCode ? (
+                  <QrCodeBox value={daemon.connectionCode} size={184} />
+                ) : (
+                  <div
+                    className="qr-box"
+                    style={{
+                      width: 204,
+                      height: 204,
+                      display: 'grid',
+                      placeItems: 'center',
+                      color: 'var(--ink-3)',
+                      fontSize: 12.5,
+                    }}
+                  >
+                    本机连接码未就绪
+                  </div>
+                )}
+                <span className="tag pine">本机配对码</span>
               </div>
               <div className="phone-preview">
                 <div className="phone-preview-head">
-                  <span>{addMachineTab === 'phone' ? 'Mori 手机端' : '真实连接码'}</span>
-                  <div className="seg-bar" style={{ padding: 2, borderRadius: 9 }}>
-                    <button
-                      type="button"
-                      className={`seg-btn ${addMachineTab === 'phone' ? 'active' : ''}`}
-                      style={{ padding: '3px 10px', fontSize: 11.5 }}
-                      onClick={() => setAddMachineTab('phone')}
-                    >
-                      手机选择
-                    </button>
-                    <button
-                      type="button"
-                      className={`seg-btn ${addMachineTab === 'code' ? 'active' : ''}`}
-                      style={{ padding: '3px 10px', fontSize: 11.5 }}
-                      onClick={() => setAddMachineTab('code')}
-                    >
-                      连接码直连
-                    </button>
-                  </div>
+                  <span>连接远程电脑</span>
+                  <span className="tag neutral">E2E 直连</span>
                 </div>
 
-                {addMachineTab === 'phone' ? (
-                  REMOTE_MACHINE_CATALOG.map((m) => {
-                    const already = machines.some((x) => x.id === m.id);
-                    const checked = selectedRemotes.includes(m.id);
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`phone-machine-row ${checked ? 'checked' : ''}`}
-                        onClick={() =>
-                          setSelectedRemotes((prev) =>
-                            prev.includes(m.id) ? prev.filter((id) => id !== m.id) : [...prev, m.id],
-                          )
-                        }
-                      >
-                        <span className="phone-row-left">
-                          <span className="check-box">{checked && <CheckIcon size={11} />}</span>
-                          <span className="phone-row-info">
-                            <strong>{m.name}</strong>
-                            <small>{m.spec}</small>
-                          </span>
-                        </span>
-                        <span className={`tag ${already ? 'pine' : 'neutral'}`}>{already ? '已添加' : '远程'}</span>
-                      </button>
-                    );
-                  })
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    <textarea
-                      className="field-input"
-                      style={{ height: 92, padding: '10px 12px', resize: 'none', fontFamily: 'var(--mono)', fontSize: 11.5 }}
-                      value={rawConnCode}
-                      onChange={(e) => setRawConnCode(e.target.value)}
-                      placeholder='{"r":"wss://...","s":"...","k":"...","t":"..."}'
-                    />
-                    <input
-                      className="field-input"
-                      type="text"
-                      value={rawPairPin}
-                      onChange={(e) => setRawPairPin(e.target.value)}
-                      placeholder="6 位配对 PIN（已授权可留空）"
-                      autoComplete="off"
-                    />
-                  </div>
-                )}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <textarea
+                    className="field-input"
+                    style={{
+                      height: 112,
+                      padding: '10px 12px',
+                      resize: 'none',
+                      fontFamily: 'var(--mono)',
+                      fontSize: 11.5,
+                    }}
+                    value={rawConnCode}
+                    onChange={(e) => setRawConnCode(e.target.value)}
+                    placeholder='粘贴目标电脑 ce 的连接 JSON：{"r":"ws://...","s":"...","k":"...","t":"..."}'
+                  />
+                  <input
+                    className="field-input"
+                    type="text"
+                    value={rawPairPin}
+                    onChange={(e) => setRawPairPin(e.target.value)}
+                    placeholder="目标电脑 6 位配对 PIN（已授权可留空）"
+                    autoComplete="off"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -169,15 +142,9 @@ export const Modals: React.FC = () => {
             <button
               className="btn-obsidian"
               type="button"
-              onClick={() => {
-                if (addMachineTab === 'phone') {
-                  importRemoteMachines(selectedRemotes);
-                } else {
-                  connectMachineByCode(rawConnCode, rawPairPin);
-                }
-              }}
+              onClick={() => connectMachineByCode(rawConnCode, rawPairPin)}
             >
-              {addMachineTab === 'phone' ? '确认发送' : '立即连接'}
+              立即连接
             </button>
           </div>
         </div>
@@ -237,11 +204,11 @@ export const Modals: React.FC = () => {
               <select
                 id="newBotMachine"
                 className="field-input"
-                value={botMachine}
-                onChange={(e) => setBotMachine(e.target.value)}
+                value={botMachineId}
+                onChange={(e) => setBotMachineId(e.target.value)}
               >
                 {machines.map((m) => (
-                  <option key={m.id} value={m.name}>
+                  <option key={m.id} value={m.id}>
                     {m.name}
                   </option>
                 ))}
@@ -275,11 +242,11 @@ export const Modals: React.FC = () => {
                   showToast('请输入名称');
                   return;
                 }
-                createDigitalPerson({
+                void createDigitalPerson({
                   name: botName.trim(),
                   role: botRole.trim(),
                   engine: botEngine,
-                  machine: botMachine,
+                  machineId: botMachineId,
                   avatar: botAvatar,
                 });
               }}
@@ -365,26 +332,30 @@ export const Modals: React.FC = () => {
             <div className="field-group">
               <label>成员</label>
               <div className="pill-picker">
-                {bots.map((b) => {
-                  const selected = groupMembers.includes(b.id);
-                  return (
-                    <button
-                      key={b.id}
-                      type="button"
-                      className={`pick-pill ${selected ? 'active' : ''}`}
-                      onClick={() =>
-                        setGroupMembers((prev) =>
-                          prev.includes(b.id) ? prev.filter((id) => id !== b.id) : [...prev, b.id],
-                        )
-                      }
-                    >
-                      <span className="av-felt xs">
-                        <img src={b.avatar} alt={b.name} />
-                      </span>
-                      <span>{b.name}</span>
-                    </button>
-                  );
-                })}
+                {bots.length === 0 ? (
+                  <span className="tag neutral">请先新建至少 1 位数字人</span>
+                ) : (
+                  bots.map((b) => {
+                    const selected = groupMembers.includes(b.id);
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`pick-pill ${selected ? 'active' : ''}`}
+                        onClick={() =>
+                          setGroupMembers((prev) =>
+                            prev.includes(b.id) ? prev.filter((id) => id !== b.id) : [...prev, b.id],
+                          )
+                        }
+                      >
+                        <span className="av-felt xs">
+                          <img src={b.avatar} alt={b.name} />
+                        </span>
+                        <span>{b.name}</span>
+                      </button>
+                    );
+                  })
+                )}
               </div>
             </div>
           </div>
@@ -404,7 +375,7 @@ export const Modals: React.FC = () => {
                   showToast('请至少选择 1 位数字人');
                   return;
                 }
-                createGroupChat({ name: groupName.trim(), memberIds: groupMembers });
+                void createGroupChat({ name: groupName.trim(), memberIds: groupMembers });
               }}
             >
               创建群聊

@@ -69,7 +69,11 @@ export const XtermView: React.FC<XtermViewProps> = ({
       }
     };
 
-    const raf = requestAnimationFrame(doFit);
+    const raf = requestAnimationFrame(() => {
+      doFit();
+      term.focus();
+    });
+    const settleTimer = window.setTimeout(doFit, 220);
     const dataDisp = term.onData((data) => onDataRef.current(data));
     const unsub = terminalStreams.subscribe(
       machineId,
@@ -83,6 +87,7 @@ export const XtermView: React.FC<XtermViewProps> = ({
 
     return () => {
       cancelAnimationFrame(raf);
+      window.clearTimeout(settleTimer);
       ro?.disconnect();
       unsub();
       dataDisp.dispose();

@@ -15,4 +15,4 @@ jobs:
           bun-version: latest
       - run: bun install
       - run: bun run typecheck # = tsc --noEmit
-      - run: bun test
+      - run: bun test test/
