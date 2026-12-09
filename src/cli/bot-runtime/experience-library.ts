@@ -13,7 +13,7 @@ export const EXPERIENCE_CONTENT_SCHEMA = z.strictObject({
 export const EXPERIENCE_SAVE_SCHEMA = z.strictObject({ requestId: text(200), id: text(150).optional(), expectedVersion: z.number().int().min(1).optional(), content: EXPERIENCE_CONTENT_SCHEMA, changeSummary: text(1000) }).refine(v => !!v.id === (v.expectedVersion !== undefined), '更新需要经验编号和当前版本')
 export const EXPERIENCE_USAGE_SCHEMA = z.array(z.strictObject({ experienceId: text(150), version: z.number().int().min(1), status: z.enum(['applied', 'adapted', 'skipped', 'failed']), appliedSteps: texts(), result: text(1000) })).max(3)
   .refine(reports => new Set(reports.map(r => r.experienceId)).size === reports.length, '同一经验编号每次只能报告一次')
-  .describe('每次交付每个经验编号只能提交一条最终反馈，不同版本也不能重复。')
+  .describe('Report at most one final usage feedback per experienceId per delivery, even across versions.')
 export interface ExperienceReceipt { id: string; version: number; created: boolean; duplicate?: true }
 export interface ExperienceSearchItem { id: string; version: number; title: string; approach: string; applicability: string; scope: ExperienceScope; verified: boolean; warnings: string[] }
 export interface ExperienceSearchResult { items: ExperienceSearchItem[]; total: number; nextOffset?: number; mode: 'catalog' | 'keyword' }
@@ -183,6 +183,13 @@ export class ExperienceLibrary {
     if (version !== undefined && (!Number.isInteger(version) || version < 1)) throw new Error('经验版本无效')
     return version === undefined ? this.rows<RuntimeExperience>('SELECT body FROM experiences WHERE bot_id=? AND id=?', botId, id)[0] : this.rows<RuntimeExperience>('SELECT body FROM experience_versions WHERE bot_id=? AND experience_id=? AND version=?', botId, id, version)[0]
   }
+  listByCase(botId: string, caseId: string): Array<{ id: string; version: number; title: string }> {
+    if (!caseId) return []
+    return this.rows<RuntimeExperience>("SELECT body FROM experiences WHERE bot_id=? AND json_extract(body,'$.kind')='lesson' AND json_extract(body,'$.state')='active' AND json_extract(body,'$.sourceCaseId')=?", botId, caseId)
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+      .slice(0, 10)
+      .map(item => ({ id: item.id, version: item.version!, title: item.title ?? item.goal }))
+  }
   history(botId: string, id: string): RuntimeExperience[] { return this.rows('SELECT body FROM experience_versions WHERE bot_id=? AND experience_id=? ORDER BY version', botId, id) }
   search(botId: string, opts: { query?: string; scope?: ExperienceScope; limit?: number; offset?: number } = {}): ExperienceSearchResult {
     const limit = opts.limit ?? 20, offset = opts.offset ?? 0
@@ -215,7 +222,7 @@ export class ExperienceLibrary {
     return this.applyState(bot.botId, args, source, () => {})
   }
   private applyState(botId: string, args: { requestId: string; id: string; expectedVersion: number; state: RuntimeExperience['state']; reason: string }, source: ExperienceSource, authorize: () => void): ExperienceReceipt {
-    const schema = z.strictObject({ requestId: text(200), id: text(150), expectedVersion: z.number().int().min(1), state: z.enum(['active', 'needs_review', 'retired']), reason: text(1000) }); const parsed = schema.safeParse(args)
+    const schema = z.strictObject({ requestId: text(200), id: text(150), expectedVersion: z.number().int().min(1), state: z.enum(['active', 'needs_review', 'disabled', 'retired']), reason: text(1000) }); const parsed = schema.safeParse(args)
     if (!parsed.success) throw new Error('经验状态参数无效')
     return this.atomic(() => this.receipt(botId, args.requestId, { args, source }, () => {
       authorize(); const previous = this.get(botId, args.id)

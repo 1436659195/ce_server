@@ -218,6 +218,10 @@ test('ChatHub same-host approval needs provider verification and real helper reg
     rec.bot.policy.permissions = { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'allow', execute: 'allow', commanders: 'members', allowedPhoneIds: [] }
     rec.groups.dm = { botMembers: [{ memberId: 'dm-owner', phoneId: 'owner', human: true }] }
     rec.groups.team = { meta: { protocol: 2, createdBy: 'owner' }, botMembers: [{ memberId: 'team-owner', phoneId: 'owner', human: true }, { memberId: 'group-human', phoneId: 'other', human: true }] }
+    chat.messenger.importIdentity({ account: { id: 'a', name: 'a', ownerId: 'owner', createdAt: 1 }, groups: {
+      dm: { memberId: 'a-dm', groupName: 'dm', members: [{ memberId: 'dm-owner', name: 'Owner', phoneId: 'owner', human: true, joinedAt: 0, lastSeenAt: 0, readUpTo: 0 }] },
+      team: { memberId: 'a-team', groupName: 'team', meta: { name: 'team', protocol: 2, createdBy: 'owner', createdAt: 0 }, members: [{ memberId: 'team-owner', name: 'Owner', phoneId: 'owner', human: true, joinedAt: 0, lastSeenAt: 0, readUpTo: 0 }, { memberId: 'group-human', name: 'Other', phoneId: 'other', human: true, joinedAt: 0, lastSeenAt: 0, readUpTo: 0 }] },
+    } })
     ;(chat as unknown as { runtime: { enabled: () => boolean } }).runtime.enabled = () => true
     spyOn(chat, 'runtimeBot').mockImplementation(id => ({ botId: id, name: id, ownerPhoneId: 'owner', groupId: 'dm' } as never))
     spyOn(chat as never, 'refreshBotMembers' as never).mockResolvedValue(undefined as never)
@@ -225,5 +229,5 @@ test('ChatHub same-host approval needs provider verification and real helper reg
     await expect(chat.checkRuntimeAccess('a', 'group-human', 'execute', 'team')).rejects.toThrow(/权限/)
 
 
-  } finally { verified.mockRestore(); revoke.mockRestore(); db.close(); rmSync(dir, { recursive: true, force: true }) }
+  } finally { verified.mockRestore(); revoke.mockRestore(); await chat?.close(); db.close(); rmSync(dir, { recursive: true, force: true }) }
 })

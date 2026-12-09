@@ -1,7 +1,7 @@
-import { appendFileSync, chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { appendFileSync, chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
-import type { CodexTurn } from './codex'
+import type { CodexToolSpec, CodexTurn } from './codex'
 import { runtimeFailure } from './compatibility'
 
 type Phase = 'initial' | 'nudge'
@@ -30,6 +30,124 @@ export interface RouterTraceTurnEntry {
 
 const TRACE_ROTATE_BYTES = 2_000_000
 const MAX_TOOLS_PER_ROUND = 40
+const DETAIL_ROTATE_BYTES = 16 * 1024 * 1024
+const DETAIL_MAX_EVENT_BYTES = 8 * 1024 * 1024
+const DETAIL_MAX_TEXT_CHARS = 4 * 1024 * 1024
+const HIDDEN_CREDENTIAL = '[凭据已隐藏]'
+
+function credentialField(key: string): boolean {
+  const normalized = key.replace(/[^a-z0-9]/gi, '').toLowerCase()
+  return /^(?:authorization|proxyauthorization|cookie|setcookie|credentials?|password|passwd|pwd|pin|secret|clientsecret|privatekey|signingkey|encryptionkey|sessionkey|apikey|token)$/.test(normalized)
+    || /(?:apikey|accesstoken|refreshtoken|authtoken|bearertoken|password|clientsecret|privatekey)$/.test(normalized)
+}
+
+/** This is for inspectable inputs and public outputs, never provider reasoning items. */
+function redactDetailText(text: string): string {
+  return text
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, HIDDEN_CREDENTIAL)
+    .replace(/(\b(?:set-cookie|cookie)\s*:\s*)[^\r\n]+/gi, (_match, prefix: string) => `${prefix}${HIDDEN_CREDENTIAL}`)
+    .replace(/\b(?:Bearer|Basic)\s+[^\s,"'<>]+/gi, HIDDEN_CREDENTIAL)
+    .replace(/\b(?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,})\b/g, HIDDEN_CREDENTIAL)
+    .replace(/((?:["']?)(?:authorization|proxy[_-]?authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|pwd|client[_-]?secret|private[_-]?key|secret|pin)(?:["']?)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi, (_match, prefix: string) => `${prefix}${HIDDEN_CREDENTIAL}`)
+    .replace(/((?:密码|口令|密钥|令牌|验证码)\s*(?:[:=：]|是|为)\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,，;；]+)/g, (_match, prefix: string) => `${prefix}${HIDDEN_CREDENTIAL}`)
+    .replace(/(?:https?|wss?):\/\/[^\s"'`<>]+/gi, value => {
+      const match = /^((?:https?|wss?):\/\/)([^/?#]*)([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(value)
+      if (!match) return '[地址已隐藏]'
+      const [, protocol, authority, path, query, fragment] = match
+      const at = authority!.lastIndexOf('@')
+      const host = at < 0 ? authority : `[userinfo已隐藏]@${authority!.slice(at + 1)}`
+      return `${protocol}${host}${path}${query ? '?[query已隐藏]' : ''}${fragment ? '#[fragment已隐藏]' : ''}`
+    })
+}
+
+function jsonValueEnd(text: string, start: number): number {
+  if (text[start] === '"') {
+    return start + /^"(?:\\.|[^"\\])*"/.exec(text.slice(start))![0].length
+  }
+  if (text[start] !== '{' && text[start] !== '[') return start + /^[^\s,}\]]+/.exec(text.slice(start))![0].length
+  let depth = 0, quoted = false, escaped = false
+  for (let i = start; i < text.length; i++) {
+    const char = text[i]
+    if (quoted) {
+      if (escaped) escaped = false
+      else if (char === '\\') escaped = true
+      else if (char === '"') quoted = false
+    } else if (char === '"') quoted = true
+    else if (char === '{' || char === '[') depth++
+    else if ((char === '}' || char === ']') && --depth === 0) return i + 1
+  }
+  return text.length
+}
+
+/** Keep the original JSON layout; edit credential values instead of reserializing the request. */
+function redactDetailInput(text: string, depth = 0): string {
+  if (depth > 20) return '[已截断：嵌套JSON上限]'
+  try { JSON.parse(text) } catch { return redactDetailText(text) }
+  const strings = /"(?:\\.|[^"\\])*"/g
+  const edits: Array<{ start: number; end: number; text: string }> = []
+  let skippedUntil = 0
+  for (const match of text.matchAll(strings)) {
+    const start = match.index!
+    if (start < skippedUntil) continue
+    const end = start + match[0].length
+    const decoded = JSON.parse(match[0]) as string
+    const tail = /^\s*:\s*/.exec(text.slice(end))
+    if (tail) {
+      if (!credentialField(decoded)) continue
+      const valueStart = end + tail[0].length
+      skippedUntil = jsonValueEnd(text, valueStart)
+      edits.push({ start: valueStart, end: skippedUntil, text: JSON.stringify(HIDDEN_CREDENTIAL) })
+      continue
+    }
+    const safe = redactDetailInput(decoded, depth + 1)
+    if (safe !== decoded) edits.push({ start, end, text: JSON.stringify(safe) })
+  }
+  for (const edit of edits.reverse()) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end)
+  return text
+}
+
+function detailPayload(value: unknown, hasToolDefinitions = false): { value: unknown; truncated: boolean } {
+  let truncated = false
+  let remainingChars = DETAIL_MAX_TEXT_CHARS
+  let remainingNodes = 20_000
+  const visited = new Set<object>()
+  const cut = (reason: string) => { truncated = true; return `[已截断：${reason}]` }
+  const visit = (item: unknown, depth: number, toolDefinition = false): unknown => {
+    if (--remainingNodes < 0 || depth > 20) return cut('结构上限')
+    if (typeof item === 'string') {
+      const redacted = redactDetailInput(item)
+      if (redacted.length > remainingChars) {
+        const result = redacted.slice(0, Math.max(0, remainingChars)) + cut(`原文${item.length}字符`)
+        remainingChars = 0
+        return result
+      }
+      remainingChars -= redacted.length
+      return redacted
+    }
+    if (item === null || typeof item === 'boolean' || typeof item === 'number') return item
+    if (typeof item === 'bigint') return String(item)
+    if (!item || typeof item !== 'object') return undefined
+    if (visited.has(item)) return cut('循环引用')
+    visited.add(item)
+    try {
+      if (item instanceof Error) return visit({ name: item.name, message: item.message, stack: item.stack }, depth + 1)
+      if (Array.isArray(item)) {
+        const result = item.slice(0, 1000).map(entry => visit(entry, depth + 1, toolDefinition))
+        if (item.length > result.length) result.push(cut(`省略${item.length - result.length}项`))
+        return result
+      }
+      const result: Record<string, unknown> = {}
+      const entries = Object.entries(item)
+      for (const [key, entry] of entries.slice(0, 500)) {
+        const schema = toolDefinition || hasToolDefinitions && depth === 0 && key === 'tools'
+        result[key] = !schema && credentialField(key) ? HIDDEN_CREDENTIAL : visit(entry, depth + 1, schema)
+      }
+      if (entries.length > 500) result.$truncated = cut(`省略${entries.length - 500}字段`)
+      return result
+    } finally { visited.delete(item) }
+  }
+  return { value: visit(value, 0), truncated }
+}
 
 function redact(text: string, maxLen = 200): string {
   return text
@@ -155,7 +273,7 @@ export class RouterTrace {
     try {
       if (lstatSync(directory).isSymbolicLink()) throw new Error('轨迹日志目录是软链接，未清理')
     } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
-    for (const name of ['router-trace.jsonl', 'router-trace.jsonl.1']) {
+    for (const name of ['router-trace.jsonl', 'router-trace.jsonl.1', 'router-detail.jsonl', 'router-detail.jsonl.1']) {
       const path = join(directory, name)
       try {
         const stat = lstatSync(path)
@@ -190,6 +308,10 @@ export class RouterTrace {
   private totalTools = 0
   private droppedTools = 0
   private failure?: string
+  private errorDetail?: string
+  private detailSeq = 0
+  private threadId?: string
+  private turnId?: string
 
   constructor(
     private readonly source: {
@@ -201,25 +323,100 @@ export class RouterTrace {
       automationOccurrenceId?: string
       proactiveKind?: string
     },
+    private readonly rootDir?: string,
   ) {}
+
+  request(info: { threadId: string; platform: string; model?: string; effort?: string; instructions: string; tools: CodexToolSpec[]; input: string; inputId: string; sessionReused: boolean }): void {
+    if (!this.rootDir) return
+    try {
+      this.threadId = info.threadId
+      this.turnId = undefined
+      let input: unknown = info.input
+      try { input = JSON.parse(info.input) } catch { /* Plain text nudges are also valid model inputs. */ }
+      this.detail('request', {
+        instructionsSha256: createHash('sha256').update(info.instructions).digest('hex'),
+        instructionsChars: info.instructions.length,
+        inputSha256: createHash('sha256').update(info.input).digest('hex'),
+        inputChars: info.input.length,
+        ...info,
+        input,
+        inputText: info.input,
+      })
+    } catch { /* Logging must not change the model request. */ }
+  }
+
+  accepted(info: { threadId: string; turnId: string }): void {
+    this.threadId = info.threadId
+    this.turnId = info.turnId
+    this.detail('accepted', info)
+  }
+
+  decision(value: unknown): void { this.detail('decision', { decision: value }) }
+
+  toolStarted(name: string, args: Record<string, unknown> | undefined, meta: { startedAt: number; origin?: Origin; callId?: string }): void {
+    this.detail('tool_start', { tool: name, args, ...meta })
+  }
+
+  private detail(event: string, data: unknown): void {
+    if (!this.rootDir) return
+    let fd: number | undefined
+    try {
+      const payload = detailPayload(data, event === 'request')
+      const entry = {
+        schemaVersion: 1, ...this.source, seq: ++this.detailSeq, event, phase: this.phase, pid: process.pid, timestamp: Date.now(),
+        ...(this.groupId ? { groupId: this.groupId } : {}), ...(this.threadId ? { threadId: this.threadId } : {}), ...(this.turnId ? { turnId: this.turnId } : {}), data: payload.value, ...(payload.truncated ? { truncated: true } : {}),
+      }
+      let line = JSON.stringify(entry) + '\n'
+      if (Buffer.byteLength(line) > DETAIL_MAX_EVENT_BYTES) {
+        const serialized = JSON.stringify(payload.value)
+        const requestMeta: Record<string, unknown> = {}
+        if (event === 'request' && payload.value && typeof payload.value === 'object') {
+          const request = payload.value as Record<string, unknown>
+          for (const field of ['inputSha256', 'inputChars', 'instructionsSha256', 'instructionsChars']) requestMeta[field] = request[field]
+        }
+        entry.data = { ...requestMeta, originalBytes: Buffer.byteLength(serialized), preview: serialized.slice(0, 32_000), truncated: true }
+        entry.truncated = true
+        line = JSON.stringify(entry) + '\n'
+      }
+      const directory = join(this.rootDir, 'bot-runtime')
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      const dirStat = lstatSync(directory)
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return
+      chmodSync(directory, 0o700)
+      const path = join(directory, 'router-detail.jsonl')
+      try {
+        const file = lstatSync(path)
+        if (!file.isFile() || file.isSymbolicLink()) return
+        if (file.size + Buffer.byteLength(line) > DETAIL_ROTATE_BYTES) renameSync(path, `${path}.1`)
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return }
+      fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)
+      if (!fstatSync(fd).isFile()) return
+      fchmodSync(fd, 0o600)
+      appendFileSync(fd, line)
+    } catch { /* Details must never affect routing, delivery or retries. */ }
+    finally { if (fd !== undefined) try { closeSync(fd) } catch { /* Already closed or unavailable. */ } }
+  }
 
   setContext(info: { groupId: string; contextChars: number; sessionReused: boolean }): void {
     this.groupId = info.groupId
     this.contextChars = info.contextChars
     this.sessionReused = info.sessionReused
+    this.detail('context', info)
   }
 
   markNudge(): void {
     this.nudged = true
     this.phase = 'nudge'
+    this.detail('nudge', {})
   }
 
   tool(
     name: string,
     args: Record<string, unknown> | undefined,
-    meta: { origin?: Origin; startedAt: number; ok: boolean; output?: unknown; error?: unknown },
+    meta: { origin?: Origin; startedAt: number; ok: boolean; output?: unknown; error?: unknown; callId?: string },
   ): void {
     const seq = ++this.totalTools
+    this.detail('tool', { toolSeq: seq, tool: name, args, ...(meta.origin ? { origin: meta.origin } : {}), ...(meta.callId ? { callId: meta.callId } : {}), startedAt: meta.startedAt, durationMs: Math.max(0, Date.now() - meta.startedAt), ok: meta.ok, ...(meta.ok ? { output: meta.output } : { error: meta.error }) })
     const entry: RouterTraceToolEntry = {
       seq,
       phase: this.phase,
@@ -246,14 +443,21 @@ export class RouterTrace {
       durationMs: Math.max(0, Date.now() - startedAt),
       textChars: typeof last?.text === 'string' ? last.text.length : 0,
     })
+    this.detail('turn', { id: result.id, status: result.status, durationMs: Math.max(0, Date.now() - startedAt), messages: (result.items ?? []).filter(item => item.type === 'agentMessage').map(item => ({ ...(typeof item.id === 'string' ? { id: item.id } : {}), text: typeof item.text === 'string' ? item.text : '' })), ...(result.usage ? { usage: result.usage } : {}), ...(result.error ? { error: result.error } : {}) })
   }
 
   failed(error: unknown): void {
     this.failure = error instanceof Error && error.message === '前台未提交有效决策；原消息已保存，可重试'
       ? error.message : runtimeFailure('Router', error).message
+    const raw = error instanceof Error ? `${error.name !== 'Error' ? `${error.name}: ` : ''}${error.message}` : String(error ?? '')
+    const detail = redact(raw, 300)
+    if (detail && detail !== this.failure) this.errorDetail = detail
+    this.detail('failure', { error, reason: this.failure, ...(this.errorDetail ? { errorDetail: this.errorDetail } : {}) })
   }
 
   write(rootDir: string, committed: boolean, superseded: boolean): void {
+    const finishedAt = Date.now()
+    this.detail('finish', { startedAt: this.startedAt, finishedAt, durationMs: Math.max(0, finishedAt - this.startedAt), outcome: committed ? 'committed' : superseded ? 'superseded' : 'failed', nudged: this.nudged, ...(this.failure ? { reason: this.failure } : {}), ...(this.errorDetail ? { errorDetail: this.errorDetail } : {}) })
     if (!this.turns.length && !this.tools.length && !this.failure) return
     try {
       const directory = join(rootDir, 'bot-runtime')
@@ -276,6 +480,7 @@ export class RouterTrace {
         outcome: committed ? 'committed' : superseded ? 'superseded' : 'failed',
         nudged: this.nudged,
         ...(this.failure ? { reason: this.failure } : {}),
+        ...(this.errorDetail ? { errorDetail: this.errorDetail } : {}),
         turns: this.turns,
         tools: this.tools,
         droppedTools: this.droppedTools,

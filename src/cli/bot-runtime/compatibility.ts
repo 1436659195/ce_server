@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { z } from 'zod/v4'
 
 /** Change this when the adapter contract changes. Only successful static probes are cached. */
-const ADAPTER_REVISION = 'ce-agent-compat-2'
+const ADAPTER_REVISION = 'ce-agent-compat-3'
 type ProtocolCapabilities = { excludeTurns?: boolean }
 const compatible = new Map<string, ProtocolCapabilities>()
 class RuntimeDiagnosticError extends Error {}
@@ -50,6 +50,25 @@ function accepts(schema: Schema, value: unknown, root: Schema, depth = 0): boole
   return types.includes(type) && (!Array.isArray(value) || (schema.minItems ?? 0) <= value.length)
 }
 
+function declaresProperty(schema: Schema, name: string, root: Schema, depth = 0): boolean {
+  if (!schema || depth > 20) return false
+  if (schema.properties?.[name] !== undefined) return true
+  if (schema.$ref?.startsWith('#/definitions/')) return declaresProperty(root.definitions?.[schema.$ref.slice('#/definitions/'.length)], name, root, depth + 1)
+  return ['allOf', 'anyOf', 'oneOf'].some(keyword => schema[keyword]?.some((branch: Schema) => declaresProperty(branch, name, root, depth + 1)))
+}
+
+/** 0.174 exports both value alternatives and an exclusive field discriminator.
+ * z.fromJSONSchema otherwise handles only one of these sibling constraints. */
+function dynamicResponseSchema(schema: Schema): Schema {
+  if (!schema.anyOf || !schema.oneOf) return schema
+  const { anyOf, oneOf, allOf = [], ...rest } = schema
+  return { ...rest, allOf: [...allOf, { anyOf }, { oneOf: oneOf.map((branch: Schema) =>
+    branch.required && !branch.type && !branch.properties
+      ? { ...branch, type: 'object', properties: Object.fromEntries(branch.required.map((name: string) => [name, true])) }
+      : branch,
+  ) }] }
+}
+
 /** Inspect the installed binary's own protocol, not a version allowlist. */
 export function checkCodexProtocol(read: (name: string) => Schema, fullAccess: boolean, version: string): ProtocolCapabilities {
   const fail = (detail: string): never => { throw new RuntimeCompatibilityError(`Codex ${version} 协议能力不满足：${detail}；请更新 CE 适配器或使用支持该能力的 CLI`) }
@@ -89,9 +108,9 @@ export function checkCodexProtocol(read: (name: string) => Schema, fullAccess: b
   }
   for (const [file, names] of Object.entries(fields)) {
     const schema = get(file)
-    for (const name of names) if (!schema.properties?.[name]) fail(`${file}: ${name}`)
+    for (const name of names) if (!schema.properties?.[name] && !(file === 'DynamicToolCallResponse.json' && declaresProperty(schema, name, schema))) fail(`${file}: ${name}`)
     // New mandatory request parameters cannot silently be omitted by this adapter.
-    if (file.startsWith('v2/') && file.endsWith('Params.json')) {
+    if (file.startsWith('v2/') && file.endsWith('Params.json') || file === 'DynamicToolCallResponse.json') {
       for (const name of schema.required ?? []) if (!names.includes(name)) fail(`${file}: 新增必填参数 ${name}`)
     }
   }
@@ -116,13 +135,22 @@ export function checkCodexProtocol(read: (name: string) => Schema, fullAccess: b
     'v2/TurnSteerParams.json': { threadId: 'thread-check', expectedTurnId: 'turn-check', input, clientUserMessageId: 'input-check' },
     'v2/TurnInterruptParams.json': { threadId: 'thread-check', turnId: 'turn-check' },
     'DynamicToolCallParams.json': { threadId: 'thread-check', turnId: 'turn-check', callId: 'call-check', tool: 'ce_runtime_check', arguments: { nonce: 'check' } },
-    'DynamicToolCallResponse.json': { success: true, contentItems: [{ type: 'inputText', text: 'check' }, { type: 'inputImage', imageUrl: 'data:image/png;base64,aGVsbG8=' }] },
   }
   for (const [file, sample] of Object.entries(samples)) {
     let result
     try { result = z.fromJSONSchema(get(file)).safeParse(sample) }
     catch { fail(`${file}: 无法核验请求结构`) }
     if (!result!.success) fail(`${file}: ${result!.error.issues.map(issue => issue.path.join('.') || '请求结构').slice(0, 3).join('、')}`)
+  }
+  // The adapter emits contentItems for both success and tool errors. Validate
+  // those exact envelopes even when the CLI adds other response variants.
+  const response = dynamicResponseSchema(get('DynamicToolCallResponse.json'))
+  for (const sample of [
+    { success: true, contentItems: [{ type: 'inputText', text: 'check' }, { type: 'inputImage', imageUrl: 'data:image/png;base64,aGVsbG8=' }] },
+    { success: false, contentItems: [{ type: 'inputText', text: 'tool failed' }] },
+  ]) {
+    try { if (!z.fromJSONSchema(response).safeParse(sample).success) fail('DynamicToolCallResponse.json: contentItems/success') }
+    catch (error) { if (error instanceof RuntimeCompatibilityError) throw error; fail('DynamicToolCallResponse.json: 无法核验响应结构') }
   }
   return { excludeTurns }
 }

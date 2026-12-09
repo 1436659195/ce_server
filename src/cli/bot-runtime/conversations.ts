@@ -115,6 +115,7 @@ export class ConversationStore {
             throw new Error('数字人已注销');
         this.db.query(`INSERT INTO ${table}(id,bot_id,body) VALUES(?,?,?) ON CONFLICT(bot_id,id) DO UPDATE SET body=excluded.body`).run(id, botId, JSON.stringify(body));
     }
+    activeGroupIds(botId: string): string[] { return this.all<RuntimeConversation>('bot_conversations', botId).filter(c => c.active && c.kind === 'group').map(c => c.id) }
     get(botId: string, id: string): RuntimeConversation | undefined {
         const row = this.db.query('SELECT body FROM bot_conversations WHERE bot_id=? AND id=?').get(botId, id) as {
             body: string;

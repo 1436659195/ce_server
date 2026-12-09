@@ -1,0 +1,37 @@
+import WebSocket from 'ws'
+import {randomBytes} from 'node:crypto'
+import {FrameType,decodeFrame} from '../../shared/frame'
+import type {GroupEnvelope,GroupOp,GroupResult} from '../../shared/group'
+import {MessagingRelayPool,type SignedRelaySource} from './relay-pool'
+export interface MessagingRelayChannel {relayId:string;request(op:GroupOp,roomId:string|undefined,payload:unknown):Promise<GroupResult>;send(envelope:GroupEnvelope):void}
+export interface MessagingRelayHooks {onConnected?(channel:MessagingRelayChannel):void|Promise<void>;onEnvelope?(envelope:GroupEnvelope,sendSameSocket:(envelope:GroupEnvelope)=>void,relayId:string):void|Promise<void>}
+interface Pending {resolve(value:GroupResult):void;reject(error:Error):void;timer:ReturnType<typeof setTimeout>}
+interface RelayNode {url:string;socket?:WebSocket;connecting?:Promise<void>;authenticating?:Promise<void>;pending:Map<string,Pending>;closed:boolean}
+/** Extra Relay sockets carry GroupFrames only; terminal/model tunnels stay on the primary connection. */
+export class MessagingRelayConnections {
+ readonly sources:SignedRelaySource[]
+ readonly pool:MessagingRelayPool
+ private readonly nodes:RelayNode[]
+ private readonly timeout:number
+ constructor(private readonly options:{urls:string[];cid:string;timeoutMs?:number}&MessagingRelayHooks){
+  this.timeout=options.timeoutMs??2500
+  this.nodes=options.urls.map(value=>{const u=new URL(value);if(u.username||u.password||u.search||u.hash||!['ws:','wss:'].includes(u.protocol)||u.protocol==='ws:'&&!['localhost','127.0.0.1','[::1]'].includes(u.hostname))throw new Error('messaging_relay_requires_tls');u.pathname='/';u.searchParams.set('cid',options.cid);return{url:u.toString(),pending:new Map(),closed:false}})
+  this.sources=this.nodes.map((node,i)=>({id:`relay-${i}:${new URL(node.url).host}`,request:(op,roomId,payload)=>this.request(i,op,roomId,payload),post:async event=>this.data(await this.request(i,'group-event-post',event.roomId,{event})),sync:async()=>{throw new Error('signed_sync_requires_account_request_auth')},refreshAuthorization:async()=>{if(node.socket?.readyState===WebSocket.OPEN&&!node.connecting)await this.authenticate(i,node.socket)},close:()=>this.closeNode(i)}))
+  this.pool=new MessagingRelayPool(this.sources)
+ }
+ private data(result:GroupResult):{status:'accepted';eventId:string;[key:string]:unknown}{if(!result.ok)throw new Error(result.error?.code??'relay_error');return result.data as {status:'accepted';eventId:string;[key:string]:unknown}}
+ private authenticate(index:number,socket:WebSocket):Promise<void>{const node=this.nodes[index];if(node.authenticating)return node.authenticating;const operation=Promise.resolve().then(()=>this.options.onConnected?.(this.channel(index,socket))).then(()=>{}).finally(()=>{if(node.authenticating===operation)node.authenticating=undefined});node.authenticating=operation;return operation}
+ private connect(index:number):Promise<void>{const node=this.nodes[index];if(node.closed)return Promise.reject(new Error('relay_connection_closed'));if(node.socket?.readyState===WebSocket.OPEN&&!node.connecting)return node.authenticating??Promise.resolve();if(node.connecting)return node.connecting
+  node.connecting=new Promise<void>((resolve,reject)=>{const socket=new WebSocket(node.url);node.socket=socket;let registered=false;const timer=setTimeout(()=>{reject(new Error('relay_connect_timeout'));socket.terminate()},this.timeout)
+   socket.on('message',raw=>{try{const text=raw.toString(),message=JSON.parse(text) as {type?:string|number};if(message.type==='registered'){registered=true;void this.authenticate(index,socket).then(()=>{clearTimeout(timer);resolve()}).catch(error=>{clearTimeout(timer);reject(error);socket.terminate()});return}if(typeof message.type!=='number')return;const frame=decodeFrame(new TextEncoder().encode(text));if(frame.type!==FrameType.GroupFrame)return;const envelope=JSON.parse(new TextDecoder().decode(frame.payload)) as GroupEnvelope;if(envelope.op==='group-result'){const result=envelope.payload as GroupResult,id=result.reqId??envelope.reqId,pending=id?node.pending.get(id):undefined;if(pending){clearTimeout(pending.timer);node.pending.delete(id!);pending.resolve(result)}}void Promise.resolve(this.options.onEnvelope?.(envelope,this.channel(index,socket).send,this.sources[index].id)).catch(()=>{})}catch{/* unrelated control frames do not enter messaging */}})
+   socket.on('error',()=>{if(!registered){clearTimeout(timer);reject(new Error('relay_connect_failed'))}})
+   socket.on('close',()=>{clearTimeout(timer);reject(new Error('relay_disconnected'));if(node.socket!==socket)return;node.socket=undefined;node.authenticating=undefined;for(const pending of node.pending.values()){clearTimeout(pending.timer);pending.reject(new Error('relay_disconnected'))}node.pending.clear()})
+  }).finally(()=>{node.connecting=undefined});return node.connecting
+ }
+ private channel(index:number,socket:WebSocket):MessagingRelayChannel{return{relayId:this.sources[index].id,request:(op,roomId,payload)=>this.requestConnected(index,op,roomId,payload,socket),send:envelope=>{const node=this.nodes[index];if(node.socket!==socket||socket.readyState!==WebSocket.OPEN)throw new Error('relay_disconnected');socket.send(JSON.stringify({type:FrameType.GroupFrame,payload:Buffer.from(JSON.stringify(envelope)).toString('base64')}))}}}
+ async request(index:number,op:GroupOp,roomId:string|undefined,payload:unknown):Promise<GroupResult>{await this.connect(index);return this.requestConnected(index,op,roomId,payload,this.nodes[index].socket!)}
+ private requestConnected(index:number,op:GroupOp,roomId:string|undefined,payload:unknown,socket:WebSocket):Promise<GroupResult>{const node=this.nodes[index],reqId=`pool_${randomBytes(12).toString('hex')}`;return new Promise((resolve,reject)=>{const timer=setTimeout(()=>{node.pending.delete(reqId);reject(new Error('relay_timeout'));node.socket?.terminate()},this.timeout);node.pending.set(reqId,{resolve,reject,timer});try{this.channel(index,socket).send({op,groupId:roomId,reqId,payload})}catch{clearTimeout(timer);node.pending.delete(reqId);reject(new Error('relay_disconnected'))}})}
+ private closeNode(index:number):void{const node=this.nodes[index];if(node.closed)return;node.closed=true;for(const pending of node.pending.values()){clearTimeout(pending.timer);pending.reject(new Error('relay_connection_closed'))}node.pending.clear();node.socket?.terminate();node.socket=undefined}
+ close():void{for(let i=0;i<this.nodes.length;i++)this.closeNode(i)}
+}
+export function configuredMessagingRelayPool(cid:string,environment:Record<string,string|undefined>=process.env,primaryUrl?:string,hooks:MessagingRelayHooks={}):MessagingRelayPool|undefined{const raw=environment.CE_MESSAGING_RELAY_URLS;if(!raw)return;const urls:unknown=raw.trim().startsWith('[')?JSON.parse(raw):raw.split(',').map(v=>v.trim()).filter(Boolean);if(!Array.isArray(urls)||!urls.length||urls.some(u=>typeof u!=='string'))throw new Error('invalid_messaging_relay_urls');const address=(value:string)=>{const u=new URL(value);return `${u.hostname.toLowerCase()}:${u.port||(['wss:','https:'].includes(u.protocol)?'443':'80')}`},primary=primaryUrl?address(primaryUrl):undefined,seen=new Set<string>(),extra=(urls as string[]).filter(url=>{const key=address(url);if(key===primary||seen.has(key))return false;seen.add(key);return true});return extra.length?new MessagingRelayConnections({...hooks,urls:extra,cid}).pool:undefined}

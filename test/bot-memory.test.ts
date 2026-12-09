@@ -19,7 +19,7 @@ function memory(p: Partial<RuntimeMemory> & Pick<RuntimeMemory, 'id' | 'prompt'>
   const now = Date.now()
   return { botId: 'b', channel: 'dm', senderId: 'owner', tier: 'long', status: 'active', source: { inboxId: `msg-${p.id}`, quote: p.prompt, context: '', sentAt: now }, triggers: { count: 0 }, createdAt: now, updatedAt: now, ...p }
 }
-function fixture(options: { tickMs?: number; memoryEmbedding?: MemoryEmbedding; getBot?: (botId: string) => RuntimeBot; purgeSessions?: ConstructorParameters<typeof BotRuntimeService>[0]['purgeSessions'] } = {}) {
+function fixture(options: { tickMs?: number; memoryBatchTurns?: number; memoryBatchIdleMs?: number; memoryEmbedding?: MemoryEmbedding; getBot?: (botId: string) => RuntimeBot; purgeSessions?: ConstructorParameters<typeof BotRuntimeService>[0]['purgeSessions'] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-memory-'))
   const store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
   const bot: RuntimeBot = { botId: 'b', name: '小林', groupId: 'dm', ownerPhoneId: 'owner', sourceCwd: dir, directory: dir, platform: 'codex', policyRevision: 1, commandSandbox: false,
@@ -28,22 +28,30 @@ function fixture(options: { tickMs?: number; memoryEmbedding?: MemoryEmbedding; 
   const sent: RuntimeReply[] = []
   const memoryPayloads: any[] = []
   const proposals: Array<(payload: any) => Record<string, unknown> | undefined> = []
+  const memoryHandlers: Array<(payload: any, call: (tool: string, args: Record<string, unknown>) => Promise<any>, signal: { closed: boolean; onClose: (fn: () => void) => void }) => Promise<void>> = []
   const state = { memoryCalls: 0, memoryFail: false }
   const createClient = (role: 'router' | 'worker' | 'memory', options: RuntimeClientOptions): RuntimeClient => {
     if (role === 'worker') throw new Error('test leaves tasks queued')
     if (role === 'memory') {
       state.memoryCalls++
+      let closed = false; const closeListeners: Array<() => void> = []
       return { initialize: async () => {}, startThread: async () => 'memory-thread', resumeThread: async (id: string) => id,
         startTurn: async (threadId: string, text: string) => {
           if (state.memoryFail) throw new Error('memory model down')
           const payload = JSON.parse(text); memoryPayloads.push(payload)
-          const proposal = proposals.shift()
+          const handler = memoryHandlers.shift()
+          const proposal = handler ? undefined : proposals.shift()
+          const callTool = (tool: string, args: Record<string, unknown>) => options.onToolCall({ threadId, turnId: 'memory-turn', callId: `memory:${tool}:${Math.random()}`, tool, arguments: args } satisfies CodexToolCall)
           const done = (async () => {
+            if (handler) {
+              await handler(payload, callTool, { get closed() { return closed }, onClose: fn => { if (closed) fn(); else closeListeners.push(fn) } })
+              return { id: 'memory-turn', status: closed ? 'interrupted' : 'completed' } satisfies CodexTurn
+            }
             if (proposal) await options.onToolCall({ threadId, turnId: 'memory-turn', callId: 'memory-turn', tool: 'memory_commit', arguments: proposal(payload) ?? {} } satisfies CodexToolCall)
-            return { id: 'memory-turn', status: 'completed' } satisfies CodexTurn
+            return { id: 'memory-turn', status: closed ? 'interrupted' : 'completed' } satisfies CodexTurn
           })()
           return { threadId, turnId: 'memory-turn', done }
-        }, steer: async () => '', interrupt: async () => {}, close: async () => {} }
+        }, steer: async () => '', interrupt: async () => {}, close: async () => { closed = true; for (const fn of closeListeners.splice(0)) fn() } }
     }
     let resolve: ((turn: CodexTurn) => void) | undefined
     return { initialize: async () => {}, startThread: async () => 'thread', resumeThread: async (id: string) => id,
@@ -55,14 +63,14 @@ function fixture(options: { tickMs?: number; memoryEmbedding?: MemoryEmbedding; 
         return { threadId, turnId, done }
       }, steer: async () => '', interrupt: async () => {}, close: async () => { resolve?.({ id: 'closed', status: 'interrupted' }) } }
   }
-  const serviceOptions = { purgeSessions: options.purgeSessions, memoryEmbedding: options.memoryEmbedding, store, rootDir: dir, routerQuietMs: 0, bubbleGapMs: 0, tickMs: options.tickMs ?? 3_600_000, getBot: options.getBot ?? (() => bot), sendReply: async (reply: RuntimeReply) => { sent.push(reply) }, checkAccess: async () => { throw new Error('no worker') }, openTools: () => { throw new Error('no worker') }, createClient }
+  const serviceOptions = { purgeSessions: options.purgeSessions, memoryEmbedding: options.memoryEmbedding, memoryBatchTurns: options.memoryBatchTurns ?? 1, memoryBatchIdleMs: options.memoryBatchIdleMs ?? 0, store, rootDir: dir, routerQuietMs: 0, bubbleGapMs: 0, tickMs: options.tickMs ?? 3_600_000, getBot: options.getBot ?? (() => bot), sendReply: async (reply: RuntimeReply) => { sent.push(reply) }, checkAccess: async () => { throw new Error('no worker') }, openTools: () => { throw new Error('no worker') }, createClient }
   let service = new BotRuntimeService(serviceOptions)
   store.saveSettings({ ...store.settings('b'), mode: 'router-worker', revision: 1 })
   let seq = 0
   const send = (text: string, targetTaskId?: string) => service.receive('b', { groupId: 'dm', seq: ++seq, text, targetTaskId, senderId: 'owner', memberId: 'om', createdAt: Date.now() })
   const restart = async () => { await service.close(); service = new BotRuntimeService(serviceOptions) }
   cleanups.push(async () => { await service.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
-  return { get service() { return service }, store, bot, turns, sent, send, memoryPayloads, proposals, state, restart }
+  return { get service() { return service }, store, bot, turns, sent, send, memoryPayloads, proposals, memoryHandlers, state, restart }
 }
 
 
@@ -300,4 +308,119 @@ test('semantic review cannot create a new memory from its original evidence', as
   expect(f.store.memory('review-only')).toMatchObject({ needsReview: true, version: 1, prompt: '回复保持简短' })
   expect(f.store.memoryLog('b').some(log => log.note?.includes('只能逐条复核本批记忆'))).toBe(true)
   expect(f.sent).toHaveLength(0)
+})
+
+test('background review batches up to 8 turns before firing once and flushes smaller batches on idle', async () => {
+  const f = fixture({ tickMs: 10, memoryBatchTurns: 8, memoryBatchIdleMs: 60_000 })
+  const sentMsgs: Array<{ id: string }> = []
+  for (let i = 1; i <= 7; i++) {
+    const m = f.send(`第${i}轮消息`)
+    sentMsgs.push(m)
+    await until(() => f.turns.length === i)
+    await f.turns[i - 1].decide({ replies: [`回${i}`] }); f.turns[i - 1].finish()
+  }
+  await Bun.sleep(40)
+  expect(f.state.memoryCalls).toBe(0)
+  expect(sentMsgs.every(m => f.store.inbox(m.id)?.memoryJob?.state === 'queued')).toBe(true)
+
+  f.proposals.push(p => command(p, []))
+  const eighth = f.send('第8轮消息，以后回复简短')
+  sentMsgs.push(eighth)
+  await until(() => f.turns.length === 8)
+  await f.turns[7].decide({ replies: ['回8'] }); f.turns[7].finish()
+
+  await until(() => sentMsgs.every(m => f.store.inbox(m.id)?.memoryJob?.state === 'done'))
+  expect(f.state.memoryCalls).toBe(1)
+  expect(f.memoryPayloads[0].batch).toHaveLength(8)
+  expect(f.memoryPayloads[0].batch[0].text).toBe('第1轮消息')
+  expect(f.memoryPayloads[0].batch[7].text).toBe('第8轮消息，以后回复简短')
+})
+
+test('background review flushes fewer than 8 turns after idle fallback elapses', async () => {
+  const f = fixture({ tickMs: 10, memoryBatchTurns: 8, memoryBatchIdleMs: 60 })
+  f.proposals.push(p => command(p, [change(p, { sourceInboxId: p.batch[1].id, quote: '以后回复简短' })]))
+  const m1 = f.send('第一句闲聊'); await until(() => f.turns.length === 1)
+  await f.turns[0].decide({ replies: ['收到'] }); f.turns[0].finish()
+  const m2 = f.send('以后回复简短'); await until(() => f.turns.length === 2)
+  await f.turns[1].decide({ replies: ['好'] }); f.turns[1].finish()
+  expect(f.state.memoryCalls).toBe(0)
+  await until(() => f.store.inbox(m1.id)?.memoryJob?.state === 'done' && f.store.inbox(m2.id)?.memoryJob?.state === 'done')
+  expect(f.state.memoryCalls).toBe(1)
+  expect(f.memoryPayloads[0].batch).toHaveLength(2)
+  expect(f.store.memories('b')).toHaveLength(1)
+})
+
+test('foreground user message preempts in-flight background review and requeues it without failure', async () => {
+  const f = fixture({ tickMs: 10, memoryBatchTurns: 8, memoryBatchIdleMs: 30 })
+  let startedResolve!: () => void
+  const started = new Promise<void>(r => { startedResolve = r })
+  // First background run stalls until preempted by foreground message.
+  f.memoryHandlers.push(async (_payload, _call, signal) => {
+    startedResolve()
+    await new Promise<void>(resolve => signal.onClose(resolve))
+  })
+  // Second background run succeeds once foreground finishes and idle elapses again.
+  f.proposals.push(p => command(p, [change(p, { sourceInboxId: p.batch[0].id, quote: '以后回复简短' })]))
+
+  const m1 = f.send('以后回复简短'); await until(() => f.turns.length === 1)
+  await f.turns[0].decide({ replies: ['好'] }); f.turns[0].finish()
+  await started
+  expect(f.store.inbox(m1.id)?.memoryJob?.state).toBe('running')
+
+  // New user message preempts background review cleanly.
+  const m2 = f.send('补充一句新消息'); await until(() => f.turns.length === 2)
+  await until(() => f.store.inbox(m1.id)?.memoryJob?.state === 'queued')
+  expect(f.service.view('b', 'owner').memory.failedJobs).toEqual([])
+  await f.turns[1].decide({ replies: ['收到'] }); f.turns[1].finish()
+
+  await until(() => f.store.inbox(m1.id)?.memoryJob?.state === 'done' && f.store.inbox(m2.id)?.memoryJob?.state === 'done')
+  expect(f.state.memoryCalls).toBe(2)
+  expect(f.memoryPayloads[1].batch.map((m: any) => m.id)).toEqual([m1.id, m2.id])
+  expect(f.store.memories('b')).toHaveLength(1)
+})
+
+test('unified background review updates existing experience only after experience_read and creates experience from workflow correction', async () => {
+  const f = fixture({ tickMs: 10, memoryBatchTurns: 1, memoryBatchIdleMs: 0 })
+  const seedMsg = f.store.receive({ botId: 'b', groupId: 'dm', seq: 900, senderId: 'owner', memberId: 'om', text: '旧调研方法', createdAt: Date.now() - 10_000 })
+  const seed = f.store.experienceLibrary.save('b', {
+    requestId: 'seed-exp',
+    content: { title: '开源项目调研法', object: '开源仓库', goal: '输出架构调研', applicability: '调研开源项目时', steps: ['阅读 README'], pitfalls: ['文档可能过时'], verification: ['对照关键文件'] },
+    changeSummary: '初版调研方法',
+  }, { inboxId: seedMsg.id })
+
+  f.memoryHandlers.push(async (payload, call) => {
+    expect(payload.experiences.some((e: any) => e.id === seed.id)).toBe(true)
+    // Updating an existing experience without reading it first must be rejected.
+    await expect(call('experience_save', {
+      requestId: 'upd-before-read',
+      id: seed.id,
+      expectedVersion: seed.version,
+      content: { title: '开源项目调研法', object: '开源仓库', goal: '输出架构调研', applicability: '调研开源项目时', steps: ['先读源码入口和调用链', '再对照文档'], pitfalls: ['不能只信 README'], verification: ['给出源码行号'] },
+      changeSummary: '吸收用户纠正：先看源码再下结论',
+    })).rejects.toThrow(/experience_read/)
+
+    // Read full current version first, then update in place.
+    const full = await call('experience_read', { experienceId: seed.id })
+    expect(full.version).toBe(1)
+    const updated = await call('experience_save', {
+      requestId: 'upd-after-read',
+      id: seed.id,
+      expectedVersion: full.version,
+      content: { title: '开源项目调研法', object: '开源仓库', goal: '输出架构调研', applicability: '调研开源项目时', steps: ['先读源码入口和调用链', '再对照文档'], pitfalls: ['不能只信 README'], verification: ['给出源码行号'] },
+      changeSummary: '吸收用户纠正：先看源码再下结论',
+    })
+    expect(updated).toMatchObject({ id: seed.id, version: 2, created: false })
+    await call('memory_commit', command(payload, []))
+  })
+
+  const msg = f.send('以后调研开源项目，先看源码入口和调用链，别只看 README 就给结论')
+  await until(() => f.turns.length === 1)
+  await f.turns[0].decide({ replies: ['明白。'] }); f.turns[0].finish()
+
+  await until(() => f.store.inbox(msg.id)?.memoryJob?.state === 'done')
+  const latest = f.store.experienceLibrary.get('b', seed.id)
+  expect(latest?.version).toBe(2)
+  expect(latest?.steps?.[0]).toContain('先读源码入口')
+  // Single-home discipline: no duplicate memory was created when memory_commit had changes=[].
+  expect(f.store.memories('b')).toHaveLength(0)
 })

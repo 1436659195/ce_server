@@ -53,10 +53,11 @@ test('发送积压时待发气泡也渐进披露，不能全量灌入前台上�
 
 test('Router system instructions explicitly distinguish slot capacity, intake, task targeting and Session history',()=>{
  expect(ROUTER_INSTRUCTIONS).toContain('workerScheduling')
- expect(ROUTER_INSTRUCTIONS).toContain('满额')
- expect(ROUTER_INSTRUCTIONS).toContain('独立事项')
- expect(ROUTER_INSTRUCTIONS).toContain('已排队或正在执行')
+ expect(ROUTER_INSTRUCTIONS).toContain('At full capacity')
+ expect(ROUTER_INSTRUCTIONS).toContain('independent items')
+ expect(ROUTER_INSTRUCTIONS).toContain('already queued or running task')
  expect(ROUTER_INSTRUCTIONS).toContain('Session')
+ expect(ROUTER_INSTRUCTIONS).toContain("in the user's language")
  expect(ROUTER_INSTRUCTIONS).not.toContain('只能有一个活动Worker')
 })
 

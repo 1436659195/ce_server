@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="moriBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#262629"/>
+      <stop offset="100%" stop-color="#121214"/>
+    </linearGradient>
+    <linearGradient id="moriFold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FAFAFC"/>
+      <stop offset="28%" stop-color="#C4C6CC"/>
+      <stop offset="100%" stop-color="#F2F3F6"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="url(#moriBg)"/>
+  <path d="M408,286 C484,286 434,686 492,686" fill="none" stroke="url(#moriFold)" stroke-width="98" stroke-linecap="round"/>
+  <path d="M696,414 C766,414 734,712 830,738" fill="none" stroke="url(#moriFold)" stroke-width="98" stroke-linecap="round"/>
+  <path d="M196,738 C254,496 332,286 408,286" fill="none" stroke="#FAFAFC" stroke-width="98" stroke-linecap="round"/>
+  <path d="M492,686 C550,686 626,414 696,414" fill="none" stroke="#FAFAFC" stroke-width="98" stroke-linecap="round"/>
+</svg>

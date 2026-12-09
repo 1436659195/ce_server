@@ -111,6 +111,22 @@ function realTopo(): { phone: PhoneSim; phoneWs: TestWS; chat: ChatHub } {
 
 const tick = (ms = 15): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
+test('ChatHub compatibility registration exposes the independent messaging account without starting Runtime', async () => {
+  const { phone, chat } = realTopo()
+  phone.send({ op: 'group-create', reqId: 'create', payload: { meta: { name: '通信解耦' }, ownerName: '主人' } })
+  const groupId = ((phone.results.find(r => r.reqId === 'create')!.data) as { groupId: string }).groupId
+  phone.send({ op: 'group-invite', groupId, reqId: 'inv', payload: { groupId } })
+  await tick()
+  const code = (phone.results.find(r => r.reqId === 'inv')!.data as { code: string }).code
+  expect((await chat.localOp({ op: 'join', code, name: '普通账号', cwd: mkdtempSync(join(tmpdir(), 'msg-account-')) })).ok).toBe(true)
+  expect(chat.messenger.store.account('普通账号')?.name).toBe('普通账号')
+  const token = chat.messenger.authority.issue({ accountIds: ['普通账号'], actions: ['read', 'send', 'search'] })
+  const ctx = chat.messenger.authority.resolve(token, '普通账号', 'read')
+  expect((await chat.messenger.send(ctx, { roomId: groupId, text: '独立接口发送', opKey: 'independent-send' })).state).toBe('accepted')
+  expect((await chat.messenger.search(ctx, { query: '独立接口' })).items).toHaveLength(1)
+  chat.close()
+})
+
 test('L2 全链:join → 密文槽 → ce 收钥 → send → 手机解密 → 未读拒发附解密未读 → 重发过', async () => {
   const { phone, chat } = realTopo()
 

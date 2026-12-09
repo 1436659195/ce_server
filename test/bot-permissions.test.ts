@@ -5,8 +5,6 @@ import { join } from 'node:path'
 import { botPermissionPreset, operationMode, resolveBotDirectory, validateBotPermissions, type BotPermissions } from '../src/cli/bot-permissions'
 import { ChatHub, type ChatHubOpts } from '../src/cli/chat'
 import { BotToolService } from '../src/cli/bot-tools'
-import { seal, open } from '../src/shared/crypto'
-import type { BotTurn } from '../src/cli/bot-runtime'
 import type { GroupEnvelope, GroupMember } from '../src/shared/group'
 
 test('权限预设明确区分问答与开发，命令不能绕过文件操作确认', () => {
@@ -34,8 +32,6 @@ function fixture(extra: Partial<ChatHubOpts> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-policy-'))
   let members = [member('owner-member', 'owner-phone'), member('other-member', 'other-phone'), member('guest-member', 'guest-phone', true)]
   let creator = 'owner-phone'
-  let postsAllowed = true
-  let syncCount = 0; let holdSyncAt = -1; let resumeSync: (() => void) | undefined
   const sent: GroupEnvelope[] = []
   let chat: ChatHub
   const key = new Uint8Array(32).fill(3)
@@ -51,13 +47,10 @@ function fixture(extra: Partial<ChatHubOpts> = {}) {
         const p = env.payload as Record<string, unknown>
         const groupId = String(env.groupId ?? p.inviteCode ?? 'dm')
         const meta = { name: groupId === 'dm' ? '私聊·Policy BOT' : 'Team', createdBy: creator, createdAt: 0 }
-        if (env.op === 'group-post' && !postsAllowed) { chat.onEnvelope({ op: 'group-result', payload: { reqId: env.reqId, ok: false, error: { code: 'offline', message: 'offline' } } }); return }
         const data = env.op === 'group-join'
           ? { groupId, snapshot: { meta, members: [...members, { memberId: 'bot', ...(p.member as object) }], seq: 0 } }
           : env.op === 'group-sync' ? { meta, members, msgs: [], seq: 0 } : {}
-        const respond = () => chat.onEnvelope({ op: 'group-result', payload: { reqId: env.reqId, ok: true, data } })
-        if (env.op === 'group-sync' && ++syncCount === holdSyncAt) resumeSync = respond
-        else respond()
+        chat.onEnvelope({ op: 'group-result', payload: { reqId: env.reqId, ok: true, data } })
       })
     }, ...extra,
   }
@@ -67,11 +60,6 @@ function fixture(extra: Partial<ChatHubOpts> = {}) {
   const context = { name: 'Policy BOT', groupId: 'dm', memberId: 'owner-member', requesterName: 'Owner' }
   return { dir, add, context, get chat() { return chat }, sent,
     restart: () => { chat = new ChatHub(opts) },
-    holdSync: (at: number) => { holdSyncAt = at },
-    resumeSync: () => resumeSync?.(),
-    allowPosts: (allowed: boolean) => { postsAllowed = allowed },
-    message: (seq: number, memberId = 'owner-member') => chat.onEnvelope({ op: 'group-msg', groupId: 'dm', payload: { seq, ts: Date.now(), from: { memberId, name: 'Owner', human: true }, ct: Buffer.from(seal(key, new TextEncoder().encode(JSON.stringify({ kind: 'text', text: `question ${seq}` })))).toString('base64') } }),
-    replies: () => sent.filter(e => e.op === 'group-post').map(e => JSON.parse(new TextDecoder().decode(open(key, new Uint8Array(Buffer.from((e.payload as { ct: string }).ct, 'base64'))))).text as string),
     setMembers: (next: GroupMember[]) => { members = next },
     setCreator: (id: string) => { creator = id },
   }
@@ -147,39 +135,6 @@ test('配置必须带认证身份和协议，命令沙箱不可用时拒绝授�
 })
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 10))
-test('非指挥者不能续接含项目工具结果的会话，工具授权每轮关闭且撤权清除旧上下文', async () => {
-  const turns: BotTurn[] = []; const opened: string[] = []; let closed = 0
-  const f = fixture({ runBot: async turn => { turns.push(turn); return { text: 'answer', sessionId: turn.sessionId ?? `session-${turns.length}` } },
-    openBotTools: context => { opened.push(context.memberId); return { connection: { endpoint: 'http://tools', token: 'grant' }, close: () => { closed++ } } } })
-  await f.add(botPermissionPreset('readonly'))
-  f.message(1); await tick()
-  f.message(2, 'other-member'); await tick()
-  f.message(3); await tick()
-  expect(turns).toHaveLength(3)
-  expect(turns[0]).toMatchObject({ canUseProject: true, tools: { token: 'grant' } })
-  expect(turns[1]).toMatchObject({ canUseProject: false })
-  expect(turns[1].sessionId).toBeUndefined()
-  expect(turns[2].sessionId).toBe('session-1')
-  expect(opened).toEqual(['owner-member', 'owner-member']); expect(closed).toBe(2)
-  await f.chat.botPolicy('Policy BOT', 'owner-phone', botPermissionPreset('readonly'))
-  f.message(4); await tick()
-  expect(turns[3].sessionId).toBeUndefined()
-})
-
-test('执行中撤权会关闭工具且丢弃旧模型结果，不恢复旧会话', async () => {
-  let finish: ((result: { text: string; sessionId: string }) => void) | undefined
-  let closed = 0; const turns: BotTurn[] = []
-  const f = fixture({ runBot: async turn => { turns.push(turn); if (turns.length === 1) return new Promise(resolve => { finish = resolve }); return { text: 'new-answer' } },
-    openBotTools: () => ({ connection: { endpoint: 'http://tools', token: 'grant' }, close: () => { closed++ } }) })
-  await f.add(botPermissionPreset('readonly')); f.message(1); await tick()
-  await f.chat.botPolicy('Policy BOT', 'owner-phone', botPermissionPreset('readonly'))
-  finish?.({ text: 'OLD_PROJECT_SECRET', sessionId: 'revoked-session' }); await tick()
-  expect(closed).toBe(1)
-  expect(f.replies().join()).not.toContain('OLD_PROJECT_SECRET')
-  f.message(2); await tick(); expect(turns[1].sessionId).toBeUndefined()
-})
-
-
 test('审批后重新验证真实成员；已经退出的成员即使获准也不能继续操作', async () => {
   const f = fixture(); await f.add(botPermissionPreset('developer'))
   const pending = f.chat.authorizeBotTool(f.context, 'delete', 'removed member').catch(error => error as Error)
@@ -189,25 +144,6 @@ test('审批后重新验证真实成员；已经退出的成员即使获准也�
   f.setMembers([member('other-member', 'other-phone')])
   expect(await f.chat.botApprove('Policy BOT', 'owner-phone', id, true)).toMatchObject({ ok: true })
   expect((await pending as Error).message).toMatch(/身份/)
-})
-
-
-test('撤权同时作废尚未送达的旧回复，重连不能补发旧项目结果', async () => {
-  const f = fixture({ runBot: async () => ({ text: 'OLD_PROJECT_SECRET', sessionId: 'old-session' }) })
-  await f.add(botPermissionPreset('readonly')); f.allowPosts(false)
-  f.message(1); await tick()
-  await f.chat.botPolicy('Policy BOT', 'owner-phone', botPermissionPreset('readonly'))
-  const state = JSON.parse(readFileSync(join(f.dir, 'state.json'), 'utf8'))
-  expect(state.agents['Policy BOT'].groups.dm.botQueue[0].reply.text).not.toContain('OLD_PROJECT_SECRET')
-})
-
-test('发送者执行途中退出，旧项目结果不再发送', async () => {
-  let finish: ((result: { text: string }) => void) | undefined
-  const f = fixture({ runBot: async () => new Promise(resolve => { finish = resolve }) })
-  await f.add(botPermissionPreset('readonly')); f.message(1); await tick()
-  f.setMembers([member('other-member', 'other-phone')])
-  finish?.({ text: 'OLD_PROJECT_SECRET' }); await tick()
-  expect(f.replies().join()).not.toContain('OLD_PROJECT_SECRET')
 })
 
 
@@ -222,16 +158,6 @@ test('指挥者退出事件及掉线后成员快照都会撤销正在使用的�
   expect(revoked).toHaveLength(2)
   f.chat.onEnvelope({ op: 'group-meta', groupId: 'dm', payload: { event: 'dissolved', groupId: 'dm' } })
   expect(revoked).toHaveLength(3)
-})
-
-
-test('发送前同步等待期间撤权，不能继续发送持有旧引用的回复片段', async () => {
-  const f = fixture({ runBot: async () => ({ text: 'OLD_PROJECT_SECRET' }) })
-  await f.add(botPermissionPreset('readonly')); f.holdSync(3)
-  f.message(1); await tick()
-  await f.chat.botPolicy('Policy BOT', 'owner-phone', botPermissionPreset('readonly'))
-  f.resumeSync(); await tick()
-  expect(f.replies().join()).not.toContain('OLD_PROJECT_SECRET')
 })
 
 

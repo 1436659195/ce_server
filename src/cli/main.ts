@@ -61,12 +61,14 @@ import { runConsole } from './console'
 import { installWorkshop, defaultWorkshopRoot, resolveWorkshopDir } from './workshop'
 import { ChatHub } from './chat'
 import { BotToolService, runBotToolBridge } from './bot-tools'
-import { BotRuntimeStore } from './bot-runtime/store'
-import { BotRuntimeService, type RuntimeControl } from './bot-runtime/service'
-import type { RuntimeAttachment, RuntimeMemoryControl, RuntimeSettings, RuntimeUploadRequest } from './bot-runtime/types'
+import { startDigitalPersonRuntime } from './digital-person-runtime'
+import { DigitalPersonMessagingBridge } from './bot-runtime/messaging-bridge'
+import { MessagingHost } from './messaging/host'
 import { commandSandboxAvailable } from './bot-command-sandbox'
-import type { BotPermissions } from './bot-permissions'
+import { createDomainRpcRouter } from './rpc-router'
 import { runChatCli } from './chat-cli'
+import { runMessageCli } from './msg-cli'
+import { MessagingLocalApi } from './messaging/local-api'
 import { renderQr } from './qr'
 import { rotateLogIfBig } from './log'
 import { ManagedTerms } from './managed-terms'
@@ -421,7 +423,13 @@ async function main(): Promise<void> {
     endpoint: () => botToolEndpoint,
     authorize: (context, operation, summary) => chatHub.authorizeBotTool(context, operation, summary),
   })
+  const messagingHost = new MessagingHost({
+    directory: join(homedir(), '.ce', 'messaging'), cid, privateKey: identity.privateKey, publicKey: identity.publicKey,
+    primaryRelayUrl: relayUrl, sendEnvelope: env => sendFrame({ type: FrameType.GroupFrame, payload: enc.encode(JSON.stringify(env)) }),
+  })
   const chatHub: ChatHub = new ChatHub({
+    messagingHost,
+    primaryRelayUrl: relayUrl,
     cid,
     privKey: identity.privateKey,
     pubKey: identity.publicKey,
@@ -469,16 +477,25 @@ async function main(): Promise<void> {
     },
     agentRunner,
   })
-  const botRuntimeStore = new BotRuntimeStore(join(homedir(), '.ce', 'bot-runtime.sqlite'))
-  const botRuntime = new BotRuntimeService({
+  const messagingBridge = new DigitalPersonMessagingBridge({ host: messagingHost, getBot: id => chatHub.runtimeBot(id), active: id => chatHub.digitalPersonActive(id),
+    publicRole: id => chatHub.publicDigitalPersonRole(id),
+    onError: error => console.warn('[ce:messaging] Runtime intake waiting for recovery:', (error as Error).message),
+  })
+  let digitalPeople = await startDigitalPersonRuntime({
+    enabled: !process.argv.includes('--communication-only') && process.env.CE_DIGITAL_PEOPLE !== '0',
+    directory: join(homedir(), '.ce'),
+    configure: () => ({
+    blobService: messagingHost.blobs,
+    contextAccepted: (botId, roomId, seqs) => messagingBridge.ackModelContext(botId, roomId, seqs),
+    communicationTool: (botId, roomId, tool, args) => messagingBridge.executeTool(botId, roomId, tool, args),
+    communicationHistory: (botId, roomId, tool, args) => messagingBridge.history(botId, roomId, tool, args),
     memoryEmbedding: createMemoryEmbedding(),
-    store: botRuntimeStore, rootDir: join(homedir(), '.ce'),
     claudeExecutable: claudeBin ?? undefined,
     getBot: nameOrId => chatHub.runtimeBot(nameOrId),
     resolveDirectory: directory => chatHub.resolveRuntimeDirectory(directory),
     changeDirectory: (botId, actor, revision, directory) => chatHub.commitRuntimeDirectory(botId, actor, revision, directory),
-    sendReply: reply => chatHub.sendRuntimeReply(reply),
-    revokeGroupMessage: (botId, groupId, seq) => chatHub.revokeRuntimeMessage(botId, groupId, seq),
+    sendReply: reply => messagingBridge.sendReply(reply),
+    revokeGroupMessage: (botId, groupId, seq) => messagingBridge.revokeMessage(botId, groupId, seq),
     checkAccess: (bot, memberId, operation, conversationId) => chatHub.checkRuntimeAccess(bot.botId, memberId, operation, conversationId ?? bot.groupId),
     revokeCollaboration: receipt => chatHub.revokeCollaborationReceipt(receipt),
     sendPeer: (fromBotId, groupId, targetBotId, event) => chatHub.sendPeer(fromBotId, groupId, targetBotId, event),
@@ -490,8 +507,15 @@ async function main(): Promise<void> {
       const grant = botTools.open({ name: bot.name, groupId: bot.groupId, memberId, requesterName: bot.name }, (_context, operation, summary) => authorize(operation, summary))
       return { call: (tool, args) => botTools.call(grant.connection.token, tool, args), close: () => grant.close() }
     },
-  })
-  await chatHub.attachBotRuntime(botRuntime)
+    }),
+  }).catch(error => { console.error('[ce:bot] 数字人启动失败，通讯继续运行：', (error as Error).message); return undefined })
+  if (digitalPeople) {
+    try { await chatHub.attachBotRuntime(digitalPeople.runtime, messagingBridge) }
+    catch (error) { await chatHub.detachBotRuntime(); await messagingBridge.close(); await digitalPeople.close(); digitalPeople = undefined; console.error('[ce:bot] 数字人接入失败，通讯继续运行：', (error as Error).message) }
+  }
+  const messagingLocalApi = new MessagingLocalApi(messagingHost.engine, { tokenPath: join(homedir(), '.ce', 'messaging', 'api.token') })
+  const dispatchDomainRpc = createDomainRpcRouter({ chatHub, hostMetrics })
+  for (const ownerId of authorized) { messagingHost.vaultApi.authorizeOwner(ownerId); messagingHost.custody.authorizeOwner(ownerId) }
   let shuttingDownRuntime = false
   let restartRequested = false
   let keepPtyOnExit = false
@@ -505,8 +529,10 @@ async function main(): Promise<void> {
       // 停止([x]/SIGINT/SIGTERM)时连同 pty-host 与全部终端一起关闭;重启([r])与更新([u])只断 socket 保留终端。
       if (keepPtyOnExit) ptyClient.disconnect()
       else await ptyClient.shutdownHost()
-      await botRuntime.close()
-      botRuntimeStore.close()
+      await messagingBridge.close()
+      await digitalPeople?.close()
+      await chatHub.close()
+      await messagingHost.close()
     }
     void finalize().finally(() => process.exit(restartRequested ? 75 : 0))
   }
@@ -683,6 +709,7 @@ async function main(): Promise<void> {
       async fetch(req) {
         const url = new URL(req.url)
         if (url.pathname.startsWith('/control/')) return controlRoute(req, url)
+        if (url.pathname.startsWith('/msg/v1/')) return messagingLocalApi.handle(req)
         if (url.pathname === '/bot/tool') return botTools.handle(req)
         if (url.pathname === '/chat/op' && req.method === 'POST') {
           // ce chat 薄 CLI 入口(仅 127.0.0.1 可达,与 /hook 同一收口):参数形状见 chat.ts localOp
@@ -1172,6 +1199,8 @@ async function main(): Promise<void> {
           }
           const sharedKey = sharedSecret(cliPriv, unb64(phonePubB64))
           phoneKeys.set(phoneId, { sharedKey, name })
+          chatHub.vaultApi.authorizeOwner(phoneId)
+          chatHub.custody.authorizeOwner(phoneId)
           butlers.markPhoneBack(phoneId) // 手机(重)连 → 取消其孤儿回收计时(管家续用、保留上下文)
           agentRunner.markPhoneBack(phoneId)
           // 审批卡断线加固(甲方案):手机重连 → 把该 phone 的 pending approval-request 经
@@ -1590,85 +1619,6 @@ async function main(): Promise<void> {
             } else {
               resp = { ok: true, data: { results: await runPreflight(items) } }
             }
-          } else if (req.op === 'chat.invite') {
-            // 邀请直投(用户定案:免复制粘贴):把 join 指令塞进本机 cc-* 会话 stdin 队列
-            const q = req as { sid?: string; code?: string; name?: string; groupName?: string }
-            const ok = chatHub.deliverInvite(q.sid ?? '', q.code ?? '', q.name ?? '', q.groupName ?? '')
-            resp = ok ? { ok: true } : { ok: false, error: '会话不在 ce 管辖(纯终端请手动粘贴命令)' }
-          } else if (req.op === 'chat.roster') {
-            // 群聊 roster(S2):手机挑成员用 —— 注册/疑似/终端候选,识别判定链在 ChatHub.roster
-            resp = { ok: true, data: await chatHub.roster() }
-          } else if (req.op === 'chat.hireSetup') {
-            // 雇佣开门(2026-11-19 雇佣网关):用邀请码本地 join 入雇佣房间 + 记配额账本
-            const q = req as Partial<Parameters<ChatHub['hireSetup']>[0]>
-            resp = await chatHub.hireSetup({ ...q, code: q.code ?? '', name: q.name ?? '' }, srcPhone)
-          } else if (req.op === 'chat.addAgent') {
-            // BOT 接入:精确来源、幂等入群、Claude/Codex 独立聊天；旧调用仍兼容声明式成员。
-            const q = req as Partial<Parameters<ChatHub['addAgent']>[0]>
-            resp = await chatHub.addAgent({ ...q, code: q.code ?? '', name: q.name ?? '' }, srcPhone)
-          } else if (req.op === 'chat.botRuntime' || req.op === 'chat.botWork') {
-            const q = req as { name?: string; botId?: string; conversationId?:string }
-            resp = await chatHub.botRuntime(q.botId ?? q.name ?? '', srcPhone, q.conversationId)
-          } else if (req.op === 'chat.botRuntimeUpdate') {
-            const q = req as { name?: string; botId?: string; expectedRevision?: number; patch?: Partial<Pick<RuntimeSettings, 'mode' | 'profile' | 'model'>> }
-            resp = await chatHub.botRuntimeUpdate(q.botId ?? q.name ?? '', srcPhone, q.expectedRevision ?? -1, q.patch ?? {})
-          } else if (req.op === 'chat.botWorkControl') {
-            const q = req as { name?: string; botId?: string; conversationId?:string; control?: RuntimeControl }
-            resp = q.control ? await chatHub.botWorkControl(q.botId ?? q.name ?? '', srcPhone, q.control, q.conversationId) : { ok: false, error: '缺少任务控制参数' }
-          } else if (req.op === 'chat.botMemoryControl') {
-            const q = req as { name?: string; botId?: string; control?: RuntimeMemoryControl }
-            resp = q.control ? await chatHub.botMemoryControl(q.botId ?? q.name ?? '', srcPhone, q.control) : { ok: false, error: '缺少记忆管理参数' }
-          } else if (req.op === 'chat.botUpload') {
-            const q = req as { name?: string; botId?: string; request?: RuntimeUploadRequest }
-            resp = q.request ? chatHub.botUpload(q.botId ?? q.name ?? '', srcPhone, q.request) : { ok: false, error: '缺少附件上传参数' }
-          } else if (req.op === 'chat.botAttachment') {
-            const q = req as { name?: string; botId?: string; conversationId?:string; sharingFragmentId?:string; attachment?: Pick<RuntimeAttachment, 'id' | 'kind'>; offset?: number; length?: number }
-            resp = q.attachment ? chatHub.botAttachment(q.botId ?? q.name ?? '', srcPhone, q.attachment, q.offset ?? 0, q.length ?? 262144,q.conversationId,q.sharingFragmentId) : { ok: false, error: '缺少附件引用' }
-          } else if (req.op === 'chat.botArtifact') {
-            const q = req as { name?: string; botId?: string; conversationId?:string; artifactId?: string }
-            resp = chatHub.botArtifact(q.botId ?? q.name ?? '', srcPhone, q.artifactId ?? '', q.conversationId)
-          } else if (req.op === 'chat.botPolicy') {
-            const q = req as { name?: string; permissions?: BotPermissions }
-            resp = await chatHub.botPolicy(q.name ?? '', srcPhone, q.permissions)
-          } else if (req.op === 'chat.botDirectory') {
-            const q = req as { name?: string; expectedRevision?: number; directory?: unknown }
-            resp = await chatHub.botDirectory(q.name ?? '', srcPhone, q.expectedRevision ?? -1, q.directory)
-          } else if (req.op === 'chat.botRetire') {
-            const q = req as { name?: string; purge?: boolean }
-            resp = await chatHub.botRetire(q.name ?? '', srcPhone, q.purge === true)
-          } else if (req.op === 'chat.botApprove') {
-            const q = req as { name?: string; approvalId?: string; allow?: boolean }
-            resp = await chatHub.botApprove(q.name ?? '', srcPhone, q.approvalId ?? '', q.allow === true)
-          } else if (req.op === 'chat.botComputers') {
-            const q = req as { name?: string; botId?: string }
-            resp = chatHub.botComputers(q.botId ?? q.name ?? '', srcPhone)
-          } else if (req.op === 'chat.botComputerAdd') {
-            const q = req as { name?: string; botId?: string; computer?: unknown }
-            resp = await chatHub.botComputerAdd(q.botId ?? q.name ?? '', srcPhone, q.computer)
-          } else if(req.op==='chat.machineIdentity') {
-            resp=chatHub.machineIdentity(srcPhone)
-          } else if(req.op==='chat.botCollaborationContext') {
-            const q=req as {botId?:string;name?:string;proposalId?:string;expectedRevision?:number}
-            resp=chatHub.botCollaborationContext(q.botId??q.name??'',srcPhone,q.proposalId??'',q.expectedRevision)
-          } else if(req.op==='chat.botCollaborationRegister') {
-            const q=req as unknown as {botId?:string;name?:string;ticket?:unknown;approval?:import('./bot-runtime/remote-approval').RemoteApproval}
-            resp=q.approval?await chatHub.botCollaborationRegister(q.botId??q.name??'',srcPhone,q.ticket,q.approval):{ok:false,error:'缺少根宿主真实批准挑战'}
-          } else if (req.op === 'chat.botCollaborationControl') {
-            const q = req as unknown as { name?: string; botId?: string; requestId?: string; expectedRevision?: number; action?: 'approve' | 'reject' | 'revoke'; control?: { requestId: string; expectedRevision: number; action: 'approve' | 'reject' | 'revoke' }; ticket?: unknown;conversationId?:string }
-            resp = await chatHub.botCollaborationControl(q.botId ?? q.name ?? '', srcPhone, q.control ?? { requestId: q.requestId ?? '', expectedRevision: q.expectedRevision ?? -1, action: q.action! }, q.ticket,q.conversationId)
-          } else if (req.op === 'chat.botSharingControl') {
-            const q = req as unknown as { name?: string; botId?: string; conversationId?: string; id?: string; expectedRevision?: number; action?: 'approve' | 'reject' | 'revoke'; control?: { id: string; expectedRevision: number; action: 'approve' | 'reject' | 'revoke' } }
-            resp = await chatHub.botSharingControl(q.botId ?? q.name ?? '', srcPhone, q.control ?? { id: q.id ?? '', expectedRevision: q.expectedRevision ?? -1, action: q.action! }, q.conversationId)
-          } else if (req.op === 'chat.botComputerRemove') {
-            const q = req as { name?: string; botId?: string; computerId?: unknown }
-            resp = await chatHub.botComputerRemove(q.botId ?? q.name ?? '', srcPhone, q.computerId)
-          } else if (req.op === 'chat.hireStatus') {
-            // 雇佣账本一览(手机雇佣页展示额度/用量)
-            resp = chatHub.hireStatus()
-          } else if (req.op === 'chat.hireClose') {
-            // 关灯:删 ce 侧账本(房间解散走手机 group-dissolve 既有通道)
-            const q = req as { groupId?: string }
-            resp = chatHub.hireClose({ groupId: q.groupId ?? '' })
           } else if (req.op === 'httpProxy') {
             // 本地 API 转发(套壳 APP 场景:手机经隧道调被控机本地 HTTP 服务,与 Jupyter 无关)。
             // 上游白名单用启动时 cfg.apiUpstreams(~/.ce/config.json;改配置须重启 ce 生效)。
@@ -1684,7 +1634,8 @@ async function main(): Promise<void> {
             // 有 15s 超时 + 大 buffer 内存语义(会重蹈 readFile OOM)。见 uploads.ts / spec.md §5。
             resp = await uploads.handleRpc(req)
           } else {
-            resp = await handleRpc(hostBackend, req)
+            const domainResp = await dispatchDomainRpc(req, { srcPhone })
+            resp = domainResp ?? (await handleRpc(hostBackend, req))
           }
           // RPCResp 按发起方 phoneId 定向加密(谁问的回谁;srcPhone 来自 frame.sourcePhoneId,
           // 上方 !knownKey||!srcPhone 守卫保证非空)
@@ -1821,6 +1772,8 @@ if (process.argv.includes('--pty-host')) {
     console.error('[ce bot] 工具桥接启动失败')
     process.exit(1)
   })
+} else if (process.argv[2] === 'msg') {
+  runMessageCli(process.argv.slice(3)).catch(error => { console.error('[ce msg]', (error as Error).message); process.exit(1) })
 } else if (process.argv[2] === 'chat') {
   runChatCli(process.argv.slice(3)).catch((e) => {
     console.error('[ce chat]', (e as Error).message)

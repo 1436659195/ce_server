@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BotRuntimeService, type RuntimeClientOptions } from '../src/cli/bot-runtime/service'
 import { BotRuntimeStore } from '../src/cli/bot-runtime/store'
-import type { RuntimeBot, RuntimeTask } from '../src/cli/bot-runtime/types'
+import type { RuntimeBot, RuntimeInbox, RuntimeTask } from '../src/cli/bot-runtime/types'
 import type { CodexTurn } from '../src/cli/bot-runtime/codex'
 import { routerCall } from './helpers/router-decision'
 import { silentMemoryClient } from './helpers/model-client'
@@ -57,7 +57,7 @@ function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boo
   const enqueue = (caseId?: string) => enqueueFor(bot,caseId)
   const addBot = (id: string, child = false) => { const directory=child?join(dir,id):dir;mkdirSync(directory,{recursive:true});const other={...bot,botId:id,groupId:`g-${id}`,directory,sourceCwd:directory};bots.set(id,other);store.saveSettings({botId:id,mode:'router-worker',revision:1,profile:'',model:''});return ()=>enqueueFor(other) }
   const pump = () => (service as any).pump('b') as Promise<void>
-  const finish = async (task: RuntimeTask) => { const w = workers.get(task.id)!; await w.call({ threadId: w.thread, turnId: '', callId: 'finish', tool: 'work_finish', arguments: { revision: task.revision, text: 'done', artifactIds: [], checks: ['verified'] } }); w.done({ id: '', status: 'completed' }) }
+  const finish = async (task: RuntimeTask) => { const w = workers.get(task.id)!; await w.call({ threadId: w.thread, turnId: '', callId: 'finish', tool: 'work_finish', arguments: { noLessonReason: '本次仅验证任务结果，没有新增可复用方法。', revision: task.revision, text: 'done', artifactIds: [], checks: ['verified'] } }); w.done({ id: '', status: 'completed' }) }
   cleanups.push(async () => { closeGate.release(); for (const w of workers.values()) { w.closeGate?.release(); w.done({id:'cleanup',status:'interrupted'}) }; options.closeFailure = false; await service.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
   return { store, service, workers, enqueue, pump, finish, deliveries, bot, addBot, payloads, routerPayloads, sent, setCloseFailure: (value:boolean)=>{options.closeFailure=value} }
 }
@@ -320,17 +320,43 @@ test('full-capacity Router appends to an already queued task instead of creating
 
 test('DM and two group conversations overlap in the same three slots and refill automatically',async()=>{
  const f=fixture()
+ const observed=new Map<string,RuntimeInbox>()
+ f.service.configureGroupChat({verifyGroupObservation:(botId,input)=>{
+  const source=input.sourceMessageRef&&observed.get(input.sourceMessageRef)
+  return !!source&&botId===source.botId&&input.botId===source.botId&&input.id===source.id&&input.groupId===source.groupId&&input.memberId===source.memberId&&input.senderId===source.senderId&&input.author===source.author&&input.conversationEpoch===source.conversationEpoch&&input.createdAt===source.createdAt&&input.text===source.text
+ },publishActivity:async()=>{}})
  for(const id of ['group-one','group-two'])f.service.registerConversation('b',{id,botId:'b',ownerPhoneId:'owner',kind:'group',name:id,epoch:1,revision:1,active:true,fromSeq:0,roles:[],recipientIds:['owner-member']})
  const tasks=['g','group-one','group-two','g'].map((id,i)=>{
-  const source=f.store.receive({botId:'b',groupId:id,seq:i+1,senderId:'owner',memberId:'owner-member',text:'work',createdAt:Date.now(),conversationEpoch:1,executionBotId:'b'})
+  const source=f.store.receive({botId:'b',groupId:id,seq:i+1,senderId:'owner',memberId:'owner-member',author:'human',text:'work',createdAt:Date.now(),conversationEpoch:1,sourceMessageRef:`slots:${id}:${i+1}`})
+  observed.set(source.sourceMessageRef!,structuredClone(source))
   f.store.conversations.source({id:source.id,botId:'b',version:1,valid:true,audiences:['owner',...(id==='g'?[]:[`${id}@1`])],dependencies:[],...(id==='g'?{}:{conversationId:id,epoch:1})})
   return f.store.acceptWork({inputId:source.id,newCase:{title:`case-${i}`,object:'test',goal:'test'},goal:'test',replies:[],acceptance:[],mandate:{mode:'execute',ownerPhoneId:'owner',directory:f.bot.directory,policyRevision:1,allowedOps:['read'],exclusions:[],executionMode:'full-access'}})
  })
- await f.pump();await until(()=>f.workers.size===3)
+ await f.pump()
+ expect(tasks.slice(0,3).map(task=>f.store.task(task.id)?.state)).toEqual(['running','running','running'])
+ expect(f.store.task(tasks[3]!.id)?.state).toBe('queued')
+ await until(()=>f.workers.size===3)
  expect(new Set(f.store.runs('b').filter(run=>run.state!=='exited').map(run=>run.conversationId))).toEqual(new Set(['g','group-one','group-two']))
  expect(f.store.task(tasks[3]!.id)?.state).toBe('queued')
  await f.finish(tasks[0]!);await until(()=>f.workers.has(tasks[3]!.id))
  expect(f.store.runs('b').filter(run=>run.state!=='exited')).toHaveLength(3)
+})
+
+for(const missing of ['verifier','source-ref'] as const)test(`group work without ${missing} is rejected before reserving a Worker slot`,async()=>{
+ const f=fixture();let verificationCalls=0
+ f.service.registerConversation('b',{id:'group-one',botId:'b',ownerPhoneId:'owner',kind:'group',name:'group-one',epoch:1,revision:1,active:true,fromSeq:0,roles:[],recipientIds:['owner-member']})
+ if(missing!=='verifier')f.service.configureGroupChat({verifyGroupObservation:(botId,input)=>{
+  verificationCalls++
+  return botId==='b'&&input.botId==='b'&&input.groupId==='group-one'&&input.memberId==='owner-member'&&input.senderId==='owner'&&input.author==='human'&&input.conversationEpoch===1&&input.sourceMessageRef==='slots:group-one:1'
+ },publishActivity:async()=>{}})
+ const source=f.store.receive({botId:'b',groupId:'group-one',seq:1,senderId:'owner',memberId:'owner-member',author:'human',text:'work',createdAt:Date.now(),conversationEpoch:1,...(missing==='source-ref'?{}:{sourceMessageRef:'slots:group-one:1'})})
+ f.store.conversations.source({id:source.id,botId:'b',version:1,valid:true,audiences:['owner','group-one@1'],dependencies:[],conversationId:'group-one',epoch:1})
+ const task=f.store.acceptWork({inputId:source.id,newCase:{title:'unverified',object:'test',goal:'test'},goal:'test',replies:[],acceptance:[],mandate:{mode:'execute',ownerPhoneId:'owner',directory:f.bot.directory,policyRevision:1,allowedOps:['read'],exclusions:[],executionMode:'full-access'}})
+ await f.pump()
+ expect(f.store.task(task.id)).toMatchObject({state:'stopped',error:'会话来源或成员版本已改变，未启动旧任务'})
+ expect(f.workers.size).toBe(0);expect(f.store.runs('b')).toHaveLength(0)
+ expect((f.service as any).workerScheduling('b')).toMatchObject({occupied:0,available:3})
+ expect(verificationCalls).toBe(0)
 })
 
 test('another Bot\'s unconfirmed execution in a subdirectory no longer freezes this Bot',async()=>{

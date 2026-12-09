@@ -260,6 +260,54 @@ export class MemoryLibrary {
       }
     })()
   }
+  /** Owner explicitly adds a long-term rule from the Dossier UI. */
+  addByOwner(a: MemoryAudience, prompt: string, note?: string, now = Date.now()): RuntimeMemory {
+    if (this.isPurged(a.botId)) throw new Error('数字人已永久注销，不能写入记忆')
+    const clean = typeof prompt === 'string' ? prompt.trim() : ''
+    if (!clean || clean.length > 500) throw new Error('长期规矩需为 1 至 500 字符')
+    return this.db.transaction(() => {
+      const id = `memory_${randomUUID()}`
+      const m: RuntimeMemory = {
+        id,
+        botId: a.botId,
+        channel: a.channel,
+        senderId: a.senderId,
+        format: 2,
+        version: 1,
+        topic: 'owner_rule',
+        kind: 'preference',
+        core: false,
+        tier: 'long',
+        prompt: clean,
+        scope: {},
+        startsAt: now,
+        source: { inboxId: `owner_manual:${id}`, quote: clean, context: '主人档案页手动添加', sentAt: now },
+        status: 'active',
+        triggers: { count: 0 },
+        recalls: 0,
+        uses: 0,
+        createdAt: now,
+        updatedAt: now,
+      }
+      this.persist(m, 'create', 'owner', now, undefined, note ?? '主人手动添加长期规矩')
+      return m
+    })()
+  }
+  /** Owner confirms a 30-day review-flagged memory is still valid. */
+  confirmReviewByOwner(a: MemoryAudience, id: string, note?: string, now = Date.now()): void {
+    this.db.transaction(() => {
+      const old = this.require(a, id)
+      if (!this.alive(old, now)) throw new Error('该记忆已失效，无法确认复核')
+      this.persist(
+        { ...old, needsReview: false, lastReviewedAt: now, nextReviewAt: now + 30 * REVIEW_DAY },
+        'review',
+        'owner',
+        now,
+        old,
+        note ?? '主人复核确认继续生效',
+      )
+    })()
+  }
   history(a: MemoryAudience, id: string): RuntimeMemory[] {
     const current = this.require(a, id); const versions = new Map<number, RuntimeMemory>()
     for (const row of this.rows<RuntimeMemoryLog>("SELECT body FROM memory_log WHERE bot_id=? AND json_extract(body,'$.memoryId')=? ORDER BY rowid", a.botId, id)) {

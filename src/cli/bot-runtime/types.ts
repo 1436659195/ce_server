@@ -4,29 +4,37 @@ import type { BotOperation, BotPermissions } from '../bot-permissions'
 /** 聊天中仅传引用；路径和操作者身份由本机账本保存。 */
 export interface RuntimeAttachment {
   id: string; kind: 'upload' | 'artifact'; botId: string; name: string; mime: string; size: number; hash: string
+  mirrors?: Array<{ botId: string; id: string }>
 }
 export interface RuntimeUpload {
   id: string; botId: string; groupId: string; ownerPhoneId: string; requestId: string
   name: string; mime: string; size: number; hash?: string; path: string; offset: number
-  state: 'uploading' | 'ready' | 'cancelled'; createdAt: number; claimed?: boolean
+  state: 'uploading' | 'ready' | 'cancelled'; createdAt: number; claimed?: boolean; sharedBlob?: boolean
 }
 export type RuntimeUploadRequest =
-  | { action: 'begin'; requestId: string; name: string; mime: string; size: number }
+  | { action: 'begin'; requestId: string; name: string; mime: string; size: number; hash?: string; groupId?: string }
+  | { action: 'inline'; requestId: string; name: string; mime: string; size: number; hash: string; data: string; groupId?: string }
   | { action: 'chunk'; uploadId: string; offset: number; data: string }
   | { action: 'finish'; uploadId: string; hash: string }
   | { action: 'cancel'; uploadId: string }
 
 export interface RuntimeSettings {
+  assistantDetached?: boolean
   botId: string
-  mode: 'legacy' | 'router-worker'
+  mode: 'disabled' | 'router-worker'
   revision: number
   profile: string
   model: string
+  avatarId?: string
+  scope?: string
+  exclusions?: string
   error?: string
   /** 有主人消息的前台轮次累计数；不决定记忆有效期。 */
   rounds?: number
 }
-export type RuntimeSettingsPatch = Partial<Pick<RuntimeSettings, 'mode' | 'profile' | 'model'>> & { proactive?: ContactPatch }
+export type RuntimeSettingsPatch = Partial<
+  Pick<RuntimeSettings, 'mode' | 'profile' | 'model' | 'avatarId' | 'scope' | 'exclusions'>
+> & { proactive?: ContactPatch }
 /** Reusable content is separate from the delivery report and belongs to one Bot. */
 export interface ExperienceScope { project?: string; service?: string; os?: string; versionRange?: string | null; version?: string }
 export interface ExperienceRef { experienceId: string; version: number }
@@ -44,7 +52,7 @@ export interface ExperienceUsageReport extends ExperienceRef {
 export interface ExperienceStats { displays: number; reads: number; adopted: number; succeeded: number; legacyExposures: number }
 export interface ExperienceMaterial { artifactId: string; hash: string; revision: number; name: string; mime: string }
 export interface RuntimeExperience {
-  id: string; botId: string; state: 'active' | 'needs_review' | 'retired'
+  id: string; botId: string; state: 'active' | 'needs_review' | 'disabled' | 'retired'
   object: string; goal: string; approach: string; detail: string; checks: string[]; verified: boolean
   sourceTaskId: string; sourceCaseId: string
   /** Compatibility alias for actual adoption only; historical impressions live in stats.legacyExposures. */
@@ -93,7 +101,56 @@ export interface RuntimeMemoryLog {
 }
 export interface MemoryJob { state: 'queued' | 'running' | 'done' | 'failed'; scheduledAt: number; finishedAt?: number; error?: string }
 /** 主人对一条记忆或经验的管理动作；只有 owner 能用。 */
-export interface RuntimeMemoryControl { requestId: string; action: 'suppress' | 'unsuppress' | 'revoke' | 'purge'; id: string; note?: string; target?: 'memory' | 'experience' }
+export interface RuntimeMemoryControl {
+  requestId: string
+  action: 'suppress' | 'unsuppress' | 'revoke' | 'purge' | 'add' | 'confirm_review' | 'enable' | 'disable'
+  id?: string
+  text?: string
+  note?: string
+  target?: 'memory' | 'experience'
+}
+
+export interface RuntimeAutomationItem {
+  id: string
+  kind: 'cron' | 'metric'
+  name: string
+  payload: string
+  schedule: import('./automation/schedule').AutomationSchedule
+  condition?: import('./automation/conditions').MetricCondition
+  status: 'enabled' | 'paused' | 'completed'
+  revision: number
+  checks: number
+  successes: number
+  failures: number
+  nextCheckAt?: number
+  lastRunAt?: number
+  error?: string
+  createdAt: number
+  updatedAt: number
+}
+
+export type RuntimeAutomationControl =
+  | {
+      requestId: string
+      action: 'create'
+      name: string
+      payload: string
+      schedule: import('./automation/schedule').AutomationSchedule
+      condition?: import('./automation/conditions').MetricCondition
+    }
+  | {
+      requestId: string
+      action: 'toggle'
+      id: string
+      expectedRevision: number
+      enabled: boolean
+    }
+  | {
+      requestId: string
+      action: 'delete'
+      id: string
+      expectedRevision: number
+    }
 /** 身份、目录与权限均由 ChatHub 生成，不接受模型或手机声称的 owner。 */
 export interface RuntimeBot {
   botId: string
@@ -140,7 +197,15 @@ export interface RuntimeRemoteOp {
   createdAt: number
   finishedAt?: number
 }
+/** Resolved from authenticated IM addressing, never from delivery routes or model text. */
+export interface RuntimeGroupAddressing {
+  botIds: string[]
+  all: boolean
+  quote?: { messageRef: string; authorBotId: string; taskId?: string; questionId?: string }
+}
 export interface RuntimeInbox {
+  /** Authoritative IM event reference when seq is only a local Runtime compatibility alias. */
+  sourceMessageRef?:string
   /** Peer messages are Bot facts, never fabricated owner instructions. */
   author?: 'human' | 'bot'; peerRequestId?: string; rootSourceId?: string; sourceSeq?: number
   id: string; botId: string; groupId: string; seq: number; senderId: string; memberId: string
@@ -148,6 +213,7 @@ export interface RuntimeInbox {
   /** 本机持久化接收时间，收消息等待不信任客户端时钟。 */
   receivedAt?: number
   conversationEpoch?: number; mentioned?: boolean; executionBotId?:string
+  groupAddressing?: RuntimeGroupAddressing
   relevance?: { decision: 'relevant' | 'irrelevant' | 'uncertain'; checkedAt: number }
   targetTaskId?: string; questionId?: string
   attachments?: RuntimeAttachment[]
@@ -171,8 +237,38 @@ export interface RuntimeMandate {
   directoryIsolation?: 'soft'
   safetyInstructions?: string
 }
+export interface RuntimeTokenUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedTokens?: number
+  totalTokens: number
+  contextUsedPct: number
+  estCostUsd?: number
+  model: string
+  elapsedSec: number
+}
+export interface RuntimeTaskStep {
+  id: string
+  time: string
+  kind: 'plan' | 'tool' | 'command' | 'check' | 'wait' | 'done' | 'error'
+  text: string
+  detail?: string
+}
+export interface RuntimeUsageSummary {
+  monthlyTokens: {
+    used: number
+    inputTokens: number
+    outputTokens: number
+    cachedTokens: number
+    tasksCompleted: number
+    estCostUsd: number
+  }
+}
 export type RuntimeTaskState = 'queued' | 'running' | 'waiting_user' | 'completed' | 'stopping' | 'stopped' | 'recovering' | 'failed'
 export interface RuntimeTask {
+  /** The immutable real human message which explicitly addressed this Bot for the original work. */
+  /** Host-issued group assignment, never supplied by the model. */
+  groupWork?: import('../../shared/group-collaboration').GroupWorkBinding
   publicSummary?:string
   publicResult?:{text:string;artifactIds:string[];sourceIds:string[];revision:number}
   peerWait?: { requestId: string; runId: string }
@@ -180,6 +276,8 @@ export interface RuntimeTask {
   /** A scheduled task references its actual source message and a separately persisted trigger. */
   automationOccurrenceId?: string
   id: string; botId: string; caseId: string; originInputId: string; groupId: string; requesterMemberId: string
+  /** 简短任务标题（前端列表/进度条展示）；缺省时前端回退 goal 摘要。 */
+  title?: string
   goal: string; acceptance: string[]; mandate: RuntimeMandate; state: RuntimeTaskState; revision: number
   summary: string; createdAt: number; updatedAt: number; queuedAt?: number; latestRunId?: string; error?: string
   executionGuidance?: string
@@ -208,6 +306,11 @@ export interface RuntimeTask {
   delivery?: 'chat' | 'files'
   /** 「继续」来的时候任务还在停止过程中：记下意图，真正停下后由宿主自动恢复。 */
   resumeIntent?: { requestId: string; actor: string; requestedAt: number; expiresAt: number; expired?: true; inputIds?: string[] }
+  /** 实时执行进度估算 (0-100)、当前步骤说明、Token 遥测与结构化步骤时间线。 */
+  pct?: number
+  currentStep?: string
+  tokens?: RuntimeTokenUsage
+  steps?: RuntimeTaskStep[]
 }
 export interface RuntimeTaskInput {
   author?: 'human' | 'bot'; peerRequestId?: string; rootSourceId?: string; sourceSeq?: number
@@ -242,11 +345,15 @@ export interface RuntimeOperation {
   reconciliation?: { actor: string; at: number; note: string; confirmedStopped: true }
 }
 export interface RuntimeReply {
+  /** Host-created public synthesis; never accepted from model or application JSON. */
+  groupSummary?: {cardId:string;goalEpoch:number;membershipEpoch:number;resultDigest:string;attachments:RuntimeAttachment[]}
   /** Exact host-approved fragment delivery; never accepted from model output. */
   sharingFragmentId?: string
   conversationEpoch?:number
   sourceRefs?:Array<{id:string;version:number}>
   lesson?: Omit<ExperienceSaveCommand, 'requestId'>
+  /** Final Worker assessment alternative to a lesson; absent on historical results. */
+  noLessonReason?: string
   experienceUsage?: ExperienceUsageReport[]
   automationOccurrenceId?: string
   id: string; key: string; botId: string; groupId: string; inputId?: string; taskId?: string; runId?: string
@@ -255,6 +362,8 @@ export interface RuntimeReply {
   taskRevision?: number; questionId?: string
   /** 发送已开始但没有成功回执时，保留同一 ID 重试，不假定从未发出。 */
   attemptedAt?: number; sentAt?: number; sentOrder?: number
+  /** A Runtime-only tool send needs a live authorized turn before entering the IM outbox. */
+  messagingTurnRequired?: true
   cancelReason?: string; supersededBy?: string
   /** 一次模型回复的气泡分组，发送间隔从上一泡实际送达起算。 */
   replyGroupId?: string; bubbleIndex?: number
@@ -279,19 +388,25 @@ export interface RuntimeArtifact {
   name?: string
 }
 export interface RuntimeView {
+  assistantDetached?: boolean
+  /** Owner-only initialization state and original guidance, independent of model readiness. */
+  onboarding?: Pick<import('../bot-onboarding').DigitalPersonState, 'status' | 'error' | 'guidance' | 'identity'>
   sharings?:Array<Pick<import('./sharing').SharingProposal,'id'|'revision'|'state'|'sourceId'|'sourceVersion'|'targetId'|'targetEpoch'|'text'|'attachments'|'recipientIds'|'fragmentId'>>
   conversationId?: string
   collaborations?: Array<{id:string;revision:number;state:'pending'|'approved'|'rejected'|'revoked'|'expired';initiator:{botId:string;name:string};helper:{botId:string;name:string};beneficiary:{botId:string;name:string};taskId:string;goal:string;machineId:string;directory:string;operations:Array<'read'|'create'|'edit'|'delete'|'execute'>;expiresAt:number;error?:string}>
   roles?: import('./conversations').ConversationRole[]
-  protocol: 1; settings: RuntimeSettings; capabilities: { groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1 }
+  protocol: 1; settings: RuntimeSettings; capabilities: { groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
   proactive?: ContactView
+  automations?: RuntimeAutomationItem[]
   cases: RuntimeCase[]; tasks: RuntimeTask[]; inputs: RuntimeTaskInput[]; artifacts: Array<Omit<RuntimeArtifact, 'path'>>
   operations: Array<{ id: string; taskId: string; tool: string; state: RuntimeOperation['state']; summary: string; error?: string; canReconcile: boolean }>
   recoveries: Array<{ taskId: string; runIds: string[]; canReconcile: boolean }>
   failedInputs: Array<{ id: string; text: string; error?: string; createdAt: number }>
-  memory: { active: RuntimeMemory[]; review: RuntimeMemory[]; failedJobs: Array<{ id: string; text: string; error?: string }>; log: RuntimeMemoryLog[] }
+  memory: { active: RuntimeMemory[]; suppressed?: RuntimeMemory[]; review: RuntimeMemory[]; failedJobs: Array<{ id: string; text: string; error?: string }>; log: RuntimeMemoryLog[] }
   experiences: RuntimeExperience[]
   updatedAt: number
+  /** 助手月度 Token 消耗与完成任务汇总。 */
+  usageSummary?: RuntimeUsageSummary
   /** 最近的远程命令审计(其他电脑连接)。 */
   remoteOps?: RuntimeRemoteOp[]
 }

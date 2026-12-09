@@ -3,6 +3,7 @@ import type { AutomationSchedule } from './schedule'
 import type { MetricCondition, MetricState } from './conditions'
 
 export interface AutomationSource {
+  origin?: 'chat' | 'owner_control'
   botId: string; groupId: string; ownerId: string; memberId: string
   inputIds: string[]; text: string; createdAt: number; mandate: RuntimeMandate
   caseId?: string; taskId?: string; parentJobId?: string; depth: number

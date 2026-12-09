@@ -55,7 +55,7 @@ async function startTask(f: ReturnType<typeof fixture>, refs: Array<{ experience
   return f.workers[0]
 }
 async function finishTask(f: ReturnType<typeof fixture>, extra: Record<string, unknown> = {}) {
-  await f.workers[0].call('work_finish', { revision: 1, text: '任务已完成。', artifactIds: [], checks: ['连接状态已核实'], ...extra })
+  await f.workers[0].call('work_finish', { revision: 1, text: '任务已完成。', artifactIds: [], checks: ['连接状态已核实'], ...('lesson' in extra ? {} : { noLessonReason: '本次仅按既有步骤核对，没有新增可复用方法。' }), ...extra })
   await until(() => f.routers.length === 2)
 }
 async function acceptResult(f: ReturnType<typeof fixture>, extra: Record<string, unknown> = {}) {
@@ -63,9 +63,70 @@ async function acceptResult(f: ReturnType<typeof fixture>, extra: Record<string,
   f.routers[1].finish(); f.workers[0].finish(); return result
 }
 
-test('普通交付报告不再自动写成经验', async () => {
-  const f = fixture(); await startTask(f); await finishTask(f); await acceptResult(f)
+test('无新增经验的理由持久化并传给 Router，普通报告不自动写成经验', async () => {
+  const f = fixture(); await startTask(f)
+  const reason = '本次仅按既有步骤核对，没有新增可复用方法。'
+  await finishTask(f, { noLessonReason: `  ${reason}  ` })
+  expect(f.routers[1].context.workerMessage.noLessonReason).toBe(reason)
+  const reopened = new BotRuntimeStore(join(f.dir, 'runtime.sqlite'))
+  try {
+    expect(reopened.replies('b').find(r => r.author === 'worker' && r.purpose === 'result')?.noLessonReason).toBe(reason)
+  } finally { reopened.close() }
+  await acceptResult(f)
   expect(f.store.experiences('b')).toHaveLength(0)
+})
+
+test('最终交付不能省略经验判断，拒绝时不完成工单也不记录经验采用', async () => {
+  const f = fixture(); const saved = f.seed(); const ref = { experienceId: saved.id, version: 1 }
+  const worker = await startTask(f, [ref])
+  await expect(worker.call('work_finish', { revision: 1, text: '完成', artifactIds: [], checks: ['连接核对'], experienceUsage: [{ ...ref, status: 'applied', appliedSteps: ['动态读取端口'], result: '连接正常' }] })).rejects.toThrow(/经验判断|noLessonReason/)
+  expect(f.store.tasks('b')[0].state).toBe('running')
+  expect(f.store.experienceLibrary.usage('b', saved.id)).toHaveLength(0)
+  expect(f.store.replies('b').filter(r => r.author === 'worker' && r.purpose === 'result')).toHaveLength(0)
+})
+
+test('无新增经验理由必须是简短非空文字', async () => {
+  const f = fixture(); const worker = await startTask(f)
+  for (const noLessonReason of ['', '   ', '字'.repeat(301), null, 42]) {
+    await expect(worker.call('work_finish', { revision: 1, text: '完成', artifactIds: [], checks: ['核对'], noLessonReason })).rejects.toThrow(/经验判断|noLessonReason/)
+    expect(f.store.tasks('b')[0].state).toBe('running')
+  }
+  await finishTask(f, { noLessonReason: '字'.repeat(300) }); await acceptResult(f)
+  expect(f.store.experiences('b')).toHaveLength(0)
+})
+
+test('交付不能同时声称无新增经验并提交经验草稿', async () => {
+  const f = fixture(); const worker = await startTask(f)
+  await expect(worker.call('work_finish', { revision: 1, text: '完成', artifactIds: [], checks: ['核对'], lesson: draft(), noLessonReason: '没有新经验' })).rejects.toThrow(/经验判断|只能|二选一/)
+  expect(f.store.tasks('b')[0].state).toBe('running')
+  expect(f.store.experiences('b')).toHaveLength(0)
+  expect(f.store.replies('b').filter(r => r.author === 'worker' && r.purpose === 'result')).toHaveLength(0)
+})
+
+test('Router 发现经验漏项时通过原工单返工补草稿，验收后才保存', async () => {
+  const f = fixture(); await startTask(f)
+  await finishTask(f, { noLessonReason: '只是完成了维护检查。' })
+  const original = f.store.tasks('b')[0]
+  await f.routers[1].call('router_decide', routerCall({ action: 'revise', taskId: original.id, feedback: '本次已验证动态获取端口的方法，请补充适用条件、步骤与检查依据作为经验草稿，不重复执行维护。', replies: [] }))
+  f.routers[1].finish(); f.workers[0].finish()
+  await until(() => f.workers.length === 2)
+  expect(f.store.tasks('b')).toHaveLength(1)
+  expect(f.store.tasks('b')[0]).toMatchObject({ id: original.id, caseId: original.caseId, revision: 2, mandate: original.mandate })
+  expect(f.store.experiences('b')).toHaveLength(0)
+  const worker = f.workers[1]
+  const correction = worker.context.pendingInputs.find((i: any) => i.kind === 'correction')
+  expect(correction.text).toContain('不重复执行维护')
+  await worker.call('work_consume_input', { inputId: correction.id })
+  await worker.call('work_report', { summary: '已依据原任务的验证结果补充经验', resolutions: [{ inputId: correction.id, resolution: '已补充适用条件、步骤和依据' }] })
+  await worker.call('work_finish', { revision: 2, text: '检查完成，已补充可复用方法草稿。', artifactIds: [], checks: ['端口及连接状态已在原任务核实'], lesson: draft() })
+  await until(() => f.routers.length === 3)
+  expect(f.routers[2].context.workerMessage.lesson.content.title).toBe(content.title)
+  expect(f.routers[2].context.workerMessage.noLessonReason).toBeUndefined()
+  const receipt = await f.routers[2].call('router_decide', routerCall({ action: 'reply', replies: ['检查完成。'], acceptLesson: true }))
+  f.routers[2].finish(); worker.finish()
+  expect(receipt.experienceReceipt).toMatchObject({ version: 1, created: true })
+  expect(f.store.experiences('b')).toHaveLength(1)
+  expect(f.store.tasks('b')[0].review?.state).toBe('approved')
 })
 
 test('Worker 的经验草稿经 Router 明确批准且交付验收后才保存并返回回执', async () => {
@@ -114,7 +175,7 @@ test('选中版本传入 Worker；看过不等于采用；实际采用和验收�
 
 test('Worker 不能声称采用没有被派发的经验，校验失败不完成任务', async () => {
   const f = fixture(); const receipt = f.seed(); const worker = await startTask(f)
-  await expect(worker.call('work_finish', { revision: 1, text: '完成', artifactIds: [], checks: ['已核实'], experienceUsage: [{ experienceId: receipt.id, version: 1, status: 'applied', appliedSteps: ['动态读取端口'], result: '完成' }] })).rejects.toThrow(/经验|选用|派发/)
+  await expect(worker.call('work_finish', { revision: 1, text: '完成', artifactIds: [], checks: ['已核实'], noLessonReason: '仅核对已有方法，没有新增。', experienceUsage: [{ experienceId: receipt.id, version: 1, status: 'applied', appliedSteps: ['动态读取端口'], result: '完成' }] })).rejects.toThrow(/经验|选用|派发/)
   expect(f.store.tasks('b')[0].state).toBe('running')
 })
 
@@ -122,7 +183,7 @@ for (const statuses of [['applied', 'failed'], ['failed', 'applied']]) test(`同
   const f = fixture(); const saved = f.seed(); const ref = { experienceId: saved.id, version: 1 }
   const worker = await startTask(f, [ref])
   const report = { ...ref, status: 'failed', appliedSteps: ['执行旧步骤'], result: '旧步骤失效' }
-  await expect(worker.call('work_finish', { revision: 1, text: '完成', artifactIds: [], checks: ['检查完成'],
+  await expect(worker.call('work_finish', { revision: 1, text: '完成', artifactIds: [], checks: ['检查完成'], noLessonReason: '仅复用既有方法，没有新增。',
     experienceUsage: statuses.map(status => ({ ...report, status })) })).rejects.toThrow(/经验|重复/)
   expect(f.store.tasks('b')[0].state).toBe('running')
   expect(f.store.experienceLibrary.get('b', saved.id)).toMatchObject({ version: 1, state: 'active', stats: { adopted: 0, succeeded: 0 } })
@@ -277,7 +338,7 @@ test('返工不发布旧草稿，新增经验版本跟随同一任务的修正�
   expect(f.store.inputs(taskId).find(i => i.kind === 'correction')?.experienceRefs).toEqual(refs)
   expect(f.workers[1].context.task.experienceRefs).toContainEqual(refs[0])
   const before = f.store.replies('b').filter(r => r.purpose === 'result').length
-  await expect(f.workers[1].call('work_finish', { revision: 1, text: '旧版完成', artifactIds: [], checks: ['已核对'], experienceUsage: [{ ...refs[0], status: 'applied', appliedSteps: ['核对新进程与连接'], result: '连接正常' }] })).rejects.toThrow(/版本|新输入/)
+  await expect(f.workers[1].call('work_finish', { revision: 1, text: '旧版完成', artifactIds: [], checks: ['已核对'], noLessonReason: '仅核对既有方法，没有新增。', experienceUsage: [{ ...refs[0], status: 'applied', appliedSteps: ['核对新进程与连接'], result: '连接正常' }] })).rejects.toThrow(/版本|新输入/)
   expect(f.store.experienceLibrary.usage('b', added.id)).toHaveLength(0)
   expect(f.store.replies('b').filter(r => r.purpose === 'result')).toHaveLength(before)
 })
@@ -295,4 +356,44 @@ test('Router 明确更新和停用经验都保留版本，未披露的新版本�
   expect(history.versions.map((v: any) => [v.version, v.state])).toEqual([[1, 'active'], [2, 'active'], [3, 'retired']])
   expect(f.store.experienceLibrary.get('b', saved.id, 1)?.steps).toEqual(content.steps)
   await turn.call('router_decide', routerCall({ action: 'reply', replies: ['已更新并停用。'] })); turn.finish()
+})
+
+test('同卷宗已有活跃经验时，后续工单提交 lesson 草稿会向 Router 展示 caseExperiences 供防碎片把关', async () => {
+  const f = fixture()
+  await startTask(f)
+  const caseId = f.store.tasks('b')[0].caseId
+  await finishTask(f, { lesson: draft() })
+  const first = await acceptResult(f, { acceptLesson: true })
+  expect(first.experienceReceipt?.id).toBeTruthy()
+  expect(f.store.experienceLibrary.listByCase('b', caseId)).toEqual([
+    { id: first.experienceReceipt.id, version: 1, title: content.title },
+  ])
+
+  f.send('同一功能的第二次微调'); await until(() => f.routers.length === 3)
+  await f.routers[2].call('router_decide', routerCall({
+    action: 'start',
+    caseId,
+    relation: 'revision',
+    caseReason: '同一功能继续微调',
+    goal: '继续微调同一功能',
+    delivery: 'chat',
+    allowedOps: ['read'],
+    replies: ['我继续调一下。'],
+  }))
+  f.routers[2].finish(); await until(() => f.workers.length === 2)
+  await f.workers[1].call('work_finish', {
+    revision: 1,
+    text: '微调完成。',
+    artifactIds: [],
+    checks: ['已复核微调'],
+    lesson: { ...draft(), content: { ...content, title: '同功能局部微调碎片草稿' } },
+  })
+  f.workers[1].finish(); await until(() => f.routers.length === 4)
+  expect(f.routers[3].context.workerMessage.caseExperiences).toEqual([
+    { id: first.experienceReceipt.id, version: 1, title: content.title },
+  ])
+  const rejected = await f.routers[3].call('router_decide', routerCall({ action: 'reply', replies: ['已微调完成。'], acceptLesson: false }))
+  f.routers[3].finish()
+  expect(rejected.experienceReceipt).toBeUndefined()
+  expect(f.store.experienceLibrary.listByCase('b', caseId)).toHaveLength(1)
 })

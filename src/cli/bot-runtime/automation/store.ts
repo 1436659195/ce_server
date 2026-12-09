@@ -25,7 +25,7 @@ export function validateDefinition(input: Record<string, unknown>, now: number):
   const expiresAt = input.expiresAt == null ? undefined : integer(input.expiresAt, 0, now + 1, 8.64e15)
   return { name: text(input.name, 100), payload: text(input.payload, 2000), schedule, ...(condition ? { condition } : {}),
     ...(expiresAt === undefined ? {} : { expiresAt }), ...(input.maxRuns == null ? {} : { maxRuns: integer(input.maxRuns, 1, 1, 10000) }),
-    timeoutMs: integer(input.timeoutMs, AUTOMATION_LIMITS.runTimeoutMs, 10_000, 30 * 60_000), misfireMs: integer(input.misfireMs, AUTOMATION_LIMITS.misfireMs, 0, 7 * 86_400_000) }
+    timeoutMs: integer(input.timeoutMs, AUTOMATION_LIMITS.runTimeoutMs, 10_000, 60 * 60_000), misfireMs: integer(input.misfireMs, AUTOMATION_LIMITS.misfireMs, 0, 7 * 86_400_000) }
 }
 function nextCheck(d: AutomationDefinition, now: number): number | undefined {
   return d.schedule.kind === 'at' ? Date.parse(d.schedule.at) : computeNextRunAtMs(d.schedule, now)
