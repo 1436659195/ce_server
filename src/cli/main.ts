@@ -19,6 +19,7 @@ import { sharedSecret, seal, open } from '../shared/crypto'
 import { encodeFrame, decodeFrame, FrameType, type Frame } from '../shared/frame'
 import { handleRpc, listTerminalsRetry, toRemoteTerminals, type HostBackend, type RpcRequest, type RpcResponse } from './bridge'
 import { createLocalFileBackend, resolveInRoot } from './local-files'
+import { createHostMetricsSampler } from './host-metrics'
 import { PtyHostClient } from './pty-client'
 import { runPtyHostCli } from './pty-host'
 import { runPreflight, type PreflightItem } from './preflight'
@@ -276,6 +277,7 @@ async function main(): Promise<void> {
 
   // 大文件分段上传会话(root 内直接 node:fs 落盘;见 uploads.ts 头注)
   const uploads = new UploadSessions(root)
+  const hostMetrics = createHostMetricsSampler(root)
 
   let ws: WebSocket | null = null
   // 多手机共连:每台手机一条独立 E2E 通道(phoneId → 派生 sharedKey + 显示名)。
@@ -489,8 +491,10 @@ async function main(): Promise<void> {
     keepPtyOnExit = true
     if (process.env.INVOCATION_ID || process.env.CE_SUPERVISED === '1') restartRequested = true
     else {
-      const args = process.argv.slice(2)
-      if (!args.includes('--daemon')) args.push('--daemon')
+      const isDev = process.argv[1]?.endsWith('.ts') ?? false
+      const extra = process.argv.slice(2)
+      if (!extra.includes('--daemon')) extra.push('--daemon')
+      const args = isDev ? [process.argv[1]!, ...extra] : extra
       spawn(process.execPath, args, { detached: true, stdio: 'ignore', cwd: process.cwd() }).unref()
     }
     setTimeout(() => process.kill(process.pid, 'SIGINT'), 50) // 先回 Response 再退
@@ -1374,6 +1378,12 @@ async function main(): Promise<void> {
                   )
                 },
               )
+            }
+          } else if (req.op === 'host.metrics') {
+            try {
+              resp = { ok: true, data: await hostMetrics.sample() }
+            } catch (error) {
+              resp = { ok: false, error: `宿主机硬件指标采集失败: ${(error as Error).message}` }
             }
           } else if (req.op === 'plugin.preflight') {
             // 插件环境检测(2026-09-24 安装门禁):手机装「服务器级插件」前逐项验证 requirements。
