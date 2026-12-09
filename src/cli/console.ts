@@ -203,7 +203,7 @@ function startDaemon(): void {
   } catch {
     /* 开日志失败 → 退回 ignore */
   }
-  spawn(cmd, args, { detached: true, stdio, cwd: process.cwd() }).unref()
+  spawn(cmd, args, { detached: true, stdio, cwd: process.cwd(), windowsHide: true }).unref()
 }
 
 type KeyAction = 'up' | 'down' | 'enter' | 'esc' | 'refresh' | string

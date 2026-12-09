@@ -1,8 +1,9 @@
 /**
- * 跨平台原生 PTY 驱动抽象。
+ * 跨平台原生 PTY 驱动(Linux / macOS / Windows)。
  *
- * - Linux / macOS: PosixPtyDriver(基于 Bun 1.3+ 原生 Bun.spawn({ terminal }),零原生依赖)
- * - Windows: WindowsPtyDriver 占位实现(预留统一接口,后续接入 ConPTY)
+ * 基于 Bun >= 1.3.14 内置的 `Bun.spawn({ terminal })`:
+ * - Linux / macOS: 底层走系统 openpty()
+ * - Windows: 底层走系统原生 ConPTY (CreatePseudoConsole),零第三方原生扩展,完全支持单文件 --compile
  */
 import { existsSync } from 'node:fs'
 
@@ -35,15 +36,44 @@ interface BunTerminalHandle {
   readonly closed?: boolean
 }
 
-function resolvePosixShell(override?: string): string {
-  const candidates = [override, process.env.SHELL, '/bin/bash', '/bin/zsh', '/bin/sh']
+export function resolveShell(
+  override?: string,
+  platform: NodeJS.Platform = process.platform,
+  env: Record<string, string | undefined> = process.env,
+  deps: { exists?: (p: string) => boolean; which?: (name: string) => string | null } = {},
+): string {
+  const exists = deps.exists ?? existsSync
+  const which = deps.which ?? ((name: string) => (typeof Bun !== 'undefined' && typeof Bun.which === 'function' ? Bun.which(name) : null))
+
+  if (override && (exists(override) || which(override))) return override
+
+  if (platform === 'win32') {
+    const byWhich = [which('pwsh.exe'), which('powershell.exe'), which('cmd.exe')]
+    for (const hit of byWhich) {
+      if (hit) return hit
+    }
+    const candidates = [
+      env.COMSPEC,
+      'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      'C:\\Windows\\System32\\cmd.exe',
+    ]
+    for (const candidate of candidates) {
+      if (candidate && exists(candidate)) return candidate
+    }
+    return 'powershell.exe'
+  }
+
+  const candidates = [override, env.SHELL, '/bin/bash', '/bin/zsh', '/bin/sh']
   for (const candidate of candidates) {
-    if (candidate && existsSync(candidate)) return candidate
+    if (candidate && exists(candidate)) return candidate
   }
   return '/bin/sh'
 }
 
-function buildTerminalEnv(extra?: Record<string, string | undefined>): Record<string, string> {
+function buildTerminalEnv(
+  platform: NodeJS.Platform,
+  extra?: Record<string, string | undefined>,
+): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(process.env)) {
     if (typeof v === 'string') out[k] = v
@@ -56,18 +86,23 @@ function buildTerminalEnv(extra?: Record<string, string | undefined>): Record<st
   }
   if (!out.TERM || out.TERM === 'dumb') out.TERM = 'xterm-256color'
   if (!out.COLORTERM) out.COLORTERM = 'truecolor'
-  if (!out.LANG && !out.LC_ALL) out.LANG = 'C.UTF-8'
+  if (platform !== 'win32' && !out.LANG && !out.LC_ALL) out.LANG = 'C.UTF-8'
   return out
 }
 
-export class PosixPtyDriver implements PtyDriver {
-  readonly platform: string = process.platform
+export class BunPtyDriver implements PtyDriver {
+  readonly platform: NodeJS.Platform
+
+  constructor(platform: NodeJS.Platform = process.platform) {
+    this.platform = platform
+  }
 
   spawn(opts: PtySpawnOptions): PtyProcess {
     if (typeof Bun === 'undefined' || typeof Bun.spawn !== 'function') {
-      throw new Error('PosixPtyDriver 需要 Bun 运行时(>= 1.3)')
+      throw new Error('BunPtyDriver 需要 Bun 运行时(>= 1.3.14)')
     }
-    const shell = resolvePosixShell(opts.shell)
+    const isWin = this.platform === 'win32'
+    const shell = resolveShell(opts.shell, this.platform)
     const cols = Math.max(2, Math.floor(opts.cols ?? 80))
     const rows = Math.max(2, Math.floor(opts.rows ?? 24))
     const dataListeners = new Set<(chunk: Buffer) => void>()
@@ -79,7 +114,7 @@ export class PosixPtyDriver implements PtyDriver {
 
     const spawnOpts = {
       cwd: opts.cwd,
-      env: buildTerminalEnv(opts.env),
+      env: buildTerminalEnv(this.platform, opts.env),
       terminal: {
         cols,
         rows,
@@ -98,7 +133,7 @@ export class PosixPtyDriver implements PtyDriver {
     const terminal = (proc as unknown as { terminal?: BunTerminalHandle }).terminal
     if (!terminal) {
       try { proc.kill() } catch { /* ignore */ }
-      throw new Error('当前 Bun 版本不支持原生 terminal PTY,请升级 Bun(>= 1.3.5)')
+      throw new Error('当前 Bun 版本不支持原生 terminal PTY,请升级 Bun(>= 1.3.14)')
     }
 
     const closeTerminal = () => {
@@ -145,6 +180,18 @@ export class PosixPtyDriver implements PtyDriver {
           closeTerminal()
           return
         }
+        if (isWin) {
+          // Windows ConPTY(尤其 Win11 24H2 之前):先终止子进程再关伪终端,
+          // 避免 ClosePseudoConsole 阻塞等待 conhost 刷新输出管道。
+          try { proc.kill() } catch { /* ignore */ }
+          if (!killTimer) {
+            killTimer = setTimeout(() => {
+              killTimer = null
+              closeTerminal()
+            }, 250)
+          }
+          return
+        }
         try { proc.kill('SIGTERM') } catch { /* ignore */ }
         closeTerminal()
         if (!killTimer) {
@@ -174,15 +221,8 @@ export class PosixPtyDriver implements PtyDriver {
   }
 }
 
-export class WindowsPtyDriver implements PtyDriver {
-  readonly platform = 'win32'
-
-  spawn(_opts: PtySpawnOptions): PtyProcess {
-    throw new Error('Windows 原生 ConPTY 驱动尚未实现（已预留 PtyDriver 接口）')
-  }
-}
+export { BunPtyDriver as PosixPtyDriver }
 
 export function createDefaultPtyDriver(platform: NodeJS.Platform = process.platform): PtyDriver {
-  if (platform === 'win32') return new WindowsPtyDriver()
-  return new PosixPtyDriver()
+  return new BunPtyDriver(platform)
 }

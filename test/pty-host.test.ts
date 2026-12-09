@@ -1,9 +1,11 @@
 import { describe, test, expect } from 'bun:test'
+import { createConnection } from 'node:net'
 import { mkdtempSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { startPtyHost } from '../src/cli/pty-host'
+import { readPtyHostState, startPtyHost } from '../src/cli/pty-host'
 import { PtyHostClient } from '../src/cli/pty-client'
+import { resolveShell } from '../src/cli/pty-driver'
 
 async function waitFor(pred: () => boolean, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs
@@ -159,5 +161,61 @@ describe('PtyHost + PtyHostClient (真实原生 PTY 集成)', () => {
       await host.close()
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test('Windows TCP 回环 + Token 鉴权通道：拒绝未鉴权/错 token，合法客户端全链路可用', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ce-pty-tcp-'))
+    const statePath = join(dir, 'pty-host.json')
+    const host = await startPtyHost({ transport: 'tcp', statePath })
+    const client = new PtyHostClient({ statePath, autoSpawn: false })
+
+    try {
+      const state = readPtyHostState(statePath)
+      expect(state?.transport).toBe('tcp')
+      expect(typeof state?.port).toBe('number')
+      expect(typeof state?.token).toBe('string')
+
+      // 未鉴权直接发 hello 必须被拒并断开
+      const rejected = await new Promise<string>((resolve, reject) => {
+        const raw = createConnection({ host: '127.0.0.1', port: state!.port! })
+        let data = ''
+        raw.setEncoding('utf8')
+        raw.on('data', (c) => { data += c })
+        raw.on('close', () => resolve(data))
+        raw.on('error', reject)
+        raw.write(JSON.stringify({ id: 1, op: 'hello' }) + '\n')
+      })
+      expect(rejected).toContain('鉴权失败')
+
+      // 合法 PtyHostClient 自动走 TCP+Token 鉴权并正常操作终端
+      const health = await client.health()
+      expect(health.ok).toBe(true)
+      const { name } = await client.createTerminal(dir, 80, 24, 'win-phone')
+      expect(name).toBe('1')
+      let out = ''
+      client.onOutput((n, buf, ws) => { if (ws === 'win-phone' && n === '1') out += buf.toString('utf8') })
+      out += (await client.attach('1', 'win-phone')).toString('utf8')
+      await client.write('1', 'echo WIN_TCP_OK\n', 'win-phone')
+      await waitFor(() => out.includes('WIN_TCP_OK'))
+
+      await client.shutdownHost()
+      await waitFor(() => !existsSync(statePath))
+    } finally {
+      client.disconnect()
+      await host.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('resolveShell 在 win32 下优先 pwsh > powershell > COMSPEC', () => {
+    expect(resolveShell(undefined, 'win32', {}, {
+      exists: () => false,
+      which: (name) => (name === 'pwsh.exe' ? 'C:\\Program Files\\PowerShell\\7\\pwsh.exe' : null),
+    })).toBe('C:\\Program Files\\PowerShell\\7\\pwsh.exe')
+
+    expect(resolveShell(undefined, 'win32', { COMSPEC: 'C:\\Windows\\System32\\cmd.exe' }, {
+      exists: (p) => p === 'C:\\Windows\\System32\\cmd.exe',
+      which: () => null,
+    })).toBe('C:\\Windows\\System32\\cmd.exe')
   })
 })

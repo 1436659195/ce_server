@@ -509,7 +509,7 @@ async function main(): Promise<void> {
       const extra = process.argv.slice(2)
       if (!extra.includes('--daemon')) extra.push('--daemon')
       const args = isDev ? [process.argv[1]!, ...extra] : extra
-      spawn(process.execPath, args, { detached: true, stdio: 'ignore', cwd: process.cwd() }).unref()
+      spawn(process.execPath, args, { detached: true, stdio: 'ignore', cwd: process.cwd(), windowsHide: true }).unref()
     }
     setTimeout(() => process.kill(process.pid, 'SIGINT'), 50) // 先回 Response 再退
   }

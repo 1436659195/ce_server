@@ -1,8 +1,9 @@
 /**
- * ce --daemon 连接独立 pty-host 的客户端。
+ * ce --daemon 连接独立 pty-host 的客户端(跨平台:Linux/macOS Unix Socket + Windows 127.0.0.1 Token 鉴权)。
  *
  * 职责:
- * - 自动连 ~/.ce/pty-host.sock;若宿主未启动且允许 autoSpawn,则 detached 拉起 `ce --pty-host` 并等待就绪;
+ * - 根据 ~/.ce/pty-host.json 自动选择 Unix Socket 或 127.0.0.1 TCP+Token 连接;
+ * - 若宿主未启动且允许 autoSpawn,则 detached 拉起 `ce --pty-host`(Windows 带 windowsHide:true)并等待就绪;
  * - 按 workspaceId(一手机一工作区)透传终端操作与推送事件;
  * - disconnect() 只断开本客户端连接(供 [r] 重启 / [u] 更新:终端继续存活);
  * - shutdownHost() 通知 pty-host 杀掉全部终端并退出(供 [x] 彻底停止)。
@@ -19,6 +20,7 @@ import {
   type PtyHostPushEvent,
   type PtyHostRequest,
   type PtyHostResponse,
+  type PtyHostState,
 } from './pty-host'
 import { rotateLogIfBig } from './log'
 
@@ -67,7 +69,7 @@ function defaultSpawnPtyHost(): void {
   } catch {
     /* 回退 ignore */
   }
-  spawn(cmd, args, { detached: true, stdio, cwd: process.cwd() }).unref()
+  spawn(cmd, args, { detached: true, stdio, cwd: process.cwd(), windowsHide: true }).unref()
 }
 
 export class PtyHostClient {
@@ -123,7 +125,6 @@ export class PtyHostClient {
         if (!this.autoSpawn) throw firstErr
       }
 
-      // 若没有活着的 pty-host,拉起一个
       if (!readPtyHostState(this.statePath)) {
         this.spawnHost()
       }
@@ -139,7 +140,7 @@ export class PtyHostClient {
           await new Promise((r) => setTimeout(r, 100))
         }
       }
-      throw new Error(`无法连接 pty-host (${this.socketPath}): ${(lastErr as Error)?.message ?? '超时'}`)
+      throw new Error(`无法连接 pty-host (${this.statePath}): ${(lastErr as Error)?.message ?? '超时'}`)
     })().finally(() => {
       this.connecting = null
     })
@@ -147,9 +148,26 @@ export class PtyHostClient {
     return this.connecting
   }
 
-  private tryConnectOnce(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const sock = createConnection(this.socketPath)
+  private resolveTarget(): { transport: 'unix'; socketPath: string } | { transport: 'tcp'; port: number; token: string } {
+    const state: PtyHostState | null = readPtyHostState(this.statePath)
+    if (state?.transport === 'tcp' && typeof state.port === 'number' && typeof state.token === 'string') {
+      return { transport: 'tcp', port: state.port, token: state.token }
+    }
+    if (state?.transport === 'unix' && state.socketPath) {
+      return { transport: 'unix', socketPath: state.socketPath }
+    }
+    if (process.platform === 'win32') {
+      throw new Error('pty-host 尚未就绪(未找到有效端口与 token)')
+    }
+    return { transport: 'unix', socketPath: this.socketPath }
+  }
+
+  private async tryConnectOnce(): Promise<void> {
+    const target = this.resolveTarget()
+    await new Promise<void>((resolve, reject) => {
+      const sock = target.transport === 'tcp'
+        ? createConnection({ host: '127.0.0.1', port: target.port })
+        : createConnection(target.socketPath)
       let settled = false
       const onError = (err: Error) => {
         if (!settled) {
@@ -166,6 +184,15 @@ export class PtyHostClient {
         resolve()
       })
     })
+
+    if (target.transport === 'tcp') {
+      try {
+        await this.sendRequestOnCurrentSocket({ op: 'auth', token: target.token })
+      } catch (e) {
+        this.disconnect()
+        throw e
+      }
+    }
   }
 
   private attachSocket(sock: Socket): void {
@@ -224,10 +251,9 @@ export class PtyHostClient {
     }
   }
 
-  private async request<T>(payload: Omit<PtyHostRequest, 'id'>): Promise<T> {
-    await this.ensureConnected()
+  private sendRequestOnCurrentSocket<T>(payload: Omit<PtyHostRequest, 'id'>): Promise<T> {
     const sock = this.sock
-    if (!sock || sock.destroyed) throw new Error('pty-host 未连接')
+    if (!sock || sock.destroyed) return Promise.reject(new Error('pty-host 未连接'))
     const id = this.nextId++
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -247,6 +273,11 @@ export class PtyHostClient {
         reject(e as Error)
       }
     })
+  }
+
+  private async request<T>(payload: Omit<PtyHostRequest, 'id'>): Promise<T> {
+    await this.ensureConnected()
+    return this.sendRequestOnCurrentSocket<T>(payload)
   }
 
   async health(): Promise<PtyHostHealth> {
@@ -313,7 +344,6 @@ export class PtyHostClient {
     try {
       await this.request({ op: 'shutdown' })
     } catch {
-      // 若 socket 不可达但进程仍在,兜底 SIGTERM
       if (state?.pid) {
         try { process.kill(state.pid, 'SIGTERM') } catch { /* 已死 */ }
       }
