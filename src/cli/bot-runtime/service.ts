@@ -128,8 +128,8 @@ interface RouterSession {
 const MAX_ROUTER_SESSIONS_PER_BOT = 3
 export const ROUTER_IDLE_MS = 600_000
 export const ROUTER_TURN_TIMEOUT_MS = 180_000
-/** 主人安静满 3 秒才开轮；从第一条算起最多等 12 秒，防止连着发个不停。 */
-export const ROUTER_QUIET_MS = 3_000
+/** 主人安静满 1 秒才开轮；从第一条算起最多等 12 秒，防止连着发个不停。 */
+export const ROUTER_QUIET_MS = 1_000
 export const ROUTER_MAX_WAIT_MS = 12_000
 export const RESUME_INTENT_MS = 60_000
 const RESUME_TIMEOUT = '等待停止超时，未能自动恢复；请再说一次继续'
