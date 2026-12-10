@@ -81,8 +81,8 @@ export function evaluateGroupWakeSkip(options: {
 
   if (input.author === 'bot') {
     const graphCommander = authorityCtx
-      ? authorizeGroupAction(authorityCtx, { author: 'bot', senderId: input.senderId, memberId: input.memberId }, 'start').allowed ||
-        authorizeGroupAction(authorityCtx, { author: 'bot', senderId: input.senderId, memberId: input.memberId }, 'stop').allowed
+      ? authorizeGroupAction(authorityCtx, { author: 'bot', senderId: input.senderId, memberId: input.memberId }, 'start').viaGraph === true ||
+        authorizeGroupAction(authorityCtx, { author: 'bot', senderId: input.senderId, memberId: input.memberId }, 'stop').viaGraph === true
       : false
 
     // 2) Tightened peer-to-peer wake gate: ordinary unaddressed peer bot bubbles stay in shared history

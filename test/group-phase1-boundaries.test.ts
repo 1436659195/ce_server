@@ -57,9 +57,11 @@ test('Phase 1.1: four-tier multi-actor authority matrix and announcement collabo
   expect(authorizeGroupAction(ctx, { author: 'human', senderId: 'owner-b', memberId: 'm-owner-b' }, 'approve_directory').allowed).toBe(false)
   expect(authorizeGroupAction(ctx, { author: 'human', senderId: 'owner-a', memberId: 'm-owner-a' }, 'approve_directory').allowed).toBe(true)
 
-  // Peer bots are denied by default; graph edge grants only declared permission ('stop', not 'start').
-  expect(authorizeGroupAction(ctx, { author: 'bot', senderId: 'bot-sibling', memberId: 'm-sib' }, 'start').allowed).toBe(false)
-  expect(authorizeGroupAction(ctx, { author: 'bot', senderId: 'bot-other', memberId: 'm-other-bot' }, 'start').allowed).toBe(false)
+  // Peer bots collaborate directly under group announcement soft boundaries (no hard peer-approval gate);
+  // directory approval remains strictly owner-only, and explicit graph edges still set viaGraph.
+  expect(authorizeGroupAction(ctx, { author: 'bot', senderId: 'bot-sibling', memberId: 'm-sib' }, 'start')).toMatchObject({ allowed: true })
+  expect(authorizeGroupAction(ctx, { author: 'bot', senderId: 'bot-other', memberId: 'm-other-bot' }, 'start')).toMatchObject({ allowed: true })
+  expect(authorizeGroupAction(ctx, { author: 'bot', senderId: 'bot-other', memberId: 'm-other-bot' }, 'approve_directory').allowed).toBe(false)
   expect(authorizeGroupAction(ctx, { author: 'bot', senderId: 'bot-other', memberId: 'm-other-bot' }, 'stop')).toMatchObject({ allowed: true, viaGraph: true })
 
   // Group announcement validator accepts valid graph and rejects self-loops / invalid permissions.

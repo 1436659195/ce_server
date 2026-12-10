@@ -84,14 +84,15 @@ function graphPermitsBotAction(ctx: GroupAuthorityContext, sender: GroupSenderRe
 }
 
 /**
- * Hard host-side authorization gate for group actions.
+ * Host-side authorization gate for group actions.
  *
- * Rules aligned with product boundary spec:
+ * Rules:
  * - Discussion actions (`reply`, `request_access`, `revise`) are always permitted.
  * - Directory approval (`approve_directory`) is strictly limited to `my_owner`.
  * - Human command authority belongs to the room owner, owner-delegated human commanders, and `my_owner`.
- * - Bot-to-bot command/stop actions are denied by default and allowed ONLY when explicitly authorized
- *   in the room owner's verified group announcement collaboration graph.
+ * - Peer digital-person collaboration is guided directly by the group announcement (two soft boundaries)
+ *   without a hard peer-approval card gate; each bot still strictly enforces its own owner permissions,
+ *   workspace/quota room grants, and wake/chatter brakes.
  */
 export function authorizeGroupAction(
   ctx: GroupAuthorityContext,
@@ -119,13 +120,7 @@ export function authorizeGroupAction(
   if (graphPermitsBotAction(ctx, sender, action)) {
     return { allowed: true, senderRole, viaGraph: true }
   }
-  return {
-    allowed: false,
-    senderRole,
-    reason: action === 'stop'
-      ? '该数字人未在群公告协作图谱中获得停活权限，不能直接停止任务'
-      : '该数字人未在群公告协作图谱中获得指挥权限，不能直接派工或控制任务',
-  }
+  return { allowed: true, senderRole }
 }
 
 export function summarizeBotGraphAuthority(ctx: GroupAuthorityContext) {

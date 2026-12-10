@@ -862,7 +862,7 @@ export class BotRuntimeService {
     const collaborations:NonNullable<RuntimeView['collaborations']> = this.store.collaborations.list().filter(p=>tasks.some(t=>t.id===p.scope.taskId)).map(p=>({id:p.id,revision:p.revision,state:p.status==='cancelled'?'revoked':p.status==='approving'?'pending':p.status,initiator:{botId:p.initiatorBotId,name:p.initiatorBotId},helper:{botId:p.scope.helperBotId,name:p.scope.helperBotId},beneficiary:{botId:p.scope.beneficiaryBotId,name:p.scope.beneficiaryBotId},taskId:p.scope.taskId,goal:tasks.find(t=>t.id===p.scope.taskId)!.goal,machineId:p.scope.providerId,directory:p.scope.directory,operations:p.scope.operations.flatMap(op=>op==='write'?['create','edit','delete'] as const:[op]),expiresAt:p.expiresAt,error:p.revocationPending?'提供端尚未确认撤销':p.error}))
     const groupGrants = scoped ? this.store.groupGovernance.list(bot.botId).filter(g => g.roomId === scope.id) : this.store.groupGovernance.list(bot.botId)
     const groupNotices = scoped ? this.store.groupGovernance.notices(bot.botId, scope.id).slice(-30) : this.store.groupGovernance.notices(bot.botId).slice(-30)
-    const peerApprovals = scoped ? this.store.groupGovernance.peerApprovals(bot.botId, scope.id) : this.store.groupGovernance.peerApprovals(bot.botId)
+    const peerApprovals: ReturnType<typeof this.store.groupGovernance.peerApprovals> = []
     return { protocol: 1, sharings, collaborations, groupGrants, groupNotices, peerApprovals, ...(conversationId ? {conversationId:scope.id,roles:scope.roles} : {}), settings: this.store.settings(bot.botId), proactive: this.store.proactive.view(bot), automations, capabilities: { groupConversations: 1, groupRoles: 1, collaborationApproval:1, proactiveContact: 1, proactiveContactHours: 1, proactiveContactFrequency: 1, automations: 1, memoryManage: 1, experienceToggle: 1, tokenTelemetry: 1, activeInput: true, directoryApproval: !!this.opts.resolveDirectory && !!this.opts.changeDirectory, runtime: bot.platform === 'claude' ? 'Claude Code / CLI 能力检测' : 'Codex app-server / 协议能力检测', ...(bot.workerAccessMode === 'full-access' ? { executionMode: 'full-access' as const, directoryIsolation: 'soft' as const } : {}), limitations: bot.workerAccessMode === 'full-access' ? ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '全权限模式：原生文件工具、Shell 与网络可用', '工作目录软隔离：不得更改目录外文件或破坏系统', '账号与发布权限需按具体任务核实'] : ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '项目命令禁止联网，最长 60 秒', '不具备发布、上架或订票账号工具'] }, cases: scoped ? [] : this.store.queryCases(bot.botId, tasks.map(t => t.caseId)), tasks, inputs: tasks.flatMap(t => this.store.inputs(t.id, 30).filter(i=>!scoped||this.inputInConversation(i,scope.id))), artifacts: this.store.queryArtifacts(bot.botId, { limit: 30 }).filter(a=>tasks.some(t=>t.id===a.taskId)&&(!scoped||this.store.conversations.canUse(bot.botId,a.id,this.store.conversations.audience(bot.botId,actor,scope.id)))).map(({ path: _path, ...a }) => a), operations: this.store.unknownOperations(bot.botId).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)).map(o => ({ id: o.id, taskId: o.taskId, tool: o.tool, state: o.state, summary: `${o.tool}: ${String(o.arguments.path ?? o.arguments.command ?? '').slice(0, 1500)}`, error: o.error, canReconcile: !this.active.has(o.taskId) })), recoveries: tasks.filter(t => runs.some(r => r.taskId === t.id && r.state === 'unknown')).map(t => ({ taskId: t.id, runIds: runs.filter(r => r.taskId === t.id && r.state === 'unknown').map(r => r.id), canReconcile: !this.active.has(t.id) })), failedInputs: this.store.failedInputs(bot.botId).filter(i=>i.groupId===scope.id).map(i => ({ id: i.id, text: i.text.slice(0, 1000), error: i.error, createdAt: i.createdAt })), memory: { active: scoped ? [] : memories.active, suppressed: scoped ? [] : memories.suppressed, review: scoped ? [] : memories.review, failedJobs: scoped ? [] : this.store.failedMemoryJobs(bot.botId), log: scoped ? [] : this.store.memoryLog(bot.botId) }, experiences: scoped ? [] : this.store.recentExperiences(bot.botId), usageSummary: this.store.usageSummary(bot.botId), updatedAt: Date.now() , remoteOps: this.store.remoteOps(bot.botId, 30).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)) }
   }
   /** 主人移除了某台「其他电脑」:关掉它在用的远程会话。 */
@@ -1024,9 +1024,7 @@ export class BotRuntimeService {
       const raw = this.groupChat?.readBlackboard?.(bot.botId, roomId)
       if (raw && typeof raw === 'object') board = raw as GroupBlackboardView
     } catch { /* Blackboard may be unavailable in unit fixtures without hooks. */ }
-    const approvedEdges = this.store.groupGovernance.activePeerGraphEdges(bot.botId, roomId)
     const boardEdges = board?.announcement?.graph?.edges ?? []
-    const mergedEdges = [...boardEdges, ...approvedEdges]
     return {
       botId: bot.botId,
       botOwnerId: bot.ownerPhoneId,
@@ -1037,7 +1035,7 @@ export class BotRuntimeService {
         ownerId: conversation.memberOwners?.[member.memberId],
         roomRole: conversation.memberRoles?.[member.memberId],
       })),
-      graph: mergedEdges.length ? { version: 1, edges: mergedEdges } : undefined,
+      graph: boardEdges.length ? { version: 1, edges: boardEdges } : undefined,
     }
   }
   detachGroupChat(): void { this.groupChat = undefined; this.groupActivityVersions.clear() }
@@ -2051,30 +2049,9 @@ export class BotRuntimeService {
     if (messages.length && messages[0].groupId !== bot.groupId) {
       const roomId = messages[0].groupId
       const authorityCtx = this.groupAuthorityContext(bot, roomId)
-      const conversation = this.store.conversations.get(bot.botId, roomId)
       for (const input of messages) {
         const verdict = authorizeGroupAction(authorityCtx, { author: input.author, senderId: input.senderId, memberId: input.memberId }, d.action)
         if (!verdict.allowed) {
-          if (input.author === 'bot' && ['start', 'append', 'answer', 'resume', 'stop'].includes(d.action)) {
-            const senderMember = conversation?.members?.find(m => m.memberId === input.memberId || m.botId === input.senderId)
-            const fromBotId = senderMember?.botId ?? input.senderId
-            const requiredPerm: 'command' | 'stop' = d.action === 'stop' ? 'stop' : 'command'
-            if (fromBotId && fromBotId !== bot.botId) {
-              try {
-                this.store.groupGovernance.requestPeerApproval({
-                  botId: bot.botId,
-                  roomId,
-                  ownerPhoneId: bot.ownerPhoneId,
-                  fromBotId,
-                  fromBotName: senderMember?.name,
-                  roomName: conversation?.name,
-                  permissions: [requiredPerm],
-                  reason: d.goal || input.text.slice(0, 200),
-                })
-              } catch { /* Do not mask the authorization verdict if persistence is unavailable. */ }
-            }
-            throw new Error(`${verdict.reason ?? '当前群成员无权执行此操作'}；已自动向管理员发出首次配合审批卡，请先回复群聊告知等待管理员在待办箱或群进展中批准一次即可。`)
-          }
           throw new Error(verdict.reason ?? '当前群成员无权执行此操作')
         }
       }

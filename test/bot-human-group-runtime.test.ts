@@ -27,13 +27,12 @@ function fixture(){
 }
 test('ordinary chat installs no automatic group scheduler',()=>{const f=fixture();f.runtime.configureGroupCollaboration({context:()=>undefined,send:async()=>{},verifySource:()=>false});expect(f.runtime.groups).toBeUndefined()})
 for(const groupAddressing of [{botIds:[],all:false},{botIds:['b'],all:false},{botIds:['other'],all:false},{botIds:[],all:true}])test(`Router can start independent work with any addressing hint: ${JSON.stringify(groupAddressing)}`,async()=>{const f=fixture(),task=await f.start({groupAddressing});expect(task.mandate.mode).toBe('execute');expect(task.requesterMemberId).toBe('human');expect((f.runtime as any).taskExecutionCurrent(task)).toBe(true)})
-test('delegated human commander and graph-authorized bot can trigger work while unauthorized bot is hard-blocked',async()=>{
+test('delegated human commander and peer bot can trigger work while unauthorized plain human is hard-blocked',async()=>{
  const f=fixture()
- const unauthorizedBot=f.input({author:'bot',senderId:'other',memberId:'other-member'})
- await f.decide(unauthorizedBot,f.decision('reply',{replies:['可以讨论。']}))
+ const plainHuman=f.input({author:'human',senderId:'plain-human',memberId:'plain-member'})
+ await f.decide(plainHuman,f.decision('reply',{replies:['可以讨论。']}))
  expect(f.store.tasks('b')).toHaveLength(0)
- await expect(f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member'}),f.decision())).rejects.toThrow(/协作图谱/)
- f.setGraph({version:1,edges:[{fromBotId:'other',toBotId:'b',permissions:['command']}]})
+ await expect(f.decide(f.input({author:'human',senderId:'plain-human',memberId:'plain-member'}),f.decision())).rejects.toThrow(/指挥权/)
  const botTask=await f.start({author:'bot',senderId:'other',memberId:'other-member'})
  expect(botTask.requesterMemberId).toBe('other-member')
  expect(f.store.inbox(botTask.originInputId)).toMatchObject({author:'bot',senderId:'other'})
@@ -43,11 +42,10 @@ test('delegated human commander and graph-authorized bot can trigger work while 
 })
 test('a valid observed Bot message enters Runtime with its actual author',()=>{const f=fixture(),source=f.runtime.receive('b',{groupId:'g',seq:500,senderId:'other-bot',memberId:'other-member',author:'bot',text:'我的建议',createdAt:500,conversationEpoch:2,sourceMessageRef:'observation'});expect(source).toMatchObject({senderId:'other-bot',author:'bot',state:'pending'})})
 test('invalid source or expired membership prevents both a turn and further task execution',async()=>{const f=fixture(),task=await f.start();f.current(false);expect((f.runtime as any).taskExecutionCurrent(task)).toBe(false);await expect(f.decide(f.input(),f.decision())).rejects.toThrow();expect(f.store.tasks('b')).toHaveLength(1)})
-test('Router can answer an existing question from a delegated human or graph-authorized bot',async()=>{
+test('Router can answer an existing question from a delegated human or peer bot while blocking unauthorized plain human',async()=>{
  const f=fixture(),task=await f.start()
  f.store.updateTask(task.id,{state:'waiting_user',question:{id:'q1',text:'请选',options:[],createdAt:1}})
- await expect(f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member'}),f.decision('answer',{taskId:task.id,expectedRevision:1,questionId:'q1'}))).rejects.toThrow(/协作图谱/)
- f.setGraph({version:1,edges:[{fromBotId:'other',toBotId:'b',permissions:['command']}]})
+ await expect(f.decide(f.input({author:'human',senderId:'plain-human',memberId:'plain-member'}),f.decision('answer',{taskId:task.id,expectedRevision:1,questionId:'q1'}))).rejects.toThrow(/指挥权/)
  const source=f.input({author:'bot',senderId:'other',memberId:'other-member'})
  await f.decide(source,f.decision('answer',{taskId:task.id,expectedRevision:1,questionId:'q1'}))
  expect(f.store.task(task.id)).toMatchObject({state:'queued',revision:2})
@@ -55,21 +53,19 @@ test('Router can answer an existing question from a delegated human or graph-aut
  expect(f.store.tasks('b')).toHaveLength(1)
 })
 test('a stale task revision still rejects a Router continuation',async()=>{const f=fixture(),task=await f.start();const source=f.input();await expect(f.decide(source,f.decision('append',{taskId:task.id,expectedRevision:5}))).rejects.toThrow(/版本/);expect(f.store.task(task.id)?.revision).toBe(1)})
-test('Router stops and resumes an existing task only when the group Bot has graph permission',async()=>{
+test('Router stops and resumes an existing task from a peer bot while blocking unauthorized plain human',async()=>{
  const f=fixture(),task=await f.start()
- await expect(f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member'}),f.decision('stop',{taskId:task.id,expectedRevision:1}))).rejects.toThrow(/停活权限/)
- f.setGraph({version:1,edges:[{fromBotId:'other',toBotId:'b',permissions:['command','stop']}]})
+ await expect(f.decide(f.input({author:'human',senderId:'plain-human',memberId:'plain-member'}),f.decision('stop',{taskId:task.id,expectedRevision:1}))).rejects.toThrow(/指挥权/)
  await f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member'}),f.decision('stop',{taskId:task.id,expectedRevision:1}))
  expect(f.store.task(task.id)?.state).toBe('stopped')
  await f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member'}),f.decision('resume',{taskId:task.id,expectedRevision:1}))
  expect(f.store.task(task.id)?.state).toBe('queued')
 })
 test('ordinary group Worker questions can use the existing Router fact answer mechanism',async()=>{const f=fixture(),task=await f.start();f.store.updateTask(task.id,{state:'waiting_user',question:{id:'q1',text:'请选',options:[],createdAt:1}});const reply=f.store.reply({botId:'b',groupId:'g',taskId:task.id,taskRevision:1,inputId:task.originInputId,author:'worker',purpose:'question',questionId:'q1',text:'请选',key:'question',policyRevision:1});f.store.answerWorkerQuestion('b',reply.id,task.id,1,'q1','历史中已有事实');expect(f.store.task(task.id)).toMatchObject({state:'queued',revision:2})})
-test('automation preserves real group sources when authorized by collaboration graph',async()=>{
+test('automation preserves real group sources for peer bots while blocking unauthorized plain human',async()=>{
  const f=fixture()
- const unauthorized=f.input({author:'bot',senderId:'other',memberId:'other-member'})
- await expect((f.runtime as any).automationTool(f.bot,{action:'create',slot:1,definition:{name:'检查',payload:'调查目录',schedule:{kind:'at',at:new Date(Date.now()+60000).toISOString()}}},[unauthorized])).rejects.toThrow(/协作图谱/)
- f.setGraph({version:1,edges:[{fromBotId:'other',toBotId:'b',permissions:['command']}]})
+ const unauthorized=f.input({author:'human',senderId:'plain-human',memberId:'plain-member'})
+ await expect((f.runtime as any).automationTool(f.bot,{action:'create',slot:1,definition:{name:'检查',payload:'调查目录',schedule:{kind:'at',at:new Date(Date.now()+60000).toISOString()}}},[unauthorized])).rejects.toThrow(/指挥权/)
  const source=f.input({author:'bot',senderId:'other',memberId:'other-member'})
  const receipt=await (f.runtime as any).automationTool(f.bot,{action:'create',slot:1,definition:{name:'检查',payload:'调查目录',schedule:{kind:'at',at:new Date(Date.now()+60000).toISOString()}}},[source])
  const job=f.store.automations.get('b',receipt.job.id)
