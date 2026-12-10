@@ -425,7 +425,24 @@ export class DigitalPersonMessagingBridge {
         if (bytes.length !== attachment.size || createHash('sha256').update(bytes).digest('hex') !== attachment.hash) throw new Error('attachment_changed')
         return this.options.host.encryptAttachment(bot.botId, roomId, bytes, attachment.name, attachment.mime, `runtime_${reply.id}:${index}`)
       })
-      const body: SendMessage = { roomId, text: reply.text, format: reply.format ?? 'plain', ...(attachments.length ? { attachments } : {}), opKey: `runtime_${reply.id}`, permitId: `runtime_${reply.id}` }
+      // Only a host-recorded Worker result gains an automatic input quote.
+      // Router chat/acknowledgments and other Worker notices keep their own semantics.
+      const worker = reply.sourceReplyId ? runtime.store.replyRecord(reply.sourceReplyId) : undefined
+      const resultInputId = worker?.author === 'worker' && worker.purpose === 'result'
+        && worker.botId === bot.botId && worker.groupId === roomId ? worker.inputId : undefined
+      const input = resultInputId ? runtime.store.inbox(resultInputId) : undefined
+      const sourceRef = input?.botId === bot.botId && input.groupId === roomId
+        ? input.sourceMessageRef ?? runtime.store.messagingSourceRef(bot.botId, input.id) : undefined
+      const source = sourceRef ? this.engine.store.visibleMessage(bot.botId, sourceRef) : undefined
+      const clean = (text: string, limit: number) => text.replace(/\0/g, '').slice(0, limit).replace(/[\uD800-\uDBFF]$/, '')
+      const quoted = source?.roomId === roomId && !source.revokedAt && !source.application ? source : undefined
+      const snapshot = quoted ? { author: clean(quoted.authorName || input!.memberId || quoted.authorAccountId, 100).trim() || '成员',
+        text: clean(quoted.text.trim() || (quoted.attachments?.[0] ? `[附件] ${quoted.attachments[0].name}` : '[消息]'), 1000).trim() || '[消息]', messageRef: quoted.ref } : undefined
+      // A durable operation keeps its original request digest across upgrades and retries.
+      const opKey = `runtime_${reply.id}`
+      const previous = this.engine.store.getOutbox(`out_${createHash('sha256').update(JSON.stringify([bot.botId, roomId, opKey])).digest('hex')}`)
+      const quote = previous ? previous.message.quote : snapshot
+      const body: SendMessage = { roomId, text: reply.text, format: reply.format ?? 'plain', ...(quote ? { replyTo: quote.messageRef, quote } : {}), ...(attachments.length ? { attachments } : {}), opKey: `runtime_${reply.id}`, permitId: `runtime_${reply.id}` }
       this.engine.grantPermit(body.permitId!, { accountId: bot.botId, roomId, inputDigest: createHash('sha256').update(JSON.stringify(body)).digest('hex'), expiresAt: Date.now() + 30_000 }, assertCurrent)
       this.permits.add(body.permitId!)
       const receipt = await this.engine.send(ctx, body)
