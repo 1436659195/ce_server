@@ -19,6 +19,7 @@ export const ContactsPage: React.FC = () => {
     swapBotAvatar,
     addMemoryRule,
     toggleBotCron,
+    unbindBotExecutor,
     openDmWithBot,
     openModal,
   } = useDesktop();
@@ -166,8 +167,14 @@ export const ContactsPage: React.FC = () => {
               <div className="dossier-meta">
                 <div className="dossier-title-row">
                   <h2>{bot.name}</h2>
-                  <span className="tag indigo">助手</span>
-                  <span className={`tag ${engineTagCls(bot.engine)}`}>{bot.engine}</span>
+                  {bot.detached ? (
+                    <span className="tag neutral">仅通信</span>
+                  ) : (
+                    <>
+                      <span className="tag indigo">助手</span>
+                      <span className={`tag ${engineTagCls(bot.engine)}`}>{bot.engine}</span>
+                    </>
+                  )}
                 </div>
                 <p className="dossier-role">{bot.role}</p>
                 <div className="dossier-host-row">
@@ -337,6 +344,28 @@ export const ContactsPage: React.FC = () => {
                       <span className={`tag ${h.cls}`}>{h.badge}</span>
                     </div>
                   ))}
+                </div>
+                <div className="mori-card">
+                  <div className="mori-card-head">
+                    <h3>执行器与通信解耦</h3>
+                    <span className={`tag ${bot.detached ? 'neutral' : 'pine'}`}>
+                      {bot.detached ? '已解绑' : '已绑定'}
+                    </span>
+                  </div>
+                  <div className="perm-row">
+                    <span>独立通信账号</span>
+                    <code>{bot.accountId || bot.id}</code>
+                  </div>
+                  {!bot.detached && (
+                    <button
+                      className="btn-danger-soft"
+                      type="button"
+                      style={{ alignSelf: 'flex-start' }}
+                      onClick={() => void unbindBotExecutor(bot.id)}
+                    >
+                      解绑执行器（保留通信与历史）
+                    </button>
+                  )}
                 </div>
               </>
             )}

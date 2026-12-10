@@ -47,7 +47,10 @@ export const MessagesPage: React.FC = () => {
     activeThreadId,
     setActiveThreadId,
     sendMessage,
+    revokeMessage,
     inviteBotToGroup,
+    upgradeRoomStorage,
+    enableSignedMessaging,
     todos,
     decideTodo,
     bots,
@@ -509,11 +512,32 @@ export const MessagesPage: React.FC = () => {
                         <div className="self-avatar">我</div>
                         <div className="p-msg-col">
                           <div className="p-byline">
+                            {!m.revoked && (
+                              <button
+                                type="button"
+                                style={{
+                                  border: 'none',
+                                  background: 'transparent',
+                                  color: 'var(--ink-3)',
+                                  fontSize: 11,
+                                  cursor: 'pointer',
+                                  padding: 0,
+                                }}
+                                onClick={() => void revokeMessage(activeChat.id, m.id)}
+                              >
+                                撤回
+                              </button>
+                            )}
                             <span className="p-time">{m.time}</span>
                           </div>
                           <div className="p-bubble-row">
-                            <div className="p-bubble">{renderMentionText(m.text ?? '')}</div>
-                            {m.read && (
+                            <div
+                              className="p-bubble"
+                              style={m.revoked ? { opacity: 0.65, fontStyle: 'italic' } : undefined}
+                            >
+                              {renderMentionText(m.text ?? '')}
+                            </div>
+                            {m.read && !m.revoked && (
                               <span className="receipt-ring" title="已读">
                                 <CheckIcon size={8} />
                               </span>
@@ -742,8 +766,38 @@ export const MessagesPage: React.FC = () => {
                   <div>
                     <div className="drawer-section-title">安全状态</div>
                     <div className="perm-row">
-                      <span>加密会话</span>
-                      <span className="tag pine">端到端已加密</span>
+                      <span>协议模式</span>
+                      <span className={`tag ${activeChat.signedMessaging ? 'pine' : 'neutral'}`}>
+                        {activeChat.signedMessaging ? '签名通信 v1' : '端到端加密 v2'}
+                      </span>
+                    </div>
+                    <div className="perm-row" style={{ marginTop: 8 }}>
+                      <span>离线托管</span>
+                      <span className={`tag ${activeChat.storageMode === 'custody' ? 'pine' : 'neutral'}`}>
+                        {activeChat.storageMode === 'custody' ? '已开启' : '未开启'}
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                      {activeChat.storageMode !== 'custody' && (
+                        <button
+                          className="btn-outline"
+                          type="button"
+                          style={{ flex: 1 }}
+                          onClick={() => void upgradeRoomStorage(activeChat.id)}
+                        >
+                          开启托管
+                        </button>
+                      )}
+                      {!activeChat.signedMessaging && (
+                        <button
+                          className="btn-obsidian"
+                          type="button"
+                          style={{ flex: 1 }}
+                          onClick={() => void enableSignedMessaging(activeChat.id)}
+                        >
+                          开启签名通信
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>

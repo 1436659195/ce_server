@@ -14,7 +14,9 @@ export interface DeliverableDoc {
 
 export interface ChatMessage {
   id: string;
+  eventId?: string;
   seq?: number;
+  revoked?: boolean;
   type?: 'sep';
   text?: string;
   side?: 'self' | 'peer';
@@ -35,9 +37,12 @@ export interface ProgressTask {
 
 export interface ChatThread {
   id: string;
+  serverId?: string;
   type: 'group' | 'dm';
   name?: string;
   botId?: string;
+  signedMessaging?: boolean;
+  storageMode?: 'legacy' | 'custody';
   tag?: { text: string; cls: 'group' | 'indigo' | 'warn' | 'neutral' | 'pine' };
   time: string;
   previewText: string;
@@ -66,6 +71,8 @@ export interface TodoItem {
 
 export interface DigitalPerson {
   id: string;
+  accountId?: string;
+  detached?: boolean;
   name: string;
   engine: EngineKind;
   avatar: string;

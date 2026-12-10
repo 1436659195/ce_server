@@ -1,5 +1,6 @@
 import { DesktopTunnel, type PairRejectReason } from './relay/tunnel';
-import { desktopGroupChat } from './relay/groupChat';
+import type { GroupEnvelope } from './relay/groupProtocol';
+import { DesktopMessagingService } from './messaging/desktopMessagingService';
 import { terminalStreams } from './relay/terminalStreams';
 import type { RelayServerConfig } from './relay/qrParse';
 
@@ -59,7 +60,7 @@ export interface LiveBotRuntime {
     tokens?: { totalTokens?: number; estCostUsd?: number };
   }>;
   memory?: {
-    active?: Array<{ id: string; prompt: string }>;
+    active?: Array<{ id: string; text?: string; prompt?: string }>;
   };
   automations?: Array<{
     id: string;
@@ -102,6 +103,7 @@ export class MachineTunnelHub {
   private readonly tunnels = new Map<string, ManagedTunnel>();
   private readonly deviceId = getOrCreateDesktopId();
   private readonly deviceName = 'Mori Desktop';
+  readonly messaging = new DesktopMessagingService(this.deviceId, '我');
 
   getDeviceId(): string {
     return this.deviceId;
@@ -139,9 +141,9 @@ export class MachineTunnelHub {
         const entry = this.tunnels.get(machineId);
         if (entry) entry.connected = connected;
         if (connected) {
-          desktopGroupChat.attachServer(machineId, (env) => tunnel.sendGroupFrame(env));
+          this.messaging.attachServer(machineId, (env) => tunnel.sendGroupFrame(env as unknown as Record<string, unknown>));
         } else {
-          desktopGroupChat.detachServer(machineId);
+          this.messaging.detachServer(machineId);
         }
         opts?.onStatusChange?.(connected, reason);
       },
@@ -151,7 +153,7 @@ export class MachineTunnelHub {
       },
       onTermGone: opts?.onTermGone,
       onGroupFrame: (env) => {
-        desktopGroupChat.handleIncomingFrame(machineId, env);
+        this.messaging.handleIncomingFrame(machineId, env as unknown as GroupEnvelope);
       },
     });
 
@@ -170,7 +172,7 @@ export class MachineTunnelHub {
   close(machineId: string): void {
     const entry = this.tunnels.get(machineId);
     if (entry) {
-      desktopGroupChat.detachServer(machineId);
+      this.messaging.detachServer(machineId);
       entry.tunnel.close();
       this.tunnels.delete(machineId);
     }
@@ -327,11 +329,20 @@ export class MachineTunnelHub {
     await t.rpc({ op: 'chat.botRuntimeUpdate', name, expectedRevision: -1, patch: { avatarId } }, 6000).catch(() => undefined);
   }
 
-  async addBotMemory(machineId: string, name: string, prompt: string): Promise<void> {
+  async addBotMemory(machineId: string, name: string, text: string, botId?: string): Promise<void> {
     const t = this.get(machineId);
     if (!t) return;
+    const requestId = `madd_${Date.now().toString(36)}`;
     await t
-      .rpc({ op: 'chat.botMemoryControl', name, control: { action: 'add', tier: 'long', prompt } }, 6000)
+      .rpc(
+        {
+          op: 'chat.botMemoryControl',
+          ...(botId ? { botId } : {}),
+          name,
+          control: { requestId, action: 'add', text },
+        },
+        6000,
+      )
       .catch(() => undefined);
   }
 }

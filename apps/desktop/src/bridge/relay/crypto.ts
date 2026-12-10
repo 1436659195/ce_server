@@ -14,6 +14,10 @@ export function sharedSecret(myPrivateKey: Uint8Array, peerPublicKey: Uint8Array
   return nacl.box.before(peerPublicKey, myPrivateKey);
 }
 
+export function randomBytes(len: number): Uint8Array {
+  return nacl.randomBytes(len);
+}
+
 export function seal(sharedKey: Uint8Array, plaintext: Uint8Array): Uint8Array {
   const nonce = nacl.randomBytes(nacl.secretbox.nonceLength);
   const ct = nacl.secretbox(plaintext, nonce, sharedKey);

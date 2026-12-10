@@ -1,12 +1,14 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { localCeBridge } from '@/bridge/localCeBridge';
 import { machineTunnelHub, type LiveDirEntry } from '@/bridge/machineSync';
-import { desktopGroupChat, type DecryptedRoomMessage } from '@/bridge/relay/groupChat';
+import type { DecryptedGroupMsg, StoredGroupEntry } from '@/bridge/groups/groupEngine';
+import type { MessagingAccountEntry } from '@/bridge/messaging/desktopMessagingService';
 import { parseConnectionCode } from '@/bridge/relay/qrParse';
 import { terminalStreams } from '@/bridge/relay/terminalStreams';
 import { ALL_FELT_SRCS, FELT_AVATARS } from '@/data/avatars';
 import type {
   CeDaemonState,
+  ChatMessage,
   ChatThread,
   DeliverableDoc,
   DigitalPerson,
@@ -164,6 +166,53 @@ function mapRootListingToGroups(entries: LiveDirEntry[]): FileFolderGroup[] {
   return groups;
 }
 
+function mapStoredRoomToThread(entry: StoredGroupEntry, existing?: ChatThread): ChatThread {
+  const nonHumans = entry.members.filter((m) => !m.human);
+  const isDm = Boolean(entry.dmBotId || (entry.meta.name.startsWith('私聊') && nonHumans.length <= 1));
+  const dmBotId = entry.dmBotId ?? nonHumans[0]?.botId ?? nonHumans[0]?.memberId;
+  const dmTitle = nonHumans[0]?.name || entry.meta.name.replace(/^私聊\s*·\s*/, '');
+  return {
+    id: entry.groupId,
+    serverId: entry.serverId,
+    type: isDm ? 'dm' : 'group',
+    name: isDm ? dmTitle : entry.meta.name,
+    botId: isDm ? dmBotId : undefined,
+    signedMessaging: Boolean(entry.signedControl),
+    storageMode: entry.storageMode,
+    tag: isDm
+      ? entry.signedControl
+        ? { text: '签名通信', cls: 'pine' }
+        : undefined
+      : entry.signedControl
+        ? { text: '签名群', cls: 'pine' }
+        : { text: '协作群', cls: 'group' },
+    time: existing?.time ?? '',
+    previewText: existing?.previewText ?? '',
+    unread: existing?.unread ?? 0,
+    working: existing?.working ?? false,
+    memberIds: nonHumans.map((m) => m.botId ?? m.memberId),
+    messages: existing?.messages ?? [],
+  };
+}
+
+function mapDecryptedToChatMessage(groupId: string, msg: DecryptedGroupMsg): ChatMessage {
+  const ownerId = machineTunnelHub.messaging.getOwnerId();
+  const isMe = msg.from.memberId === ownerId;
+  const id = msg.eventId ?? `seq_${groupId}_${msg.seq}`;
+  return {
+    id,
+    eventId: msg.eventId,
+    seq: msg.seq,
+    revoked: msg.revoked,
+    side: isMe ? 'self' : 'peer',
+    botId: msg.from.botId ?? msg.from.memberId,
+    fromName: isMe ? '我' : msg.from.name,
+    time: nowHHMM(msg.ts),
+    text: msg.revoked ? (isMe ? '你撤回了一条消息' : `${msg.from.name} 撤回了一条消息`) : msg.text,
+    read: isMe,
+  };
+}
+
 export function getAllFilesOfMachine(machine: MachineNode): WorkspaceFile[] {
   return machine.files.flatMap((g) => g.items);
 }
@@ -184,11 +233,15 @@ interface DesktopContextValue {
   toggleServiceRunning: () => Promise<void>;
   logoutAll: () => void;
 
+  messagingAccounts: MessagingAccountEntry[];
   threads: ChatThread[];
   activeThreadId: string;
   setActiveThreadId: (id: string) => void;
   sendMessage: (threadId: string, text: string) => Promise<void>;
+  revokeMessage: (threadId: string, msgId: string) => Promise<void>;
   inviteBotToGroup: (threadId: string, botId: string) => Promise<void>;
+  upgradeRoomStorage: (threadId: string) => Promise<void>;
+  enableSignedMessaging: (threadId: string) => Promise<void>;
 
   todos: TodoItem[];
   decideTodo: (id: string, decision: 'approved' | 'rejected') => Promise<void>;
@@ -201,6 +254,7 @@ interface DesktopContextValue {
   swapBotAvatar: (botId: string, avatarSrc: string) => Promise<void>;
   addMemoryRule: (botId: string, rule: string) => Promise<void>;
   toggleBotCron: (botId: string, idx: number) => void;
+  unbindBotExecutor: (botId: string) => Promise<void>;
   createDigitalPerson: (input: { name: string; role: string; engine: EngineKind; machineId: string; avatar: string }) => Promise<void>;
   createGroupChat: (input: { name: string; memberIds: string[] }) => Promise<void>;
   openDmWithBot: (botId: string) => Promise<void>;
@@ -245,25 +299,16 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [serviceRunning, setServiceRunning] = useState<boolean>(false);
   const [pin, setPin] = useState<string>('');
 
-  // 100% REAL DATA — zero fake hardcoded bots, threads, todos, or terminals!
+  // 100% REAL DATA — decoupled messaging accounts + rooms + optional digital-person runtimes.
+  const [messagingAccounts, setMessagingAccounts] = useState<MessagingAccountEntry[]>([]);
   const [bots, setBots] = useState<DigitalPerson[]>([]);
   const [todos, setTodos] = useState<TodoItem[]>([]);
   const [threads, setThreads] = useState<ChatThread[]>(() =>
-    desktopGroupChat.listRooms().map((r) => ({
-      id: r.groupId,
-      type: r.isDm ? 'dm' : 'group',
-      name: r.isDm ? r.dmBotName || r.name : r.name,
-      botId: r.dmBotId,
-      tag: r.isDm ? undefined : { text: '协作群', cls: 'group' },
-      time: '',
-      previewText: '',
-      unread: 0,
-      working: false,
-      memberIds: r.members.filter((m) => !m.human).map((m) => m.botId || m.memberId),
-      messages: [],
-    })),
+    machineTunnelHub.messaging.listRooms().map((r) => mapStoredRoomToThread(r)),
   );
-  const [activeThreadId, setActiveThreadIdState] = useState<string>(() => desktopGroupChat.listRooms()[0]?.groupId ?? '');
+  const [activeThreadId, setActiveThreadIdState] = useState<string>(
+    () => machineTunnelHub.messaging.listRooms()[0]?.groupId ?? '',
+  );
   const [activeBotId, setActiveBotId] = useState<string>('');
 
   const [machines, setMachines] = useState<MachineNode[]>(() => {
@@ -320,43 +365,76 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     toastTimerRef.current = window.setTimeout(() => setToast(null), 2400);
   }, []);
 
-  const appendDecryptedMessage = useCallback((msg: DecryptedRoomMessage) => {
-    setThreads((prev) =>
-      prev.map((t) => {
-        if (t.id !== msg.groupId) return t;
-        if (t.messages.some((m) => m.seq === msg.seq)) return t;
-        const timeStr = nowHHMM(msg.ts);
-        return {
-          ...t,
-          time: timeStr,
-          previewText: t.type === 'group' && !msg.isMe ? `${msg.fromName}：${msg.text}` : msg.text,
-          unread: msg.isMe ? t.unread : t.unread + 1,
-          messages: [
-            ...t.messages,
-            {
-              id: `seq-${msg.groupId}-${msg.seq}`,
-              seq: msg.seq,
-              side: msg.isMe ? 'self' : 'peer',
-              botId: msg.fromBotId,
-              fromName: msg.fromName,
-              time: timeStr,
-              text: msg.text,
-              read: msg.isMe,
-            },
-          ],
-        };
-      }),
-    );
+  const rebuildThreadsFromMessaging = useCallback(() => {
+    const rooms = machineTunnelHub.messaging.listRooms();
+    setThreads((prev) => {
+      const byId = new Map(prev.map((t) => [t.id, t]));
+      return rooms.map((r) => mapStoredRoomToThread(r, byId.get(r.groupId)));
+    });
   }, []);
 
-  // Subscribe to live incoming encrypted group/DM messages
-  useEffect(() => {
-    return desktopGroupChat.onMessage((msg) => appendDecryptedMessage(msg));
-  }, [appendDecryptedMessage]);
+  const mergeIncomingMessage = useCallback((groupId: string, msg: DecryptedGroupMsg) => {
+    if (msg.applicationMessage) return; // hide internal runtime control frames from chat bubbles
+    const mapped = mapDecryptedToChatMessage(groupId, msg);
+    const timeStr = mapped.time ?? nowHHMM(msg.ts);
+    setThreads((prev) => {
+      const exists = prev.some((t) => t.id === groupId);
+      const room = machineTunnelHub.messaging.getRoom(groupId);
+      const list = exists ? prev : room ? [mapStoredRoomToThread(room), ...prev] : prev;
+      return list.map((t) => {
+        if (t.id !== groupId) return t;
+        const idx = t.messages.findIndex(
+          (m) => (mapped.eventId && m.eventId === mapped.eventId) || (mapped.seq && m.seq === mapped.seq),
+        );
+        const nextMsgs =
+          idx >= 0
+            ? t.messages.map((m, i) => (i === idx ? mapped : m))
+            : [...t.messages, mapped];
+        const preview = mapped.revoked
+          ? mapped.text ?? '消息已撤回'
+          : t.type === 'group' && mapped.side !== 'self'
+            ? `${mapped.fromName}：${mapped.text ?? ''}`
+            : mapped.text ?? '';
+        return {
+          ...t,
+          signedMessaging: Boolean(room?.signedControl) || t.signedMessaging,
+          storageMode: room?.storageMode ?? t.storageMode,
+          time: timeStr,
+          previewText: preview,
+          unread: idx >= 0 || mapped.side === 'self' ? t.unread : t.unread + 1,
+          messages: nextMsgs,
+        };
+      });
+    });
+  }, []);
 
-  /** Hydrate REAL terminals, REAL file tree, REAL host metrics, REAL bots, REAL approvals, and REAL rooms. */
+  // Subscribe to live incoming Signed/Legacy GroupEngine messages & meta changes
+  useEffect(() => {
+    const unsubMsg = machineTunnelHub.messaging.onMessage((gid, msg) => mergeIncomingMessage(gid, msg));
+    const unsubMeta = machineTunnelHub.messaging.onMeta(() => rebuildThreadsFromMessaging());
+    return () => {
+      unsubMsg();
+      unsubMeta();
+    };
+  }, [mergeIncomingMessage, rebuildThreadsFromMessaging]);
+
+  /**
+   * Hydrate REAL machine state in decoupled order:
+   * 1. Independent communication accounts (`msg.accounts`) + owner custody enrollment (works even with `--communication-only`!)
+   * 2. Real terminals + real file tree + real host metrics
+   * 3. Optional digital-person runtime (`chat.roster` / `chat.botRuntime` / `chat.botPolicy`)
+   * 4. Sync persisted encrypted rooms (Signed Messaging Protocol 1 + v2)
+   */
   const hydrateLiveMachine = useCallback(
     async (machineId: string, machineName: string) => {
+      const tunnel = machineTunnelHub.get(machineId);
+      // Step 1: Decoupled communication accounts & custody enrollment (independent of bot runtime)
+      const commAccounts = tunnel
+        ? await machineTunnelHub.messaging.syncServerAccounts(machineId, tunnel).catch(() => [])
+        : [];
+      setMessagingAccounts(machineTunnelHub.messaging.listAccounts());
+
+      // Step 2: Real workbench & optional digital-person roster
       const [termsRaw, rootEntries, metrics, agents] = await Promise.all([
         machineTunnelHub.listTerminals(machineId).catch(() => null),
         machineTunnelHub.listDir(machineId, '').catch(() => null),
@@ -434,17 +512,23 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
         });
       }
 
-      // Sync REAL digital people (agents) + runtime dossier + pending tool approvals
+      // Step 3: Merge digital-person runtime with independent communication accounts
       const realBots: DigitalPerson[] = [];
       const realTodos: TodoItem[] = [];
+      const matchedAccountIds = new Set<string>();
+
       for (const ag of agents) {
         const [rt, approvals] = await Promise.all([
           machineTunnelHub.fetchBotRuntime(machineId, ag.name).catch(() => null),
           machineTunnelHub.fetchBotApprovals(machineId, ag.name).catch(() => []),
         ]);
-        if (rt?.assistantDetached) continue;
+        const linkedAcc = commAccounts.find(
+          (a) => a.name === ag.name || (rt?.settings?.botId && (a.accountId === rt.settings.botId || a.legacyBotId === rt.settings.botId)),
+        );
+        if (linkedAcc) matchedAccountIds.add(linkedAcc.accountId);
+        const detached = Boolean(rt?.assistantDetached || linkedAcc?.assistantDetached);
 
-        const botId = rt?.settings?.botId || `${machineId}:${ag.name}`;
+        const botId = linkedAcc?.accountId || rt?.settings?.botId || `${machineId}:${ag.name}`;
         const rawPlat = String(ag.platform || rt?.settings?.model || '').toLowerCase();
         const engine: EngineKind = rawPlat.includes('codex')
           ? 'Codex'
@@ -453,21 +537,24 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
             : 'Claude Code';
         const totalTok = (rt?.tasks ?? []).reduce((s, t) => s + (t.tokens?.totalTokens ?? 0), 0);
         const totalCost = (rt?.tasks ?? []).reduce((s, t) => s + (t.tokens?.estCostUsd ?? 0), 0);
-        const activeTask = (rt?.tasks ?? []).some((t) => t.state === 'running' || t.state === 'queued');
+        const activeTask = !detached && (rt?.tasks ?? []).some((t) => t.state === 'running' || t.state === 'queued');
 
         realBots.push({
           id: botId,
+          accountId: linkedAcc?.accountId ?? botId,
+          detached,
           name: ag.name,
           engine,
           avatar: stableAvatarFor(ag.name, rt?.settings?.avatarId),
           machine: resolvedName,
           machineId,
           working: activeTask,
-          role:
-            rt?.onboarding?.guidance?.role ||
-            rt?.settings?.scope ||
-            rt?.settings?.profile ||
-            `${resolvedName} 数字人`,
+          role: detached
+            ? '已解绑执行器 · 独立通信账号'
+            : rt?.onboarding?.guidance?.role ||
+              rt?.settings?.scope ||
+              rt?.settings?.profile ||
+              `${resolvedName} 数字人`,
           kpis: {
             tokens: formatTokCount(totalTok),
             tasks: String((rt?.tasks ?? []).filter((t) => t.state === 'completed').length),
@@ -479,7 +566,7 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
             status: t.state === 'completed' ? '已完成' : t.state === 'running' ? '进行中' : t.state || '处理中',
             cls: t.state === 'completed' ? 'pine' : t.state === 'running' ? 'indigo' : 'neutral',
           })),
-          memories: (rt?.memory?.active ?? []).map((m) => m.prompt),
+          memories: (rt?.memory?.active ?? []).map((m) => m.text || m.prompt || '').filter(Boolean),
           crons: (rt?.automations ?? []).map((a) => ({
             title: a.name,
             schedule: a.schedule?.expr || a.schedule?.at || '周期运行',
@@ -487,30 +574,60 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
           })),
           perms: {
             cwd: ag.cwd || '/',
-            access: '读写 + 终端',
-            autoRead: true,
+            access: detached ? '仅通信（执行器已解绑）' : '读写 + 终端',
+            autoRead: !detached,
             confirmWrite: true,
             hosts: [{ name: resolvedName, badge: '主工作机', cls: 'pine' }],
           },
         });
 
-        for (const ap of approvals) {
-          realTodos.push({
-            id: `ap:${machineId}:${ag.name}:${ap.id}`,
-            botId,
-            botName: ag.name,
-            machineId,
-            approvalId: ap.id,
-            source: resolvedName,
-            title: `${ag.name} 请求执行操作`,
-            kv: [
-              ['操作', ap.operation || ap.tool || 'execute'],
-              ['摘要', ap.summary || '待确认'],
-              ['电脑', resolvedName],
-            ],
-            status: 'pending',
-          });
+        if (!detached) {
+          for (const ap of approvals) {
+            realTodos.push({
+              id: `ap:${machineId}:${ag.name}:${ap.id}`,
+              botId,
+              botName: ag.name,
+              machineId,
+              approvalId: ap.id,
+              source: resolvedName,
+              title: `${ag.name} 请求执行操作`,
+              kv: [
+                ['操作', ap.operation || ap.tool || 'execute'],
+                ['摘要', ap.summary || '待确认'],
+                ['电脑', resolvedName],
+              ],
+              status: 'pending',
+            });
+          }
         }
+      }
+
+      // Include pure/detached communication accounts from `msg.accounts` not in `chat.roster`
+      for (const acc of commAccounts) {
+        if (matchedAccountIds.has(acc.accountId) || acc.disabled) continue;
+        realBots.push({
+          id: acc.accountId,
+          accountId: acc.accountId,
+          detached: acc.assistantDetached !== false,
+          name: acc.name,
+          engine: 'Claude Code',
+          avatar: stableAvatarFor(acc.name),
+          machine: resolvedName,
+          machineId,
+          working: false,
+          role: '独立通信账号（未绑定执行器）',
+          kpis: { tokens: '0', tasks: '0', cost: '$0.00' },
+          deliverables: [],
+          memories: [],
+          crons: [],
+          perms: {
+            cwd: '/',
+            access: '仅通信',
+            autoRead: false,
+            confirmWrite: true,
+            hosts: [{ name: resolvedName, badge: '通信宿主', cls: 'neutral' }],
+          },
+        });
       }
 
       setBots((prev) => {
@@ -526,14 +643,15 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return [...others, ...realTodos];
       });
 
-      // Sync persisted E2E rooms on this machine
-      for (const room of desktopGroupChat.listRooms()) {
+      // Step 4: Sync persisted E2E/Signed rooms hosted on this machine
+      rebuildThreadsFromMessaging();
+      for (const room of machineTunnelHub.messaging.listRooms()) {
         if (room.serverId !== machineId) continue;
-        const msgs = await desktopGroupChat.syncRoom(room.groupId).catch(() => []);
-        for (const m of msgs) appendDecryptedMessage(m);
+        const msgs = await machineTunnelHub.messaging.syncRoom(room.groupId).catch(() => []);
+        for (const m of msgs) mergeIncomingMessage(room.groupId, m);
       }
     },
-    [appendDecryptedMessage],
+    [mergeIncomingMessage, rebuildThreadsFromMessaging],
   );
 
   const attachMachineTunnel = useCallback(
@@ -625,7 +743,7 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
           role: d.kind === 'desktop' ? '当前电脑' : d.authorizedBy ? '副设备' : '手机端',
           roleCls: d.kind === 'desktop' || d.authorizedBy ? 'neutral' : 'pine',
           detail: d.workspaceId ? `工作区 ${d.workspaceId.slice(0, 8)} · 已配对` : '已配对',
-          removable: d.id !== machineTunnelHub.getDeviceId(),
+          removable: d.id !== myDeskId,
         }));
         setPairedDevices(liveDevices);
       }
@@ -639,17 +757,21 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, [attachMachineTunnel, locked, showToast]);
 
-  // Connect saved remote machines on startup
+  // Connect saved remote machines on startup (once unlocked)
   useEffect(() => {
+    if (locked) return;
     for (const m of machines) {
       if (m.kind === 'remote' && m.relay) {
         attachMachineTunnel(m.id, m.name, m.relay, m.pairPin);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locked]);
+
+  useEffect(() => {
     return () => {
       machineTunnelHub.closeAll();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Live host metrics polling (every 4s) for active machine
@@ -758,7 +880,7 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const logoutAll = useCallback(() => {
     machineTunnelHub.closeAll();
-    desktopGroupChat.clearAll();
+    machineTunnelHub.messaging.clearAll();
     hydratedMachinesRef.current.clear();
     clearUnlockedSession();
     try {
@@ -767,6 +889,7 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
       // ignore
     }
     setMachines([createEmptyLocalMachine()]);
+    setMessagingAccounts([]);
     setBots([]);
     setThreads([]);
     setTodos([]);
@@ -779,63 +902,115 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showToast('已退出登录');
   }, [showToast]);
 
-  const getBot = useCallback((id: string) => bots.find((b) => b.id === id), [bots]);
+  const getBot = useCallback((id: string) => bots.find((b) => b.id === id || b.accountId === id), [bots]);
 
   const setActiveThreadId = useCallback((id: string) => {
     setActiveThreadIdState(id);
     setThreads((prev) => prev.map((t) => (t.id === id ? { ...t, unread: 0 } : t)));
-  }, []);
+    if (id && id !== 'todo-inbox') {
+      void machineTunnelHub.messaging.syncRoom(id).then((msgs) => {
+        for (const m of msgs) mergeIncomingMessage(id, m);
+        void machineTunnelHub.messaging.markRoomRead(id, msgs);
+      }).catch(() => undefined);
+    }
+  }, [mergeIncomingMessage]);
 
   const sendMessage = useCallback(
     async (threadId: string, rawText: string) => {
       const text = rawText.trim();
       if (!text) return;
-      const room = desktopGroupChat.getRoom(threadId);
-      if (!room) {
-        showToast('该会话尚未绑定中继加密房间');
+      if (!machineTunnelHub.messaging.getRoom(threadId)) {
+        showToast('该会话尚未绑定加密通信房间');
         return;
       }
       const mentions = Array.from(text.matchAll(/@([\u4e00-\u9fa5A-Za-z0-9_]+)/g)).map((m) => m[1]);
       try {
-        const sent = await desktopGroupChat.postMessage(threadId, text, mentions);
-        appendDecryptedMessage(sent);
+        const sent = await machineTunnelHub.messaging.postMessage(threadId, text, mentions);
+        mergeIncomingMessage(threadId, sent);
       } catch (e) {
         showToast(`发送失败：${(e as Error).message}`);
       }
     },
-    [appendDecryptedMessage, showToast],
+    [mergeIncomingMessage, showToast],
+  );
+
+  const revokeMessage = useCallback(
+    async (threadId: string, msgId: string) => {
+      const thread = threads.find((t) => t.id === threadId);
+      const target = thread?.messages.find((m) => m.id === msgId);
+      if (!target || target.revoked) return;
+      try {
+        const tombstone = await machineTunnelHub.messaging.revokeMessage(threadId, {
+          eventId: target.eventId,
+          seq: target.seq,
+        });
+        if (tombstone) {
+          mergeIncomingMessage(threadId, tombstone);
+        } else {
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.id !== threadId
+                ? t
+                : {
+                    ...t,
+                    messages: t.messages.map((m) =>
+                      m.id === msgId ? { ...m, revoked: true, text: '你撤回了一条消息' } : m,
+                    ),
+                  },
+            ),
+          );
+        }
+        showToast('消息已撤回');
+      } catch (e) {
+        showToast(`撤回失败：${(e as Error).message}`);
+      }
+    },
+    [mergeIncomingMessage, showToast, threads],
   );
 
   const inviteBotToGroup = useCallback(
     async (threadId: string, botId: string) => {
       const bot = getBot(botId);
-      const room = desktopGroupChat.getRoom(threadId);
-      if (!bot || !room || !bot.machineId) return;
+      if (!bot) return;
       try {
-        const invite = await desktopGroupChat.createInvite(room.serverId, room.groupId);
-        const res = await machineTunnelHub.addAgentToGroup(bot.machineId, {
-          code: invite.code,
-          groupId: room.groupId,
-          name: bot.name,
-          cwd: bot.perms.cwd || '/',
-          platform: bot.engine === 'Codex' ? 'codex' : 'claude',
-          role: bot.role,
-        });
-        if (!res.ok) {
-          showToast(res.error || '邀请失败');
-          return;
-        }
-        setThreads((prev) =>
-          prev.map((t) =>
-            t.id !== threadId ? t : { ...t, memberIds: [...new Set([...(t.memberIds ?? []), botId])] },
-          ),
+        await machineTunnelHub.messaging.joinAccountToRoom(
+          threadId,
+          bot.accountId ?? bot.id,
+          (sid) => machineTunnelHub.get(sid),
         );
+        rebuildThreadsFromMessaging();
         showToast(`已邀请 ${bot.name} 加入群聊`);
       } catch (e) {
         showToast(`邀请失败：${(e as Error).message}`);
       }
     },
-    [getBot, showToast],
+    [getBot, rebuildThreadsFromMessaging, showToast],
+  );
+
+  const upgradeRoomStorage = useCallback(
+    async (threadId: string) => {
+      try {
+        await machineTunnelHub.messaging.upgradeRoomStorage(threadId, (sid) => machineTunnelHub.get(sid));
+        rebuildThreadsFromMessaging();
+        showToast('已开启离线托管存储');
+      } catch (e) {
+        showToast(`开启托管失败：${(e as Error).message}`);
+      }
+    },
+    [rebuildThreadsFromMessaging, showToast],
+  );
+
+  const enableSignedMessaging = useCallback(
+    async (threadId: string) => {
+      try {
+        await machineTunnelHub.messaging.enableSignedMessaging(threadId, (sid) => machineTunnelHub.get(sid));
+        rebuildThreadsFromMessaging();
+        showToast('已升级为签名通信协议 v1');
+      } catch (e) {
+        showToast(`开启签名通信失败：${(e as Error).message}`);
+      }
+    },
+    [rebuildThreadsFromMessaging, showToast],
   );
 
   const decideTodo = useCallback(
@@ -863,7 +1038,7 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     async (botId: string, avatarSrc: string) => {
       const bot = getBot(botId);
       setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, avatar: avatarSrc } : b)));
-      if (bot?.machineId) {
+      if (bot?.machineId && !bot.detached) {
         await machineTunnelHub.updateBotAvatar(bot.machineId, bot.name, avatarIdFromSrc(avatarSrc));
       }
       showToast('已更新数字人形象');
@@ -877,8 +1052,8 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!trimmed) return;
       const bot = getBot(botId);
       setBots((prev) => prev.map((b) => (b.id === botId ? { ...b, memories: [trimmed, ...b.memories] } : b)));
-      if (bot?.machineId) {
-        await machineTunnelHub.addBotMemory(bot.machineId, bot.name, trimmed);
+      if (bot?.machineId && !bot.detached) {
+        await machineTunnelHub.addBotMemory(bot.machineId, bot.name, trimmed, bot.id);
       }
       showToast('已添加记忆规则');
     },
@@ -893,6 +1068,39 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     );
   }, []);
 
+  const unbindBotExecutor = useCallback(
+    async (botId: string) => {
+      const bot = getBot(botId);
+      if (!bot || !bot.machineId) return;
+      const tunnel = machineTunnelHub.get(bot.machineId);
+      if (!tunnel?.isOpen) {
+        showToast('目标电脑未在线，无法解绑');
+        return;
+      }
+      try {
+        await machineTunnelHub.messaging.unbindExecutor(bot.accountId ?? bot.id, tunnel);
+        setBots((prev) =>
+          prev.map((b) =>
+            b.id === bot.id
+              ? {
+                  ...b,
+                  detached: true,
+                  working: false,
+                  role: '已解绑执行器 · 独立通信账号',
+                  perms: { ...b.perms, access: '仅通信（执行器已解绑）', autoRead: false },
+                }
+              : b,
+          ),
+        );
+        setMessagingAccounts(machineTunnelHub.messaging.listAccounts());
+        showToast(`已解绑「${bot.name}」执行器（通信账号与历史消息保留）`);
+      } catch (e) {
+        showToast(`解绑失败：${(e as Error).message}`);
+      }
+    },
+    [getBot, showToast],
+  );
+
   const createDigitalPerson = useCallback(
     async (input: { name: string; role: string; engine: EngineKind; machineId: string; avatar: string }) => {
       const machine = machines.find((m) => m.id === input.machineId) ?? machines[0];
@@ -902,15 +1110,11 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
       try {
         showToast(`正在 ${machine.name} 上创建 ${input.name}...`);
-        const room = await desktopGroupChat.createRoom({
+        const room = await machineTunnelHub.messaging.createRoom({
           serverId: machine.id,
           name: `私聊 · ${input.name}`,
-          ownerName: '我',
-          createdBy: machineTunnelHub.getDeviceId(),
-          isDm: true,
-          dmBotName: input.name,
         });
-        const invite = await desktopGroupChat.createInvite(machine.id, room.groupId);
+        const invite = await machineTunnelHub.messaging.createInvite(machine.id, room.groupId);
         const res = await machineTunnelHub.addAgentToGroup(machine.id, {
           code: invite.code,
           groupId: room.groupId,
@@ -924,23 +1128,9 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
           return;
         }
         await machineTunnelHub.updateBotAvatar(machine.id, input.name, avatarIdFromSrc(input.avatar));
-        const botId = `${machine.id}:${input.name}`;
-        room.dmBotId = botId;
-        setThreads((prev) => [
-          {
-            id: room.groupId,
-            type: 'dm',
-            name: input.name,
-            botId,
-            time: nowHHMM(),
-            previewText: input.role || '已就绪',
-            unread: 0,
-            messages: [{ id: `sep-${room.groupId}`, type: 'sep', text: `今天 ${nowHHMM()}` }],
-          },
-          ...prev,
-        ]);
         hydratedMachinesRef.current.delete(machine.id);
         await hydrateLiveMachine(machine.id, machine.name);
+        rebuildThreadsFromMessaging();
         setActiveThreadIdState(room.groupId);
         setModal(null);
         setPageState('messages');
@@ -949,52 +1139,35 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(`创建失败：${(e as Error).message}`);
       }
     },
-    [hydrateLiveMachine, machines, showToast],
+    [hydrateLiveMachine, machines, rebuildThreadsFromMessaging, showToast],
   );
 
   const createGroupChat = useCallback(
     async (input: { name: string; memberIds: string[] }) => {
-      const hostMachine = machines.find((m) => machineTunnelHub.isConnected(m.id));
+      const firstBot = getBot(input.memberIds[0]);
+      const hostMachine =
+        (firstBot?.machineId ? machines.find((m) => m.id === firstBot.machineId && machineTunnelHub.isConnected(m.id)) : undefined) ??
+        machines.find((m) => machineTunnelHub.isConnected(m.id));
       if (!hostMachine) {
         showToast('请先等待本机或远程电脑连接完成');
         return;
       }
       try {
-        const room = await desktopGroupChat.createRoom({
+        const room = await machineTunnelHub.messaging.createRoom({
           serverId: hostMachine.id,
           name: input.name,
-          ownerName: '我',
-          createdBy: machineTunnelHub.getDeviceId(),
-          isDm: false,
         });
         for (const botId of input.memberIds) {
           const b = getBot(botId);
-          if (!b?.machineId) continue;
-          const inv = await desktopGroupChat.createInvite(hostMachine.id, room.groupId);
-          await machineTunnelHub.addAgentToGroup(b.machineId, {
-            code: inv.code,
-            groupId: room.groupId,
-            name: b.name,
-            cwd: b.perms.cwd || '/',
-            platform: b.engine === 'Codex' ? 'codex' : 'claude',
-            role: b.role,
-          });
+          if (!b) continue;
+          await machineTunnelHub.messaging.joinAccountToRoom(
+            room.groupId,
+            b.accountId ?? b.id,
+            (sid) => machineTunnelHub.get(sid),
+          );
         }
-        setThreads((prev) => [
-          {
-            id: room.groupId,
-            type: 'group',
-            name: input.name,
-            tag: { text: '协作群', cls: 'group' },
-            time: nowHHMM(),
-            previewText: '协作群已创建',
-            unread: 0,
-            working: true,
-            memberIds: input.memberIds,
-            messages: [{ id: `sep-${room.groupId}`, type: 'sep', text: `今天 ${nowHHMM()}` }],
-          },
-          ...prev,
-        ]);
+        await machineTunnelHub.messaging.syncRoom(room.groupId).catch(() => []);
+        rebuildThreadsFromMessaging();
         setActiveThreadIdState(room.groupId);
         setModal(null);
         setPageState('messages');
@@ -1003,61 +1176,43 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
         showToast(`建群失败：${(e as Error).message}`);
       }
     },
-    [getBot, machines, showToast],
+    [getBot, machines, rebuildThreadsFromMessaging, showToast],
   );
 
   const openDmWithBot = useCallback(
     async (botId: string) => {
-      const existing = threads.find((t) => t.type === 'dm' && t.botId === botId);
+      const bot = getBot(botId);
+      const existing = threads.find(
+        (t) => t.type === 'dm' && (t.botId === botId || (bot?.accountId && t.botId === bot.accountId)),
+      );
       if (existing) {
         setActiveThreadId(existing.id);
         setPageState('messages');
         return;
       }
-      const bot = getBot(botId);
       if (!bot || !bot.machineId || !machineTunnelHub.isConnected(bot.machineId)) {
-        showToast('数字人所在电脑未在线');
+        showToast('目标账号所在电脑未在线');
         return;
       }
       try {
-        const room = await desktopGroupChat.createRoom({
+        const room = await machineTunnelHub.messaging.createRoom({
           serverId: bot.machineId,
           name: `私聊 · ${bot.name}`,
-          ownerName: '我',
-          createdBy: machineTunnelHub.getDeviceId(),
-          isDm: true,
-          dmBotName: bot.name,
-          dmBotId: bot.id,
+          dmBotId: bot.accountId ?? bot.id,
         });
-        const inv = await desktopGroupChat.createInvite(bot.machineId, room.groupId);
-        await machineTunnelHub.addAgentToGroup(bot.machineId, {
-          code: inv.code,
-          groupId: room.groupId,
-          name: bot.name,
-          cwd: bot.perms.cwd || '/',
-          platform: bot.engine === 'Codex' ? 'codex' : 'claude',
-          role: bot.role,
-        });
-        setThreads((prev) => [
-          {
-            id: room.groupId,
-            type: 'dm',
-            name: bot.name,
-            botId: bot.id,
-            time: nowHHMM(),
-            previewText: bot.role,
-            unread: 0,
-            messages: [{ id: `sep-${room.groupId}`, type: 'sep', text: `今天 ${nowHHMM()}` }],
-          },
-          ...prev,
-        ]);
+        await machineTunnelHub.messaging.joinAccountToRoom(
+          room.groupId,
+          bot.accountId ?? bot.id,
+          (sid) => machineTunnelHub.get(sid),
+        );
+        rebuildThreadsFromMessaging();
         setActiveThreadIdState(room.groupId);
         setPageState('messages');
       } catch (e) {
         showToast(`打开对话失败：${(e as Error).message}`);
       }
     },
-    [getBot, setActiveThreadId, showToast, threads],
+    [getBot, rebuildThreadsFromMessaging, setActiveThreadId, showToast, threads],
   );
 
   const openBotDossier = useCallback((botId: string) => {
@@ -1340,11 +1495,15 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     restartService,
     toggleServiceRunning,
     logoutAll,
+    messagingAccounts,
     threads,
     activeThreadId,
     setActiveThreadId,
     sendMessage,
+    revokeMessage,
     inviteBotToGroup,
+    upgradeRoomStorage,
+    enableSignedMessaging,
     todos,
     decideTodo,
     totalUnread,
@@ -1355,6 +1514,7 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     swapBotAvatar,
     addMemoryRule,
     toggleBotCron,
+    unbindBotExecutor,
     createDigitalPerson,
     createGroupChat,
     openDmWithBot,
