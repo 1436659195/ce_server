@@ -37,33 +37,52 @@ export class MessagingRuntimeAdapter {
   }
   private async sweep(selected?: string): Promise<void> {
     const {store}=this.opts.engine
+    let firstError: unknown
+    const recordError = (error: unknown) => {
+      if (firstError === undefined) firstError = error
+      else this.opts.onError?.(error)
+    }
     for(const account of store.accounts()) {
       if(this.stopped)return
       if(selected&&account.id!==selected||account.disabled||this.opts.enabled&&!this.opts.enabled(account.id))continue
-      let after=this.opts.runtimeStore.messagingCursor(account.id)
-      while(!this.stopped) {
-        const page=store.events(account.id,after,200)
-        for(const event of page.items) {
-          if(this.stopped||this.opts.enabled&&!this.opts.enabled(account.id))break
-          const message=event.messageRef?store.visibleMessage(account.id,event.messageRef):undefined
-          this.opts.runtimeStore.stageMessagingEvent(account.id,event,message)
-          after=event.cursor
+      try {
+        let after=this.opts.runtimeStore.messagingCursor(account.id)
+        while(!this.stopped) {
+          const page=store.events(account.id,after,200)
+          for(const event of page.items) {
+            if(this.stopped||this.opts.enabled&&!this.opts.enabled(account.id))break
+            const message=event.messageRef?store.visibleMessage(account.id,event.messageRef):undefined
+            this.opts.runtimeStore.stageMessagingEvent(account.id,event,message)
+            after=event.cursor
+          }
+          if(!page.cursor||after!==page.cursor)break
         }
-        if(!page.cursor||after!==page.cursor)break
-      }
-      const withheld=await this.prepareRecovery(account.id)
-      // Runtime owns this durable queue. A crash after dispatch can replay only an idempotent input.
-      for(const queued of this.opts.runtimeStore.messagingPending(account.id)) {
-        if(this.stopped||this.opts.enabled&&!this.opts.enabled(account.id))break
-        const event=queued.event
-        const message=event.messageRef?store.visibleMessage(account.id,event.messageRef):queued.message
-        if(message&&!message.application&&withheld.has(message.roomId)&&event.kind==='message')continue
-        if(message&&(event.kind==='message'||event.kind==='revoked'))await this.opts.dispatch(account.id,message,event)
-        else await this.opts.onEvent?.(account.id,event)
-        this.opts.runtimeStore.finishMessagingEvent(account.id,event.id)
-        store.confirmDelivery(`runtime:${account.id}`,event.cursor)
+        const withheld=await this.prepareRecovery(account.id)
+        const blockedRooms=new Set<string>()
+        // Runtime owns this durable queue. Failures stay isolated per (account, room) so one broken room
+        // never blocks private chats, other groups, or sibling accounts on the same machine.
+        for(const queued of this.opts.runtimeStore.messagingPending(account.id)) {
+          if(this.stopped||this.opts.enabled&&!this.opts.enabled(account.id))break
+          const event=queued.event
+          const message=event.messageRef?store.visibleMessage(account.id,event.messageRef):queued.message
+          const roomId=message?.roomId??event.roomId
+          if(roomId&&blockedRooms.has(roomId))continue
+          if(message&&!message.application&&withheld.has(message.roomId)&&event.kind==='message')continue
+          try {
+            if(message&&(event.kind==='message'||event.kind==='revoked'))await this.opts.dispatch(account.id,message,event)
+            else await this.opts.onEvent?.(account.id,event)
+            this.opts.runtimeStore.finishMessagingEvent(account.id,event.id)
+            store.confirmDelivery(`runtime:${account.id}`,event.cursor)
+          } catch(error) {
+            if(roomId)blockedRooms.add(roomId)
+            recordError(error)
+          }
+        }
+      } catch(error) {
+        recordError(error)
       }
     }
+    if(firstError !== undefined) throw firstError
   }
   /** Freeze the focus before the first await. A later arrival never changes an already selected recovery batch. */
   private async prepareRecovery(accountId:string):Promise<Set<string>> {
@@ -86,9 +105,23 @@ export class MessagingRuntimeAdapter {
       const room=store.room(roomId)
       if(!room||room.incomplete||room.gaps?.length){withheld.add(roomId);continue}
       const member=store.membership(accountId,roomId),identities=new Set([accountId,account.name,member?.memberId].filter((id):id is string=>!!id))
+      const quotesMe=(message:MessagingMessage):boolean=>{
+        const targetRef=message.replyTo??message.quote?.messageRef??(message.quote?.seq!==undefined?`${roomId}:${message.quote.seq}`:undefined)
+        if(!targetRef)return false
+        const resolved=store.visibleMessage(accountId,targetRef)??(()=>{
+          const alias=store.resolveAlias({sourceSystem:'relay',accountId,roomId,legacyId:targetRef})
+          return alias?store.visibleMessage(accountId,alias):undefined
+        })()
+        if(!resolved||resolved.roomId!==roomId)return false
+        const transport=resolved.transport as {from?:{memberId?:string;botId?:string};authorAccountId?:string}|undefined
+        return [resolved.authorAccountId,resolved.authorMemberId,transport?.from?.memberId,transport?.from?.botId,transport?.authorAccountId].some(id=>typeof id==='string'&&identities.has(id))
+      }
       const sorted=[...queued].sort((a,b)=>(a.message!.seq??Number.MAX_SAFE_INTEGER)-(b.message!.seq??Number.MAX_SAFE_INTEGER)||a.message!.timestamp-b.message!.timestamp||a.message!.ref.localeCompare(b.message!.ref))
       const focus=new Set(sorted.slice(-20).map(item=>item.event.id))
-      for(const item of sorted)if(item.message!.mentions?.some(id=>identities.has(id)))focus.add(item.event.id)
+      for(const item of sorted){
+        const msg=item.message!
+        if(msg.mentions?.some(id=>id==='*'||id==='all'||identities.has(id))||quotesMe(msg))focus.add(item.event.id)
+      }
       this.opts.runtimeStore.transaction(()=>{
         this.opts.runtimeStore.setMessagingRecovery(accountId,sorted.filter(item=>focus.has(item.event.id)).map(item=>item.event.id),'focus')
         this.opts.runtimeStore.setMessagingRecovery(accountId,sorted.filter(item=>!focus.has(item.event.id)).map(item=>item.event.id),'archive')

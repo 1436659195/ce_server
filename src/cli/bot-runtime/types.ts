@@ -387,6 +387,32 @@ export interface RuntimeArtifact {
   path: string; size: number; hash: string; revision: number; createdAt: number
   name?: string
 }
+export type RuntimeGroupGovernanceControl =
+  | {
+      action: 'approve_join' | 'configure_grant'
+      roomId: string
+      tokenLimit?: number | null
+      directoryMode?: 'isolated' | 'chat_only' | 'custom'
+      workspaceDirectory?: string | null
+    }
+  | {
+      action: 'approve_quota'
+      roomId: string
+      addTokens?: number
+      newTokenLimit?: number
+    }
+  | {
+      action: 'reject'
+      roomId: string
+    }
+  | {
+      action: 'approve_peer' | 'reject_peer' | 'revoke_peer'
+      roomId: string
+      fromBotId: string
+      permissions?: Array<'command' | 'stop' | 'assist'>
+      ttlMs?: number | null
+    }
+
 export interface RuntimeView {
   assistantDetached?: boolean
   /** Owner-only initialization state and original guidance, independent of model readiness. */
@@ -394,6 +420,9 @@ export interface RuntimeView {
   sharings?:Array<Pick<import('./sharing').SharingProposal,'id'|'revision'|'state'|'sourceId'|'sourceVersion'|'targetId'|'targetEpoch'|'text'|'attachments'|'recipientIds'|'fragmentId'>>
   conversationId?: string
   collaborations?: Array<{id:string;revision:number;state:'pending'|'approved'|'rejected'|'revoked'|'expired';initiator:{botId:string;name:string};helper:{botId:string;name:string};beneficiary:{botId:string;name:string};taskId:string;goal:string;machineId:string;directory:string;operations:Array<'read'|'create'|'edit'|'delete'|'execute'>;expiresAt:number;error?:string}>
+  groupGrants?: import('./group-governance').GroupRoomGrant[]
+  groupNotices?: import('./group-governance').GroupOwnerNotice[]
+  peerApprovals?: import('./group-governance').GroupPeerApproval[]
   roles?: import('./conversations').ConversationRole[]
   protocol: 1; settings: RuntimeSettings; capabilities: { groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
   proactive?: ContactView

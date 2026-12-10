@@ -19,10 +19,23 @@ export interface GroupActivityEntry extends GroupActivityDraft {
 export interface GroupActivityEvent {
   type: 'activity'; roomId: string; membershipEpoch: number; entry: GroupActivityEntry
 }
+export type GroupGraphPermission = 'command' | 'stop' | 'assist'
+export interface GroupGraphEdge {
+  fromBotId: string
+  toBotId: string
+  permissions: GroupGraphPermission[]
+  note?: string
+}
+export interface GroupCollaborationGraph {
+  version: 1
+  edges: GroupGraphEdge[]
+}
 export interface GroupAnnouncementEvent {
   type: 'announcement'; roomId: string; membershipEpoch: number; text: string; revision: number
   /** Exact prior announcement event, so delayed delivery cannot replace newer rules. */
   previousMessageRef?: string
+  /** Optional owner-authored collaboration graph governing bot-to-bot command/stop/assist edges. */
+  graph?: GroupCollaborationGraph
 }
 export interface GroupAnnouncementView extends GroupAnnouncementEvent {
   messageRef: string; authorMemberId: string; createdAt: number
@@ -43,10 +56,31 @@ export function isGroupActivity(value: unknown): value is GroupActivityEvent {
     (entry.questionId === undefined || bounded(entry.questionId, 400)) && (entry.questionMessageRef === undefined || bounded(entry.questionMessageRef, 400)) &&
     (entry.resultMessageRef === undefined || bounded(entry.resultMessageRef, 400))
 }
+export function isGroupCollaborationGraph(value: unknown): value is GroupCollaborationGraph {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const graph = value as Partial<GroupCollaborationGraph>
+  if (graph.version !== 1 || !Array.isArray(graph.edges) || graph.edges.length > 64) return false
+  const validPerms = new Set<string>(['command', 'stop', 'assist'])
+  const seen = new Set<string>()
+  for (const edge of graph.edges) {
+    if (!edge || typeof edge !== 'object' || Array.isArray(edge)) return false
+    const item = edge as Partial<GroupGraphEdge>
+    if (!bounded(item.fromBotId, 400) || !bounded(item.toBotId, 400) || item.fromBotId === item.toBotId) return false
+    if (!Array.isArray(item.permissions) || !item.permissions.length || item.permissions.length > 3) return false
+    if (item.permissions.some(perm => typeof perm !== 'string' || !validPerms.has(perm))) return false
+    if (new Set(item.permissions).size !== item.permissions.length) return false
+    if (item.note !== undefined && !bounded(item.note, 200, true)) return false
+    const pair = `${item.fromBotId}->${item.toBotId}`
+    if (seen.has(pair)) return false
+    seen.add(pair)
+  }
+  return true
+}
 export function isGroupAnnouncement(value: unknown): value is GroupAnnouncementEvent {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const event = value as Partial<GroupAnnouncementEvent>
   return event.type === 'announcement' && bounded(event.roomId, 400) && Number.isSafeInteger(event.membershipEpoch) && Number(event.membershipEpoch) > 0 &&
     bounded(event.text, 4000, true) && Number.isSafeInteger(event.revision) && Number(event.revision) > 0 &&
-    (event.revision === 1 ? event.previousMessageRef === undefined : bounded(event.previousMessageRef, 400))
+    (event.revision === 1 ? event.previousMessageRef === undefined : bounded(event.previousMessageRef, 400)) &&
+    (event.graph === undefined || isGroupCollaborationGraph(event.graph))
 }

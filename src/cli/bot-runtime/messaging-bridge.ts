@@ -80,7 +80,17 @@ export class DigitalPersonMessagingBridge {
     this.blackboard = new GroupBlackboardService({ store: runtime.store.groupBlackboard,
       context: (id, roomId) => this.groupContext(id, roomId),
       verifySource: (id, event) => this.verifyActivitySource(id, event),
-      send: (id, roomId, payload, opKey) => this.sendGroupApplication(id, roomId, payload, opKey) })
+      send: (id, roomId, payload, opKey) => this.sendGroupApplication(id, roomId, payload, opKey),
+      onAnnouncementGraphChanged: (id, roomId, announcement) => {
+        try {
+          const bot = this.options.getBot(id)
+          const relevant = (announcement.graph?.edges ?? []).filter(e => e.fromBotId === id || e.toBotId === id)
+          const summary = relevant.length
+            ? `群主更新了协作图谱（v${announcement.revision}）：${relevant.map(e => `${e.fromBotId}->${e.toBotId}(${e.permissions.join('/')})`).join('，')}。在入群红线内已自动生效。`
+            : `群主更新了协作图谱（v${announcement.revision}）：已清除与本数字人相关的上下级协作边。`
+          runtime.store.groupGovernance.recordNotice({ botId: id, roomId, ownerPhoneId: bot.ownerPhoneId, kind: 'graph_updated', summary, revision: announcement.revision })
+        } catch { /* Non-blocking owner notice */ }
+      } })
     runtime.configureGroupChat({ context: (id, roomId) => this.groupContext(id, roomId),
       verifyGroupObservation: (id, input) => this.verifyGroupObservation(id, input),
       publishActivity: (id, roomId, entry) => this.blackboard!.publishActivity(id, roomId, entry),
@@ -148,7 +158,12 @@ export class DigitalPersonMessagingBridge {
     const legacyPrivate = roomId === bot.groupId && !binding.signedOnly && !this.engine.store.setting(`signed-room:${roomId}`)
     const botMatches = legacyPrivate ? !mine?.botId || mine.botId === accountId : mine?.botId === accountId
     const ownerMatches = legacyPrivate ? !mine?.ownerPhoneId || mine.ownerPhoneId === bot.ownerPhoneId : mine?.ownerPhoneId === bot.ownerPhoneId
-    if (!mine || mine.human || !botMatches || mine.machineId !== this.engine.options.cid || !ownerMatches || meta?.createdBy !== bot.ownerPhoneId) throw new Error('新版群身份或主人不匹配')
+    const isExternalRoom = !!meta?.createdBy && meta.createdBy !== bot.ownerPhoneId
+    if (!mine || mine.human || !botMatches || mine.machineId !== this.engine.options.cid || !ownerMatches || !meta?.createdBy) throw new Error('新版群身份或主人不匹配')
+    if (isExternalRoom && !binding.members?.some(member => member.human && !member.guest && member.phoneId === bot.ownerPhoneId) && !runtime.store.groupGovernance.get(accountId, roomId)) {
+      // External group where the bot's owner hasn't signed a room grant yet: emit a pending_join todo card.
+      runtime.requestGroupJoin(accountId, roomId, { roomName: binding.groupName, roomOwnerId: meta.createdBy })
+    }
     if (roomId === bot.groupId) {
       runtime.registerConversation(accountId, { id: roomId, botId: accountId, ownerPhoneId: bot.ownerPhoneId, kind: 'dm', name: binding.groupName, epoch: meta.membershipEpoch ?? 1, revision: meta.roleRevision ?? 1, active: true, fromSeq: mine.historyFromSeq ?? 0, roles: [], incomplete: this.engine.store.room(roomId)?.incomplete || meta.keyRotationRequired === true })
       return
@@ -177,7 +192,21 @@ export class DigitalPersonMessagingBridge {
       } catch { rolesReady = false; publicReady = false }
       return { botId: member.botId ?? '', memberId: member.memberId, machineId: member.machineId ?? '', name: member.name, role, description, publicReady, revision: member.roleRevision ?? 0 }
     })
-    runtime.registerConversation(accountId, { id: roomId, botId: accountId, kind: 'group', name: binding.groupName, ownerPhoneId: bot.ownerPhoneId, epoch: meta.membershipEpoch ?? 1, revision: meta.roleRevision ?? 0, active: true, fromSeq: mine.historyFromSeq ?? Number.MAX_SAFE_INTEGER, roles, rolesReady, members: (binding.members ?? []).map(member => ({ memberId: member.memberId, name: member.name, human: member.human === true, ...(!member.human ? { botId: member.botId, machineId: member.machineId } : {}) })), membersObservedAt: Date.now(), recipientIds: (binding.members ?? []).map(member => member.memberId), incomplete: this.engine.store.room(roomId)?.incomplete || meta.keyRotationRequired === true, windows: mine.membershipWindows })
+    const memberList = binding.members ?? []
+    const commanderIds = Array.isArray(meta.commanderIds) ? meta.commanderIds.filter(id => typeof id === 'string') : []
+    const memberOwners = Object.fromEntries(memberList.flatMap(member => {
+      const ownerId = member.human ? member.phoneId : member.ownerPhoneId
+      return ownerId ? [[member.memberId, ownerId]] : []
+    }))
+    const memberRoles = Object.fromEntries(memberList.map(member => [
+      member.memberId,
+      member.human && member.phoneId === meta.createdBy
+        ? 'owner' as const
+        : member.human && member.phoneId && commanderIds.includes(member.phoneId)
+          ? 'commander' as const
+          : 'member' as const,
+    ]))
+    runtime.registerConversation(accountId, { id: roomId, botId: accountId, kind: 'group', name: binding.groupName, ownerPhoneId: bot.ownerPhoneId, roomOwnerId: meta.createdBy, ...(commanderIds.length ? { commanderIds } : {}), epoch: meta.membershipEpoch ?? 1, revision: meta.roleRevision ?? 0, active: true, fromSeq: mine.historyFromSeq ?? Number.MAX_SAFE_INTEGER, roles, rolesReady, members: memberList.map(member => ({ memberId: member.memberId, name: member.name, human: member.human === true, ...(!member.human ? { botId: member.botId, machineId: member.machineId } : {}) })), memberOwners, memberRoles, membersObservedAt: Date.now(), recipientIds: memberList.map(member => member.memberId), incomplete: this.engine.store.room(roomId)?.incomplete || meta.keyRotationRequired === true, windows: mine.membershipWindows })
   }
 
   private async receive(accountId: string, incoming: MessagingMessage): Promise<void> {
@@ -221,7 +250,10 @@ export class DigitalPersonMessagingBridge {
     const missing = message.unavailableAttachments as Array<{ name: string }> | undefined
     const text = message.text + (missing?.length ? `\n[附件暂不可用：${missing.map(file => file.name).join('、')}；尚未读取文件内容]` : '')
     const groupAddressing = incoming.roomId !== bot.groupId ? this.resolveGroupAddressing(accountId, incoming) : undefined
-    runtime.receive(accountId, { groupId: message.roomId, seq: wire.seq, text, attachments, senderId: member.human ? member.phoneId ?? member.memberId : member.botId ?? member.memberId, author: member.human ? 'human' : 'bot', memberId: member.memberId, createdAt: message.timestamp, conversationEpoch: binding.meta?.membershipEpoch, sourceMessageRef: message.ref, mentioned: !!groupAddressing && (groupAddressing.all || groupAddressing.botIds.includes(accountId) || groupAddressing.quote?.authorBotId === accountId), ...(groupAddressing ? {groupAddressing} : {}) })
+    const quotedTaskBinding = groupAddressing?.quote?.authorBotId === accountId && groupAddressing.quote.taskId
+      ? { targetTaskId: groupAddressing.quote.taskId, ...(groupAddressing.quote.questionId ? { questionId: groupAddressing.quote.questionId } : {}) }
+      : undefined
+    runtime.receive(accountId, { groupId: message.roomId, seq: wire.seq, text, attachments, senderId: member.human ? member.phoneId ?? member.memberId : member.botId ?? member.memberId, author: member.human ? 'human' : 'bot', memberId: member.memberId, createdAt: message.timestamp, conversationEpoch: binding.meta?.membershipEpoch, sourceMessageRef: message.ref, mentioned: !!groupAddressing && (groupAddressing.all || groupAddressing.botIds.includes(accountId) || groupAddressing.quote?.authorBotId === accountId), ...(groupAddressing ? {groupAddressing} : {}), ...(quotedTaskBinding ?? {}) })
   }
   private groupActor(member: GroupMember): GroupActor {
     return { memberId: member.memberId, ownerId: member.human ? member.phoneId ?? '' : member.ownerPhoneId ?? '', human: member.human === true, ...(!member.human ? { botId: member.botId, machineId: member.machineId } : {}), ...(member.guest ? { guest: true } : {}) }
@@ -230,7 +262,7 @@ export class DigitalPersonMessagingBridge {
     if (!this.enabled(accountId)) return
     const bot = this.options.getBot(accountId), binding = this.engine.identity(accountId).groups[roomId]
     if (roomId === bot.groupId || !binding || binding.active === false || binding.meta?.protocol !== 2 || binding.meta.keyRotationRequired || !this.engine.store.membership(accountId, roomId)?.active) return
-    return { roomId, ownerId: bot.ownerPhoneId, membershipEpoch: binding.meta.membershipEpoch ?? 1, active: true, members: (binding.members ?? []).map(member => this.groupActor(member)) }
+    return { roomId, ownerId: binding.meta.createdBy ?? bot.ownerPhoneId, membershipEpoch: binding.meta.membershipEpoch ?? 1, active: true, members: (binding.members ?? []).map(member => this.groupActor(member)) }
   }
   private async sendGroupApplication(accountId: string, roomId: string, payload: GroupChatPayload, opKey: string): Promise<{messageRef:string;createdAt:number}> {
     const generation=this.generation
@@ -257,7 +289,7 @@ export class DigitalPersonMessagingBridge {
     if(!context||!message||message.revokedAt||message.roomId!==roomId)return
     const epoch=(message.transport as {membershipEpoch?:number}|undefined)?.membershipEpoch
     const actor=this.messageActor(message,context)
-    if(epoch!==context.membershipEpoch||!actor||actor.guest)return
+    if((epoch!==undefined&&epoch>context.membershipEpoch)||!actor||actor.guest)return
     return {message,actor,context}
   }
   private canonicalQuote(accountId:string,message:MessagingMessage):MessagingMessage|undefined {
@@ -291,7 +323,7 @@ export class DigitalPersonMessagingBridge {
     try {
       if(!input.sourceMessageRef||input.botId!==accountId)return false
       const source=this.currentMessage(accountId,input.groupId,input.sourceMessageRef)
-      if(!source||source.message.application||source.actor.botId===accountId||source.actor.memberId!==input.memberId||source.message.timestamp!==input.createdAt||source.context.membershipEpoch!==input.conversationEpoch)return false
+      if(!source||source.message.application||source.actor.botId===accountId||source.actor.memberId!==input.memberId||source.message.timestamp!==input.createdAt||(input.conversationEpoch!==undefined&&input.conversationEpoch>source.context.membershipEpoch))return false
       const sender=source.actor.human?source.actor.ownerId:source.actor.botId??source.actor.memberId
       return sender===input.senderId&&input.author===(source.actor.human?'human':'bot')
     }catch{return false}
@@ -407,7 +439,9 @@ export class DigitalPersonMessagingBridge {
       if (generation !== this.generation || !this.enabled(reply.botId) || current.policyRevision !== reply.policyRevision || !binding || binding.active === false || !this.engine.store.membership(reply.botId, roomId)?.active) throw new Error('回复的权限或接收者已改变')
       this.refreshMembership(reply.botId, roomId)
       if (roomId !== bot.groupId && (binding.meta?.protocol !== 2 || binding.meta.keyRotationRequired)) throw new Error('目标群的成员或群钥已改变')
-      if (!binding.members?.some(member => member.phoneId === bot.ownerPhoneId && member.human && !member.guest)) throw new Error('owner 已不在聊天中')
+      const roomOwnerId = binding.meta?.createdBy ?? bot.ownerPhoneId
+      const hasOwnerOrRoomOwner = binding.members?.some(member => member.human && !member.guest && (member.phoneId === bot.ownerPhoneId || member.phoneId === roomOwnerId))
+      if (!hasOwnerOrRoomOwner) throw new Error('owner 已不在聊天中')
       if (!runtime.maySend(reply)) throw new Error('回复已因任务状态变化失效')
     }
     const { ctx, token } = this.context(bot.botId)

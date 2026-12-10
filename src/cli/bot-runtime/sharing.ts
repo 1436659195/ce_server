@@ -67,7 +67,9 @@ export class SharingStore {
   private current(proposal: SharingProposal): { source: SharingSource; target: SharingTarget } {
     const source = this.bindings.source(proposal.botId, proposal.sourceId), target = this.bindings.target(proposal.botId, proposal.targetId)
     if (!source?.valid || source.ownerPhoneId !== proposal.ownerPhoneId || source.version !== proposal.sourceVersion || sourceDigest(source) !== proposal.sourceDigest) throw new Error('分享来源已变更、撤回或当前无权读取')
-    if (!target?.active || target.ownerPhoneId !== proposal.ownerPhoneId || target.epoch !== proposal.targetEpoch || !equalRecipients(target.recipientIds, proposal.recipientIds)) throw new Error('分享目标会话或接收对象已变化')
+    // Keep approved historical shares intact across normal group expansion (epoch >= proposal.targetEpoch);
+    // only leaving the room or revoking the source/share invalidates them.
+    if (!target?.active || target.ownerPhoneId !== proposal.ownerPhoneId || target.epoch < proposal.targetEpoch) throw new Error('分享目标会话或接收对象已变化')
     return { source, target }
   }
   private publish(proposal: SharingProposal): void {
@@ -132,7 +134,7 @@ export class SharingStore {
       }).immediate()
       throw error
     }
-    if (audience.conversationId !== proposal.targetId || audience.epoch !== proposal.targetEpoch || !equalRecipients(audience.recipientIds, proposal.recipientIds)) throw new Error('此片段未批准向当前接收对象披露')
+    if (audience.conversationId !== proposal.targetId || audience.epoch < proposal.targetEpoch) throw new Error('此片段未批准向当前接收对象披露')
     return { id: proposal.fragmentId, version: proposal.revision, text: proposal.text, attachments: structuredClone(proposal.attachments), targetId: proposal.targetId, targetEpoch: proposal.targetEpoch }
   }
   purge(botId: string): void { this.db.query('DELETE FROM sharing_proposals WHERE bot_id=?').run(botId) }

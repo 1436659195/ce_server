@@ -232,6 +232,18 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
         q.conversationId,
       )
     },
+
+    'chat.botGroupGovernanceControl': async (req, { srcPhone }) => {
+      const q = req as unknown as {
+        name?: string
+        botId?: string
+        conversationId?: string
+        control?: import('./bot-runtime/types').RuntimeGroupGovernanceControl
+      }
+      return q.control
+        ? chatHub.botGroupGovernanceControl(q.botId ?? q.name ?? '', srcPhone, q.control, q.conversationId)
+        : { ok: false, error: '缺少群聊治理审批参数' }
+    },
   }
 
   return async (req, ctx) => {

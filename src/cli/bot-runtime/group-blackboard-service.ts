@@ -1,4 +1,4 @@
-import { isGroupActivity, isGroupAnnouncement, type GroupActivityDraft, type GroupActivityEvent, type GroupChatPayload } from '../../shared/group-blackboard'
+import { isGroupActivity, isGroupAnnouncement, type GroupActivityDraft, type GroupActivityEvent, type GroupAnnouncementEvent, type GroupChatPayload } from '../../shared/group-blackboard'
 import type { GroupCollaborationDelivery, GroupRoomContext } from '../../shared/group-collaboration'
 import { groupDigest } from './group-collaboration-store'
 import { GroupBlackboardStore } from './group-blackboard-store'
@@ -8,6 +8,7 @@ interface Options {
   context(botId:string,roomId:string):GroupRoomContext|undefined
   verifySource(botId:string,event:GroupActivityEvent):boolean
   send(botId:string,roomId:string,payload:GroupChatPayload,opKey:string):Promise<{messageRef:string;createdAt:number}>
+  onAnnouncementGraphChanged?(botId:string,roomId:string,announcement:GroupAnnouncementEvent,previous?:GroupAnnouncementEvent):void
 }
 /** Receives public facts. There is deliberately no planner, assessment or task executor. */
 export class GroupBlackboardService {
@@ -16,7 +17,10 @@ export class GroupBlackboardService {
   receive(botId:string,payload:unknown,delivery:GroupCollaborationDelivery):void {
     if(!isGroupActivity(payload)&&!isGroupAnnouncement(payload))throw new Error('invalid_group_chat_payload')
     const context=this.options.context(botId,delivery.roomId)
-    if(!context?.active||payload.roomId!==delivery.roomId||payload.membershipEpoch!==context.membershipEpoch||delivery.membershipEpoch!==context.membershipEpoch)throw new Error('group_membership_changed')
+    const epochValid = payload.type === 'announcement'
+      ? payload.membershipEpoch <= (context?.membershipEpoch ?? 0) && delivery.membershipEpoch <= (context?.membershipEpoch ?? 0)
+      : payload.membershipEpoch === context?.membershipEpoch && delivery.membershipEpoch === context?.membershipEpoch
+    if(!context?.active||payload.roomId!==delivery.roomId||!epochValid)throw new Error('group_membership_changed')
     const author=context.members.find(member=>member.memberId===delivery.actor.memberId)
     if(payload.type==='activity'){
       if(!author||author.human||author.guest||author.botId!==payload.entry.botId||author.memberId!==payload.entry.memberId||delivery.actor.human||delivery.actor.botId!==author.botId)throw new Error('group_activity_author_invalid')
@@ -24,7 +28,15 @@ export class GroupBlackboardService {
       this.options.store.applyActivity(payload,delivery)
     }else{
       if(!author?.human||author.guest||author.ownerId!==context.ownerId||!delivery.actor.human||delivery.actor.ownerId!==context.ownerId)throw new Error('group_announcement_author_invalid')
+      const previous=this.options.store.announcement(delivery.roomId,context.membershipEpoch)
       this.options.store.applyAnnouncement(payload,delivery)
+      if(this.options.onAnnouncementGraphChanged){
+        const prevEdges=(previous?.graph?.edges??[]).filter(e=>e.fromBotId===botId||e.toBotId===botId)
+        const nextEdges=(payload.graph?.edges??[]).filter(e=>e.fromBotId===botId||e.toBotId===botId)
+        if(JSON.stringify(prevEdges)!==JSON.stringify(nextEdges)){
+          this.options.onAnnouncementGraphChanged(botId,delivery.roomId,payload,previous)
+        }
+      }
     }
   }
   publishActivity(botId:string,roomId:string,draft:GroupActivityDraft):Promise<void>{

@@ -51,7 +51,7 @@ export class GroupBlackboardStore {
     this.put('group_chat_announcements',record.messageRef,record);return true
   }
   announcement(roomId:string,epoch?:number):GroupAnnouncementView|undefined {
-    const records=this.all<GroupAnnouncementView>('group_chat_announcements').filter(r=>r.roomId===roomId&&(epoch===undefined||r.membershipEpoch===epoch))
+    const records=this.all<GroupAnnouncementView>('group_chat_announcements').filter(r=>r.roomId===roomId&&(epoch===undefined||r.membershipEpoch<=epoch))
     const byRef=new Map(records.map(record=>[record.messageRef,record]))
     const linked=(record:GroupAnnouncementView):boolean=>{let cursor=record;const seen=new Set<string>();while(cursor.revision>1){if(seen.has(cursor.messageRef)||!cursor.previousMessageRef)return false;seen.add(cursor.messageRef);const previous=byRef.get(cursor.previousMessageRef);if(!previous||previous.membershipEpoch!==cursor.membershipEpoch||previous.revision!==cursor.revision-1)return false;cursor=previous}return !cursor.previousMessageRef}
     return records.filter(r=>!this.revoked(roomId,r.messageRef)&&linked(r)).sort((a,b)=>b.membershipEpoch-a.membershipEpoch||b.revision-a.revision)[0]

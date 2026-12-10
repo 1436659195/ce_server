@@ -28,6 +28,9 @@ export type GroupOp =
   /** Owner-only opaque role document and versioned encrypted group-key rotation (protocol 2). */
   | 'group-role-set'
   | 'group-key-rotate'
+  /** Owner-only delegation of human command authority and atomic kick (+ optional key rotation). */
+  | 'group-commanders-set'
+  | 'group-kick'
   // 手机→relay:签发一次性邀请。payload: {groupId, ttlMs?}。返回 {code, expiresAt}。
   | 'group-invite'
   // ce→relay:成员认领邀请(能力证明步:能跑通此调用的才进得来)。payload: GroupJoinReq。
@@ -97,6 +100,10 @@ export interface GroupMeta {
   roleRevision?: number;
   roleKeyEpoch?: number;
   keyRotationRequired?: boolean;
+  /** Human members (phoneId) granted command authority by the room owner. */
+  commanderIds?: string[];
+  /** Explicitly marks multi-human × multi-agent collaborative groups (up to 30 members / 15 bots). */
+  multiHuman?: boolean;
   name: string;
   topic?: string;
   /** 给 agent 的行为规则文本(agent 首跑拉取,注入其行为)。 */
@@ -306,8 +313,21 @@ export interface GroupRevokeReq {
 }
 
 /** group-meta 广播的事件(成员增减/解散);手机据此触发群钥经隧道下发等后续。 */
+export interface GroupCommandersSetReq {
+  /** Human member phoneIds granted command authority by the room owner. */
+  commanderIds: string[];
+}
+
+export interface GroupKickReq {
+  memberId: string;
+  /** Optional atomic key-rotation bundle so kicking never leaves the room frozen awaiting a second round-trip. */
+  keyEpoch?: number;
+  slots?: Array<{ memberId: string; slot: string }>;
+  roleSlots?: Array<{ memberId: string; roleCt: string; expectedRevision: number }>;
+}
+
 export interface GroupMetaEvent {
-  event: 'member-joined' | 'member-left' | 'dissolved' | 'role-updated' | 'key-rotated' | 'read-updated' | 'offline-buffer-updated';
+  event: 'member-joined' | 'member-left' | 'dissolved' | 'role-updated' | 'key-rotated' | 'commanders-updated' | 'read-updated' | 'offline-buffer-updated';
   offlineBuffer?: import('./custody').OfflineRoomState;
   meta?: GroupMeta;
   groupId: string;
@@ -367,8 +387,10 @@ export type GroupErrorCode =
 // ─── 群内纪律与限额(发送端 + relay 共同遵守;首版强制子集,余者 v2)────────────────
 
 export const GROUP_LIMITS = {
-  /** 群人数上限。 */
+  /** 群人数上限(支持 20~30+ 人多人多智能体工作群)。 */
   membersPerGroup: 50,
+  /** 单群数字人上限(支持 3~15 位数字人协作)。 */
+  maxBotsPerGroup: 15,
   /** 单条正文明文字符上限(发送端加密前截断/拒发;relay 按 ct 字节数粗检 too_large)。 */
   plaintextMaxChars: 10_000,
   /** Protocol 2 encrypted application records remain opaque to the relay. */
