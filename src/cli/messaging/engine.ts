@@ -5,6 +5,7 @@ import type { GroupEnvelope, GroupJoinReq, GroupMember, GroupMeta, GroupMetaEven
 import { GROUP_LIMITS, parseMessageQuote, type GroupMessageQuote } from '../../shared/group'
 import type { AccountContext, AckCoverage, InboxQuery, MessagingAccount, MessagingMessage, MessengerEvent, ReadQuery, SearchQuery, SendMessage, SendReceipt, TransportOutbox } from '../../shared/messaging'
 import { isMessagingApplication } from '../../shared/messaging'
+import { extractGroupTextMentions } from '../bot-runtime/group-rhythm'
 import { AccountAuthority, createMessagingAccount, type CredentialGrant } from './accounts'
 import { EpochKeySlotProvider, type GroupCryptoProvider } from './crypto-provider'
 import type { MessengerPort } from './port'
@@ -591,9 +592,18 @@ export class MessengerEngine implements MessengerPort {
       const attachments = [...message.attachments ?? [], ...message.files?.length && this.options.prepareFiles ? await this.options.prepareFiles(account.id, message.roomId, message.files,message.opKey) : []]
       if (message.files?.length && !this.options.prepareFiles) throw new Error('attachments_unavailable')
       const controlIntent=this.controlIntents.get(message)
-      const ciphertext = this.crypto.sealPayload(this.key(message.roomId, signedControl?.state.keyEpoch??binding.meta?.keyEpoch), controlIntent?.payload??{ kind: 'text', text: message.text,sentAt:Date.now(), ...(message.quote ? { quote: message.quote } : {}), ...(message.application ? { application: message.application } : {}), ...(message.format ? { format: message.format } : {}), ...(attachments.length ? { attachments } : {}),...(message.replyTo?{replyTo:message.replyTo}:{}),...(message.mentions?{mentions:message.mentions}:{}) })
+      const parsedMentions = !message.application && message.text
+        ? extractGroupTextMentions(message.text, binding.members ?? [])
+        : { memberIds: [], botIds: [], all: false }
+      const mergedMentions = [...new Set([
+        ...(message.mentions ?? []),
+        ...parsedMentions.memberIds,
+        ...(parsedMentions.all ? ['*'] : []),
+      ])]
+      const effectiveMentions = mergedMentions.length ? mergedMentions : undefined
+      const ciphertext = this.crypto.sealPayload(this.key(message.roomId, signedControl?.state.keyEpoch??binding.meta?.keyEpoch), controlIntent?.payload??{ kind: 'text', text: message.text,sentAt:Date.now(), ...(message.quote ? { quote: message.quote } : {}), ...(message.application ? { application: message.application } : {}), ...(message.format ? { format: message.format } : {}), ...(attachments.length ? { attachments } : {}),...(message.replyTo?{replyTo:message.replyTo}:{}),...(effectiveMentions?{mentions:effectiveMentions}:{}) })
       let ref = reference(message.roomId, { from: { memberId: binding.memberId, name: account.name }, opKey: message.opKey, seq: 0 })
-      payload = { ...(binding.meta?.protocol === 2 ? { protocol: 2, membershipEpoch: binding.meta.membershipEpoch, keyEpoch: binding.meta.keyEpoch, eventKind: 'bot_message' } : {}), memberId: binding.memberId, ...(controlIntent?.routes?.length?{targetMemberIds:controlIntent.routes}:{}),storageVersion: 1, messageClass: attachments.length ? 'attachment' : 'text', ct: ciphertext, opKey: message.opKey, readMode: 'explicit', ...(message.mentions ? { mentions: message.mentions.map(id => this.store.account(id)?.name ?? id) } : {}), ...(message.replyTo ? { replyTo: this.store.visibleMessage(account.id, message.replyTo)?.seq ?? Number(message.replyTo.split(':').at(-1)) } : {}) }
+      payload = { ...(binding.meta?.protocol === 2 ? { protocol: 2, membershipEpoch: binding.meta.membershipEpoch, keyEpoch: binding.meta.keyEpoch, eventKind: 'bot_message' } : {}), memberId: binding.memberId, ...(controlIntent?.routes?.length?{targetMemberIds:controlIntent.routes}:{}),storageVersion: 1, messageClass: attachments.length ? 'attachment' : 'text', ct: ciphertext, opKey: message.opKey, readMode: 'explicit', ...(effectiveMentions ? { mentions: effectiveMentions.map(id => this.store.account(id)?.name ?? id) } : {}), ...(message.replyTo ? { replyTo: this.store.visibleMessage(account.id, message.replyTo)?.seq ?? Number(message.replyTo.split(':').at(-1)) } : {}) }
       this.store.transaction(()=>{
         if(signedControl&&certificate){const keys=this.store.setting<DeviceSecrets>(`device-keys:${account.id}`)!,chain=this.store.setting<{counter:number;digest:string}>(`device-chain:${account.id}`),lamport=(this.store.setting<number>(`lamport:${message.roomId}`)??0)+1,event=signMessagingEvent({version:1,roomId:message.roomId,authorAccountId:binding.memberId,authorDeviceId:keys.deviceId,opKey:message.opKey,membershipEpoch:signedControl.state.membershipEpoch,keyEpoch:signedControl.state.keyEpoch,controlVersion:signedControl.state.version,controlIndex:signedControl.controlIndex,lamportTs:lamport,deviceCounter:(chain?.counter??0)+1,previousEventDigest:chain?.digest??null,messageClass:attachments.length?'file':'text',routes:controlIntent?.routes??[],ciphertext,certificate},Buffer.from(keys.signingSecretKey,'base64'));ref=event.eventId;payload={event};this.store.saveSetting(`device-chain:${account.id}`,{counter:event.deviceCounter,digest:messagingEventDigest(event)});this.store.saveSetting(`lamport:${message.roomId}`,lamport)}
         const candidate:TransportOutbox={ id, accountId: account.id, roomId: message.roomId, opKey: message.opKey, message: { ref, roomId: message.roomId, timestamp: Date.now(), authorAccountId: account.id, text: message.text, ...(message.quote?{quote:message.quote}:{}), application: message.application, attachments, opKey: message.opKey }, state: 'queued', createdAt: Date.now(), inputDigest, wirePayload: payload, permitId: message.permitId }

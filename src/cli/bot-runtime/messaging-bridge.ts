@@ -9,6 +9,7 @@ import { RuntimeMessagingHistory, isVerifiedSignedMessage } from './messaging-hi
 import { RuntimeMessagingOperations } from './messaging-operations'
 import { normalizeSignedDelivery } from './signed-delivery'
 import { GroupBlackboardService } from './group-blackboard-service'
+import { extractGroupTextMentions } from './group-rhythm'
 import type { BotRuntimeService } from './service'
 import type { RuntimeAttachment, RuntimeBot, RuntimeGroupAddressing, RuntimeInbox, RuntimeReply, RuntimeUpload } from './types'
 import { GROUP_COLLABORATION_NAMESPACE, type GroupActor, type GroupCollaborationDelivery, type GroupRoomContext } from '../../shared/group-collaboration'
@@ -305,9 +306,14 @@ export class DigitalPersonMessagingBridge {
   private resolveGroupAddressing(accountId:string,message:MessagingMessage):RuntimeGroupAddressing {
     const context=this.groupContext(accountId,message.roomId)
     if(!context)return {botIds:[],all:false}
+    const binding=this.engine.identity(accountId).groups[message.roomId]
     const mentions=Array.isArray(message.mentions)?message.mentions.filter(id=>typeof id==='string'):[]
-    const botIds=[...new Set(context.members.filter(member=>!member.human&&!member.guest&&member.botId&&mentions.some(id=>id===member.memberId||id===member.botId)).map(member=>member.botId!))].sort()
-    const result:RuntimeGroupAddressing={botIds,all:mentions.includes('*')||mentions.includes('all')}
+    const textMentions=!message.application&&message.text?extractGroupTextMentions(message.text,binding?.members??[]):{memberIds:[],botIds:[],all:false}
+    const botIds=[...new Set([
+      ...context.members.filter(member=>!member.human&&!member.guest&&member.botId&&mentions.some(id=>id===member.memberId||id===member.botId)).map(member=>member.botId!),
+      ...textMentions.botIds.filter(botId=>context.members.some(member=>!member.human&&!member.guest&&member.botId===botId)),
+    ])].sort()
+    const result:RuntimeGroupAddressing={botIds,all:mentions.includes('*')||mentions.includes('all')||textMentions.all}
     const quoted=this.canonicalQuote(accountId,message),author=quoted&&this.messageActor(quoted,context)
     if(quoted&&author?.botId){
       const transport=quoted.transport as {opKey?:string}|undefined,opKey=quoted.opKey??transport?.opKey
