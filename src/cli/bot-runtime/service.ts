@@ -121,7 +121,7 @@ interface Options {
 interface RouterSession {
   client: RuntimeClient; groupId: string; fingerprint: string; threadId?: string; turns: number; contextChars: number; lastUsedAt: number
   active?: { handler: RuntimeClientOptions['onToolCall']; turn?: Promise<CodexActiveTurn>; groupId: string; proactive?: boolean; inputIds: string[]; workerReplyId?: string; automationOccurrenceId?: string; superseded: boolean; committed: boolean }
-  memoryRevision?: string; memorySnapshot?: string
+  memoryRevision?: string; disclosedMemories?: Map<string, number>
   sources?:Map<string,number>
   idleTimer?: ReturnType<typeof setTimeout>; closing?: Promise<void>
 }
@@ -1640,10 +1640,14 @@ export class BotRuntimeService {
           const context = routerContext({ conversation:this.conversationScope(baseBot,groupId), groupAuthority, groupGrant, groupBlackboard, conversationDirectory:groupId===baseBot.groupId ? conversationItems.map(c=>({id:c.id,kind:c.kind,name:c.name,lastActivityAt:c.lastActivityAt,incomplete:c.incomplete})) : [], bot, workerScheduling: this.workerScheduling(botId), now: this.opts.automationNow?.(), profileRevision: settings.revision, expression: groupId===baseBot.groupId ? this.store.expression(botId, this.opts.automationNow?.()) : undefined, proactive: proactiveView, proactiveTrigger, existingReminders: proactiveTrigger ? this.store.automations.jobs(botId, 'enabled').slice(0, 100).map(j => ({ id: j.id, name: j.name, payload: j.payload.slice(0, 500), nextAt: j.nextCheckAt })) : undefined, automationEvent, input: message, inputs: messages, workerMessage, workerRequest: workerMessage ? this.workerRequest(workerMessage) : undefined, workerArtifacts: workerMessage?.artifactIds?.flatMap(id => { const a = this.store.artifact(id); return a ? [{ id: a.id, name: a.name ?? a.title, mime: a.mime, size: a.size }] : [] }), workerCaseExperiences, pendingReplies: this.pausedRouterReplies(botId).filter(r=>r.groupId===groupId).map(r => ({ id: r.id, text: r.text })), profile: groupId===baseBot.groupId ? settings.profile : this.conversationScope(baseBot,groupId).roles.filter(r=>r.botId===botId).map(r=>`${r.role}：${r.description}`).join('\n'), messages: recentMessages, cases: visibleCases, tasks: allTasks, artifacts, relatedTaskIds, experienceSummaries: experience.items, operations: this.store.operations().filter(o=>allTasks.some(t=>t.id===o.taskId)&&this.operationVisible(botId,groupId,o)), previousReplies: previousReplies.map(r => ({ text: r.text, createdAt: r.sentAt ?? r.createdAt, taskId: r.taskId, caseId: r.taskId ? this.store.task(r.taskId)?.caseId : undefined })), toolsLocked,
             memories: selection })
           const fingerprint = `${this.routerFingerprint(baseBot)}:${groupId}:${surfaceTag}`
-          const memorySnapshot = createHash('sha256').update(JSON.stringify([selection.long, selection.mid, memoryAudience])).digest('hex')
+          const effectiveMemories = new Map(
+            this.store.memoryLibrary.effective(memoryAudience).filter(visibleMemory).map(m => [m.id, memoryVersion(m)] as const),
+          )
+          const memoriesCurrent = (target: RouterSession) =>
+            [...(target.disclosedMemories ?? [])].every(([id, version]) => effectiveMemories.get(id) === version)
           const sessionKey = this.routerSessionKey(botId, groupId)
           session = this.routerClients.get(sessionKey)
-          if (session && (session.closing || session.fingerprint !== fingerprint || session.memoryRevision !== selection.revision || session.memorySnapshot !== memorySnapshot || session.turns >= ROUTER_MAX_TURNS || session.contextChars + context.length > ROUTER_MAX_CONTEXT_CHARS)) {
+          if (session && (session.closing || session.fingerprint !== fingerprint || session.memoryRevision !== selection.revision || !memoriesCurrent(session) || session.turns >= ROUTER_MAX_TURNS || session.contextChars + context.length > ROUTER_MAX_CONTEXT_CHARS)) {
             await this.closeRouter(botId, session)
             // Closing can await process exit while the owner changes configuration.
             // Rebuild the snapshot and check that this input still needs routing.
@@ -1653,7 +1657,7 @@ export class BotRuntimeService {
           const sessionReused = !!session
           if (!session) {
             await this.evictIdleRouterSessions(botId, groupId)
-            const fresh: RouterSession = { client: undefined!, groupId, fingerprint, memoryRevision: selection.revision, memorySnapshot, turns: 0, contextChars: 0, lastUsedAt: Date.now() }
+            const fresh: RouterSession = { client: undefined!, groupId, fingerprint, memoryRevision: selection.revision, disclosedMemories: new Map(), turns: 0, contextChars: 0, lastUsedAt: Date.now() }
             fresh.client = this.client('router', bot, async call => {
               const active = fresh.active
               if (!active || fresh.closing) throw new Error('前台轮次已失效')
@@ -1674,9 +1678,18 @@ export class BotRuntimeService {
           const sourcesCurrent=()=>[...session!.sources!].every(([id,version])=>this.store.conversations.policy(botId,id)?.version===version&&this.store.conversations.canUse(botId,id,outputAudience))
           if(!sourcesCurrent()){await this.closeRouter(botId,session);continue}
           clearTimeout(session.idleTimer)
+          session.disclosedMemories ??= new Map()
+          for (const m of [...selection.long, ...selection.mid]) {
+            if (!session.disclosedMemories.has(m.id)) session.disclosedMemories.set(m.id, m.version)
+          }
           let memoryRevision = selection.revision
           const memoryVersions = new Map([...selection.long, ...selection.mid].map(m => [m.id, m.version]))
-          const rememberVersions = (items: Array<{ id: string; version: number }>) => { for (const m of items) memoryVersions.set(m.id, m.version) }
+          const rememberVersions = (items: Array<{ id: string; version: number }>) => {
+            for (const m of items) {
+              memoryVersions.set(m.id, m.version)
+              if (!session!.disclosedMemories!.has(m.id)) session!.disclosedMemories!.set(m.id, m.version)
+            }
+          }
           let reads = 0; let writes = 0; let experienceReads = 0; let committing = false; let readBudget = 8000; let experienceBudget = 32000; let messagingReads = 0; let messagingBudget = 16000
           const captureSources=(value:unknown):void=>{
             if(Array.isArray(value)){for(const item of value)captureSources(item);return}
