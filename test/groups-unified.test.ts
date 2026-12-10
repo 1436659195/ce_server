@@ -174,13 +174,13 @@ test('rejoin resets old-key role ciphertext while preserving role revision', () 
   expect(f.rotate().ok).toBe(true)
 })
 
-test('v2 rejects a ninth Bot before changing membership or rotating keys', () => {
+test('v2 rejects a sixteenth Bot before changing membership or rotating keys', () => {
   const f = fixture()
-  for (let i = 0; i < 8; i++) expect(f.join(f.a, `Bot${i}`, `bot-${i}`).ok).toBe(true)
+  for (let i = 0; i < 15; i++) expect(f.join(f.a, `Bot${i}`, `bot-${i}`).ok).toBe(true)
   const before = f.sync().data.meta.membershipEpoch
-  const ninth = f.join(f.a, 'Bot8', 'bot-8')
-  expect(ninth.ok).toBe(false)
-  expect(ninth.error.message).toContain('8')
+  const sixteenth = f.join(f.a, 'Bot15', 'bot-15')
+  expect(sixteenth.ok).toBe(false)
+  expect(sixteenth.error.message).toContain('15')
   expect(f.sync().data.meta.membershipEpoch).toBe(before)
-  expect(f.sync().data.members.filter((m: any) => !m.human)).toHaveLength(8)
+  expect(f.sync().data.members.filter((m: any) => !m.human)).toHaveLength(15)
 })

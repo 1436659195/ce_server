@@ -518,6 +518,15 @@ export class ChatHub {
     } catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
+  async botGroupGovernanceControl(nameOrId: string, actor: string, control: import('./bot-runtime/types').RuntimeGroupGovernanceControl, conversationId?: string): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
+    try {
+      if (!this.runtime) throw new Error('当前 CE 不支持群聊治理审批')
+      const bot = this.runtimeBot(nameOrId)
+      if (bot.ownerPhoneId !== actor) throw new Error('只有数字人自己的主人可以设置本群红线')
+      return { ok: true, data: this.runtime.groupGovernanceControl(bot.botId, actor, control, conversationId) }
+    } catch (error) { return { ok: false, error: (error as Error).message } }
+  }
+
   async botMemoryControl(nameOrId: string, actor: string, control: RuntimeMemoryControl): Promise<{ ok: boolean; data?: RuntimeView; error?: string }> {
     try { if (!this.runtime) throw new Error('当前 CE 不支持记忆管理，请更新 CE'); return { ok: true, data: await this.runtime.memoryControl(this.runtimeBot(nameOrId).botId, actor, control) } }
     catch (error) { return { ok: false, error: (error as Error).message } }

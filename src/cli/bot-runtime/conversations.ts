@@ -18,7 +18,12 @@ export interface RuntimeConversation {
     botId: string;
     kind: 'dm' | 'group';
     name: string;
+    /** Owner of this digital person (kept as ownerPhoneId for backward compatibility). */
     ownerPhoneId: string;
+    /** Room owner (group creator); distinct from ownerPhoneId in multi-human groups. */
+    roomOwnerId?: string;
+    /** Human members explicitly granted command authority by the room owner. */
+    commanderIds?: string[];
     epoch: number;
     revision: number;
     active: boolean;
@@ -29,6 +34,10 @@ export interface RuntimeConversation {
     roles: ConversationRole[];
     /** Public identity only, captured from authenticated relay membership snapshots. */
     members?: Array<{ memberId: string; name: string; human: boolean; botId?: string; machineId?: string }>;
+    /** Authenticated host-only owner bindings keyed by memberId (kept separate from public members roster). */
+    memberOwners?: Record<string, string>;
+    /** Authenticated room governance roles keyed by memberId. */
+    memberRoles?: Record<string, 'owner' | 'commander' | 'member'>;
     membersObservedAt?: number;
     incomplete?: boolean;
     lastActivityAt?: number;
@@ -91,6 +100,13 @@ const take = (n: number | undefined, fallback: number, max: number) => {
     return Math.min(n ?? fallback, max);
 };
 export const conversationAudience = (c: RuntimeConversation) => c.kind === 'dm' ? 'owner' : `${c.id}@${c.epoch}`;
+export function seqInConversationWindows(c: RuntimeConversation, epoch: number | undefined, seq: number): boolean {
+    if (epoch !== undefined && epoch > c.epoch) return false;
+    if (c.kind === 'group' && c.windows?.length) {
+        return c.windows.some(w => w.epoch <= c.epoch && seq >= w.fromSeq && (w.toSeq === undefined || seq <= w.toSeq));
+    }
+    return seq >= c.fromSeq && (c.toSeq === undefined || seq <= c.toSeq);
+}
 /** Conversation navigation and source policies share the existing SQLite transaction boundary. */
 export class ConversationStore {
     private readonly secret: string;
@@ -302,7 +318,7 @@ export class ConversationStore {
         }>(options.cursor, scope) : undefined;
         const rows = this.all<ConversationMessage>('conversation_messages', botId).filter(m => {
             const c = byId.get(m.conversationId);
-            return !!c && !m.revoked && this.canUse(botId,m.id,'owner') && m.epoch === c.epoch && m.seq >= c.fromSeq && (c.toSeq === undefined || m.seq <= c.toSeq)
+            return !!c && !m.revoked && this.canUse(botId,m.id,'owner') && seqInConversationWindows(c, m.epoch, m.seq)
                 && (options.from === undefined || m.createdAt >= options.from) && (options.to === undefined || m.createdAt <= options.to)
                 && (!options.query || m.text.toLocaleLowerCase().includes(options.query.toLocaleLowerCase()));
         }).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
@@ -353,7 +369,7 @@ export class ConversationStore {
             throw new Error('消息不存在或无权访问');
         const m = JSON.parse(row.body) as ConversationMessage;
         const c = this.require(botId, actor, m.conversationId);
-        if (options.conversationId && c.id !== options.conversationId || !this.canUse(botId,id,'owner') || m.revoked || m.epoch !== c.epoch || m.seq < c.fromSeq || c.toSeq !== undefined && m.seq > c.toSeq)
+        if (options.conversationId && c.id !== options.conversationId || !this.canUse(botId,id,'owner') || m.revoked || !seqInConversationWindows(c, m.epoch, m.seq))
             throw new Error('消息不存在或无权访问');
         const offset = options.offset ?? 0, length = take(options.length, 1600, 2400);
         if (!Number.isInteger(offset) || offset < 0 || offset > m.text.length || offset > 0 && /[\uDC00-\uDFFF]/.test(m.text[offset]!))
@@ -420,12 +436,25 @@ export class ConversationStore {
             // 表现为一个聊了很久的数字人突然永久不回消息。
             if (++checks > 16384) { console.warn(`[ce:bot-runtime] ${botId} 来源图超出校验上限(${source}),按无效处理`); return false; }
             const p = policy(bot, source);
-            if (!p?.valid || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !p.audiences.includes(audience)) return false;
+            const audienceMatches = (audiences: string[], target: string): boolean => {
+                if (audiences.includes(target)) return true;
+                const sep = target.lastIndexOf('@');
+                if (sep <= 0) return false;
+                const targetRoom = target.slice(0, sep), targetEpoch = Number(target.slice(sep + 1));
+                if (!Number.isSafeInteger(targetEpoch)) return false;
+                return audiences.some(entry => {
+                    const idx = entry.lastIndexOf('@');
+                    if (idx <= 0 || entry.slice(0, idx) !== targetRoom) return false;
+                    const entryEpoch = Number(entry.slice(idx + 1));
+                    return Number.isSafeInteger(entryEpoch) && entryEpoch <= targetEpoch;
+                });
+            };
+            if (!p?.valid || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !audienceMatches(p.audiences, audience)) return false;
             if (p.conversationId) {
                 const key = JSON.stringify([bot, p.conversationId]);
                 if (!conversations.has(key)) conversations.set(key, this.get(bot, p.conversationId));
                 const c = conversations.get(key);
-                if (!c?.active || c.epoch !== p.epoch) return false;
+                if (!c?.active || p.epoch !== undefined && p.epoch > c.epoch) return false;
             }
             const key = `${bot}:${source}`;
             path.add(key);

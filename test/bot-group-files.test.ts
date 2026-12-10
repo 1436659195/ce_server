@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { GroupFiles } from '../src/cli/bot-runtime/group-files'
 
 test('authenticated on-demand chunks preserve bytes, reject forged sender and recheck withdrawal',async()=>{
- const bytes=Buffer.from('public attachment '.repeat(600)),manifest={id:'file',kind:'artifact' as const,botId:'a',name:'public.txt',mime:'text/plain',size:bytes.length,hash:createHash('sha256').update(bytes).digest('hex')}
+ const bytes=Buffer.from('public attachment '.repeat(5000)),manifest={id:'file',kind:'artifact' as const,botId:'a',name:'public.txt',mime:'text/plain',size:bytes.length,hash:createHash('sha256').update(bytes).digest('hex')}
  let active=true,reads=0,forged=false
  const hosts:Record<string,GroupFiles>={}
  const make=()=>new GroupFiles({

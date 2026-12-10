@@ -24,6 +24,7 @@ import type { MessengerEvent, MessagingMessage } from '../../shared/messaging'
 import type { GroupWorkBinding } from '../../shared/group-collaboration'
 import { GroupBlackboardStore } from './group-blackboard-store'
 import { GroupCollaborationStore } from './group-collaboration-store'
+import { GroupGovernanceStore } from './group-governance'
 
 type Table = 'proactive_contacts' | 'proactive_runs' | 'settings' | 'inbox' | 'cases' | 'tasks' | 'task_inputs' | 'runs' | 'tool_operations' | 'outbox' | 'artifacts' | 'controls' | 'uploads' | 'memories' | 'memory_log' | 'experiences' | 'remote_ops' | 'token_usage'
 const tables: Table[] = ['proactive_contacts', 'proactive_runs', 'settings', 'inbox', 'cases', 'tasks', 'task_inputs', 'runs', 'tool_operations', 'outbox', 'artifacts', 'controls', 'uploads', 'memories', 'memory_log', 'experiences', 'remote_ops', 'token_usage']
@@ -46,6 +47,7 @@ function validateWorkerText(value: unknown): string {
 export class BotRuntimeStore {
   readonly groupBlackboard: GroupBlackboardStore
   readonly groupBoards: GroupCollaborationStore
+  readonly groupGovernance: GroupGovernanceStore
   readonly sharing: SharingStore
   readonly peers: PeerStore
   readonly collaborations: CollaborationStore
@@ -61,6 +63,7 @@ export class BotRuntimeStore {
     this.db = new Database(path, { create: true, strict: true })
     this.groupBoards = new GroupCollaborationStore(this.db)
     this.groupBlackboard = new GroupBlackboardStore(this.db)
+    this.groupGovernance = new GroupGovernanceStore(this.db, id => this.isPurged(id))
     chmodSync(path, 0o600)
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;')
     this.db.exec('CREATE TABLE IF NOT EXISTS bot_deletions(bot_id TEXT PRIMARY KEY)')
@@ -222,6 +225,7 @@ export class BotRuntimeStore {
       this.groupBoards.purgeBot(botId)
       this.groupBlackboard.purgeBot(botId)
       this.sharing.purge(botId)
+      this.groupGovernance.purge(botId)
       const peerRootIds = new Set(this.peers.list().filter(p => this.peers.root(p.rootId)?.botId === botId).map(p => p.rootId))
       for (const p of this.collaborations.list().filter(p=>this.task(p.scope.taskId)?.botId===botId)) this.db.query('DELETE FROM collaboration_requests WHERE id=?').run(p.id)
       this.db.query("DELETE FROM collaboration_roots WHERE json_extract(body,'$.botId')=?").run(botId)
@@ -547,7 +551,15 @@ export class BotRuntimeStore {
   }
   /** A worker that has seen private additions cannot publish its rewritten output to the original group. */
   taskDisclosureGroup(task: RuntimeTask): string {
-    const groups = new Set(this.taskSourceIds(task).map(id => this.inbox(id)?.groupId).filter(Boolean))
+    // Read-only progress inquiries (ask_worker without attachments) from private DM
+    // must never contaminate a group task's public disclosure scope.
+    const mutatingSourceIds = [
+      ...(task.originInputIds ?? [task.originInputId]),
+      ...this.inputs(task.id)
+        .filter(i => !(i.kind === 'ask_worker' && !i.attachments?.length))
+        .flatMap(i => i.inboxIds ?? [i.inboxId]),
+    ].filter((id): id is string => typeof id === 'string' && !!id)
+    const groups = new Set(mutatingSourceIds.map(id => this.inbox(id)?.groupId).filter(Boolean))
     if (groups.size <= 1) return task.groupId
     const dm = this.conversations.privateConversation(task.botId,task.mandate.ownerPhoneId)
     if (!dm) throw new Error('私人交付窗口尚未核实，不能改向群交付')

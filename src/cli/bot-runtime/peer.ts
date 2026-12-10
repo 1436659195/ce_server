@@ -71,7 +71,9 @@ export class PeerStore {
   }
   private current(rootId: string): PeerRoot {
     const root = this.root(rootId), task = root && this.bindings.task(root.taskId)
-    if (!root || root.cancelled || this.now() >= root.expiresAt || !task?.active || task.botId !== root.botId || task.ownerPhoneId !== root.ownerPhoneId || task.groupId !== root.groupId || task.revision !== root.taskRevision || !this.bindings.humanRoot(root.sourceId,root.taskId)) throw new Error('协作根不可用、任务已改变或人类委托已失效')
+    // Allow normal task revision bumps (e.g. owner append) while the root task stays active in the same group;
+    // stopping/cancelling/completing the root task still immediately invalidates peer work.
+    if (!root || root.cancelled || this.now() >= root.expiresAt || !task?.active || task.botId !== root.botId || task.ownerPhoneId !== root.ownerPhoneId || task.groupId !== root.groupId || task.revision < root.taskRevision || !this.bindings.humanRoot(root.sourceId,root.taskId)) throw new Error('协作根不可用、任务已改变或人类委托已失效')
     this.member(root.groupId, root.botId, root.epoch)
     if (!this.bindings.canShare(root.taskId, root.groupId, root.epoch)) throw new Error('原任务材料不能向本群披露')
     return root
