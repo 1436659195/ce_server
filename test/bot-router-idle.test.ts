@@ -36,7 +36,15 @@ function fixture(idleMs?: number) {
         startTurn: async (threadId, text) => {
           const context = JSON.parse(text); c.inputs.push(context)
           const turnId = `turn-${c.inputs.length}`
-          const call: CodexToolCall = { threadId, turnId, callId: turnId, tool: 'router_decide', arguments: routerCall({ action: 'reply', replyText: `回复：${context.currentMessage.seq}` }) }
+          const call: CodexToolCall = {
+            threadId,
+            turnId,
+            callId: turnId,
+            tool: 'router_decide',
+            arguments: context.workerMessage
+              ? routerCall({ action: 'reply', replyText: `交付：${context.workerMessage.text}`, workerReplyId: context.workerMessage.id })
+              : routerCall({ action: 'reply', replyText: `回复：${context.currentMessage.seq}` }),
+          }
           c.calls.push(call)
           const done = new Promise<CodexTurn>(r => { resolve = r })
           c.finish = async (status = 'completed') => {
@@ -180,4 +188,59 @@ test('换短会话等待退出期间修改配置，原消息使用新快照继�
     expect(f.clients[1].inputs[0].profile).toBe('最新设定')
     expect(f.clients[1].options.model).toBe('new-model')
   } finally { release() }
+})
+
+test('新开任务后 Worker 汇报及新增有效记忆复用热 Router 会话，不误杀重启', async () => {
+  const f = fixture()
+  const audience = { botId: 'a', channel: 'dm', senderId: 'owner', project: f.bot.directory }
+  f.store.memoryLibrary.addByOwner(audience, '始终用中文简洁回复')
+  const first = f.send('a', '帮我查下开发机能不能连上')
+  await until(() => f.store.inbox(first.id)?.state === 'routed')
+  expect(f.clients).toHaveLength(1)
+  expect(f.clients[0].closed).toBe(0)
+
+  // Simulate creating a task and receiving its Worker result on Turn 2 (now with taskId/caseId in memoryAudience).
+  const taskInput = f.store.receive({ botId: 'a', groupId: 'dm', seq: 99, senderId: 'owner', memberId: 'owner-member', text: '检查开发机连接', createdAt: Date.now() })
+  const task = f.store.acceptWork({
+    inputId: taskInput.id,
+    newCase: { title: '检查开发机连接', object: '开发机', goal: '检查开发机连接' },
+    goal: '检查开发机连接',
+    acceptance: ['verify'],
+    mandate: { ownerPhoneId: 'owner', directory: f.bot.directory, policyRevision: 1, allowedOps: ['read'], exclusions: [], mode: 'execute' },
+    replies: [],
+  })
+  f.store.updateTask(task.id, { state: 'completed' })
+  const workerReply = f.store.reply({
+    botId: 'a',
+    groupId: 'dm',
+    taskId: task.id,
+    taskRevision: task.revision,
+    inputId: taskInput.id,
+    author: 'worker',
+    purpose: 'result',
+    text: '开发机连接正常',
+    key: 'worker-result-1',
+    policyRevision: 1,
+  })
+  void f.service.flush('a')
+  await until(() => f.store.replies('a').some(r => r.author === 'router' && r.sourceReplyId === workerReply.id))
+  // Warm session MUST be reused across Turn 1 (no task) -> Turn 2 (Worker result with new taskId/caseId)!
+  expect(f.clients).toHaveLength(1)
+  expect(f.clients[0].closed).toBe(0)
+})
+
+test('已披露记忆被作废或超出任务作用域时，立即关闭旧 Router 会话防止串台', async () => {
+  const f = fixture()
+  const audience = { botId: 'a', channel: 'dm', senderId: 'owner', project: f.bot.directory }
+  const mem = f.store.memoryLibrary.addByOwner(audience, '回复结尾加确认标记')
+  const first = f.send('a', '确认一下规则')
+  await until(() => f.store.inbox(first.id)?.state === 'routed')
+  expect(f.clients).toHaveLength(1)
+
+  // Revoking a previously disclosed memory must close the warm Router session before the next turn.
+  await f.service.memoryControl('a', 'owner', { requestId: 'revoke-mem', target: 'memory', action: 'revoke', id: mem.id })
+  const second = f.send('a', '再聊一句')
+  await until(() => f.store.inbox(second.id)?.state === 'routed')
+  expect(f.clients[0].closed).toBe(1)
+  expect(f.clients).toHaveLength(2)
 })
