@@ -274,7 +274,7 @@ test('Phase 4.2: external group auto-creates owner join todo card, syncs command
   expect(rStore.groupGovernance.get('bot-a1', 'ext-room-2')?.state).toBe('rejected')
   expect(() => rStore.groupGovernance.assertCanRun('bot-a1', 'ext-room-2')).toThrow('拒绝')
 
-  // 5) First-time peer cooperation without manual graph auto-emits approval card -> approve once with TTL -> auto-draws graph & authorizes subsequent commands -> revoke cuts off
+  // 5) Peer bot handoff under natural-language group announcement works directly without a peer-approval card gate
   rStore.conversations.save({
     id: 'peer-room', botId: 'bot-a1', kind: 'group', name: '公告协作群', ownerPhoneId: 'owner-a',
     roomOwnerId: 'owner-a', epoch: 1, revision: 1, active: true, fromSeq: 0, roles: [],
@@ -297,34 +297,10 @@ test('Phase 4.2: external group auto-creates owner join todo card, syncs command
     text: '@后端小周 请帮我补一下登录接口单测', createdAt: 100, conversationEpoch: 1, sourceMessageRef: 'peer-room:1',
     mentioned: true, groupAddressing: { botIds: ['bot-a1'], all: false },
   })
-  await expect((runtime as any).decide([firstPeerInput], {
-    action: 'start', feasibility: 'can', replies: [], replyText: '', cancelReplyIds: [], basis: '', policyRevision: 1,
-    allowedOps: ['read'], acceptance: [], exclusions: [], newCase: { title: '补单测', object: '登录接口', goal: '补单测' }, goal: '补登录接口单测', delivery: 'chat',
-  })).rejects.toThrow(/首次配合审批卡/)
-
-  // Pending peer approval card is now visible in RuntimeView!
-  const pendingView = runtime.view('bot-a1', 'owner-a')
-  const pendingCard = pendingView.peerApprovals?.find(p => p.roomId === 'peer-room' && p.fromBotId === 'bot-lead')
-  expect(pendingCard?.state).toBe('pending')
-  expect(pendingCard?.fromBotName).toBe('统筹小黑')
-
-  // Owner approves once with 24h TTL -> auto-generates active peer graph edge!
-  const approvedPeerView = runtime.groupGovernanceControl('bot-a1', 'owner-a', {
-    action: 'approve_peer', roomId: 'peer-room', fromBotId: 'bot-lead', permissions: ['command'], ttlMs: 24 * 60 * 60 * 1000,
-  })
-  const approvedEdge = approvedPeerView.peerApprovals?.find(p => p.roomId === 'peer-room' && p.fromBotId === 'bot-lead')
-  expect(approvedEdge?.state).toBe('approved')
-  expect(approvedEdge?.expiresAt).toBeGreaterThan(Date.now())
-  expect(rStore.groupGovernance.activePeerGraphEdges('bot-a1', 'peer-room')).toHaveLength(1)
-
-  // Now bot-lead's command succeeds cleanly without manual graph editing!
   await (runtime as any).decide([firstPeerInput], {
     action: 'start', feasibility: 'can', replies: [], replyText: '', cancelReplyIds: [], basis: '', policyRevision: 1,
     allowedOps: ['read'], acceptance: [], exclusions: [], newCase: { title: '补单测', object: '登录接口', goal: '补单测' }, goal: '补登录接口单测', delivery: 'chat',
   })
   expect(rStore.tasks('bot-a1').some(t => t.groupId === 'peer-room')).toBe(true)
-
-  // Revoking immediately removes the auto-drawn edge
-  runtime.groupGovernanceControl('bot-a1', 'owner-a', { action: 'revoke_peer', roomId: 'peer-room', fromBotId: 'bot-lead' })
-  expect(rStore.groupGovernance.activePeerGraphEdges('bot-a1', 'peer-room')).toHaveLength(0)
+  expect(runtime.view('bot-a1', 'owner-a').peerApprovals).toEqual([])
 })
