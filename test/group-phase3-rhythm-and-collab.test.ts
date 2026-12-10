@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { GroupFiles } from '../src/cli/bot-runtime/group-files'
-import { summarizeForGroupBlackboard } from '../src/cli/bot-runtime/group-rhythm'
+import { extractGroupTextMentions, summarizeForGroupBlackboard } from '../src/cli/bot-runtime/group-rhythm'
 import { PeerStore } from '../src/cli/bot-runtime/peer'
 import { BotRuntimeService } from '../src/cli/bot-runtime/service'
 import { BotRuntimeStore } from '../src/cli/bot-runtime/store'
@@ -262,4 +262,16 @@ test('Phase 3.4: blackboard summaries condense cleanly <= 120 chars and read-onl
   })
   dmStore.acceptInput({ inputId: dmAsk.id, taskId: created.id, expectedRevision: 1, kind: 'ask_worker', replyText: '正在检查' })
   expect(dmStore.taskDisclosureGroup(dmStore.task(created.id)!)).toBe('grp')
+
+  // Bot-to-bot @mention text parsing (e.g. "@小花 请同步生产") extracts structured memberIds & botIds
+  const members = [
+    { memberId: 'm_owner', name: '帅王', human: true },
+    { memberId: 'm_hua', name: '小花', botId: 'bot-hua' },
+    { memberId: 'm_bai', name: '小白白', botId: 'bot-bai' },
+    { memberId: 'm_win', name: '小win', botId: 'bot-win' },
+  ]
+  expect(extractGroupTextMentions('@小花 帅王已确认同步生产', members)).toEqual({ memberIds: ['m_hua'], botIds: ['bot-hua'], all: false })
+  expect(extractGroupTextMentions('@小win，看下 Windows 端；邮箱 test@example.com', members)).toEqual({ memberIds: ['m_win'], botIds: ['bot-win'], all: false })
+  expect(extractGroupTextMentions('@所有人 同步一下', members)).toEqual({ memberIds: [], botIds: [], all: true })
+  expect(extractGroupTextMentions('@小白白 让小花同步生产', members)).toEqual({ memberIds: ['m_bai'], botIds: ['bot-bai'], all: false })
 })
