@@ -8,7 +8,7 @@ import { BotRuntimeStore } from '../src/cli/bot-runtime/store'
 import { MessengerEngine } from '../src/cli/messaging/engine'
 import { BlobService, SqliteBlobStore } from '../src/cli/messaging/blob-service'
 import { botPermissionPreset } from '../src/cli/bot-permissions'
-import { generateKeyPair } from '../src/shared/crypto'
+import { generateKeyPair, open } from '../src/shared/crypto'
 import { parseMessageQuote, type GroupMember, type GroupStoredMsg } from '../src/shared/group'
 import type { RuntimeBot } from '../src/cli/bot-runtime/types'
 import type { MessagingMessage } from '../src/shared/messaging'
@@ -339,4 +339,104 @@ test('closing during attachment preparation settles cleanly and keeps the interr
     await f.bridge.attach(f.runtime); await f.bridge.drain()
     expect(f.store.inboxBySeq('person', 'project', 1)?.sourceMessageRef).toBe('project:1')
   } finally { release(); await f.close() }
+})
+
+function workerResultReply(f: Awaited<ReturnType<typeof fixture>>, inputId: string, text: string, key: string) {
+  const source = f.store.reply({ botId: 'person', groupId: 'project', inputId, author: 'worker', purpose: 'result', text, key: `${key}:worker`, policyRevision: 1 })
+  f.store.presentWorkerReply('person', source.id, [text], '验收 Worker 结果')
+  return f.store.replies('person').find(reply => reply.sourceReplyId === source.id)!
+}
+
+for (const sourceRef of ['project:1', 'evt_owner_message']) test(`runtime reply sends a bounded encrypted quote of its real input (${sourceRef})`, async () => {
+  const f = await fixture()
+  const posted: any[] = []
+  f.engine.options.sendEnvelope = envelope => queueMicrotask(() => {
+    if (envelope.op === 'group-post') posted.push(envelope)
+    f.engine.onEnvelope({ op: 'group-result', payload: { reqId: envelope.reqId!, ok: true, data: envelope.op === 'group-sync' ? { messengerApiVersion: 1, meta: f.meta, members: [f.owner, f.mine], msgs: [], seq: 1 } : { seq: 2 } } })
+  })
+  try {
+    f.add(1, f.owner, 1, undefined, { ref: sourceRef, authorName: 'Owner', text: '请核实引用链路', mentions: [f.mine.memberId] })
+    await f.bridge.drain()
+    const input = f.store.inboxBySeq('person', 'project', 1)!
+    const reply = workerResultReply(f, input.id, '已核实', 'quote-input')
+    await f.bridge.sendReply(reply)
+    const received = JSON.parse(new TextDecoder().decode(open(new Uint8Array(32).fill(7), Buffer.from(posted[0].payload.ct, 'base64'))))
+    expect(received.replyTo).toBe(sourceRef)
+    expect(received.quote).toEqual({ author: 'Owner', text: '请核实引用链路', messageRef: sourceRef })
+    expect(JSON.stringify(posted)).not.toContain('请核实引用链路')
+  } finally { await f.close() }
+})
+
+for (const state of ['queued', 'accepted'] as const) test(`upgrading a legacy ${state} reply preserves its original outbox digest and operation`, async () => {
+  const f = await fixture(); let posts = 0
+  f.engine.options.sendEnvelope = envelope => queueMicrotask(() => {
+    if (envelope.op === 'group-post') posts++
+    f.engine.onEnvelope({ op: 'group-result', payload: { reqId: envelope.reqId!, ok: true, data: envelope.op === 'group-sync' ? { messengerApiVersion: 1, meta: f.meta, members: [f.owner, f.mine], msgs: [], seq: 1 } : { seq: 2 } } })
+  })
+  try {
+    f.add(1); await f.bridge.drain()
+    const input = f.store.inboxBySeq('person', 'project', 1)!
+    const reply = workerResultReply(f, input.id, 'legacy pending reply', 'legacy-pending')
+    const body = { roomId: 'project', text: reply.text, format: reply.format ?? 'plain', opKey: `runtime_${reply.id}`, permitId: `runtime_${reply.id}` }
+    const id = `out_${createHash('sha256').update(JSON.stringify(['person', body.roomId, body.opKey])).digest('hex')}`
+    f.engine.store.enqueueOutbox({ id, accountId: 'person', roomId: body.roomId, opKey: body.opKey, permitId: body.permitId, inputDigest: createHash('sha256').update(JSON.stringify(body)).digest('hex'), state: 'queued', createdAt: 1, message: { ref: 'legacy-reference', roomId: body.roomId, authorAccountId: 'person', timestamp: 1, text: body.text } })
+    if (state === 'accepted') f.engine.store.setOutboxState(id, 'accepted', { receipt: { state: 'accepted', messageRef: 'legacy-reference', opKey: body.opKey } })
+    await f.bridge.sendReply(reply)
+    expect(f.engine.store.getOutbox(id)?.state).toBe('accepted')
+    expect(f.engine.store.getOutbox(id)?.message.quote).toBeUndefined()
+    expect(posts).toBe(state === 'accepted' ? 0 : 1)
+  } finally { await f.close() }
+})
+
+
+test('automatic quote snapshots remain valid after stripping NUL-only display data', async () => {
+  const f = await fixture()
+  f.engine.options.sendEnvelope = envelope => queueMicrotask(() => f.engine.onEnvelope({ op: 'group-result', payload: { reqId: envelope.reqId!, ok: true, data: envelope.op === 'group-sync' ? { messengerApiVersion: 1, meta: f.meta, members: [f.owner, f.mine], msgs: [], seq: 1 } : { seq: 2 } } }))
+  try {
+    f.add(1, f.owner, 1, undefined, { authorName: '\0', text: '\0' }); await f.bridge.drain()
+    const input = f.store.inboxBySeq('person', 'project', 1)!
+    const reply = workerResultReply(f, input.id, '回复', 'nul-source')
+    await f.bridge.sendReply(reply)
+    const outbox = f.engine.store.outbox('person')[0]!
+    expect(outbox.state).toBe('accepted')
+    expect(() => parseMessageQuote(outbox.message.quote)).not.toThrow()
+    expect(outbox.message.quote?.author).toBeTruthy()
+    expect(outbox.message.quote?.text).toBeTruthy()
+  } finally { await f.close() }
+})
+
+
+for (const origin of ['router', 'router-with-task-wording', 'worker-answer', 'invalid-source'] as const) test(`${origin} does not auto-quote an input without a real Worker result`, async () => {
+  const f = await fixture(); const posted: any[] = []
+  f.engine.options.sendEnvelope = envelope => queueMicrotask(() => {
+    if (envelope.op === 'group-post') posted.push(envelope)
+    f.engine.onEnvelope({ op: 'group-result', payload: { reqId: envelope.reqId!, ok: true, data: envelope.op === 'group-sync' ? { messengerApiVersion: 1, meta: f.meta, members: [f.owner, f.mine], msgs: [], seq: 1 } : { seq: 2 } } })
+  })
+  try {
+    f.add(1); await f.bridge.drain(); const input = f.store.inboxBySeq('person', 'project', 1)!
+    const source = origin === 'worker-answer' ? f.store.reply({ botId: 'person', groupId: 'project', inputId: input.id, author: 'worker', purpose: 'answer', text: 'Worker进度回答', key: 'worker-answer', policyRevision: 1 }) : undefined
+    const reply = f.store.reply({ botId: 'person', groupId: 'project', inputId: input.id, author: 'router', purpose: 'chat', text: origin === 'router-with-task-wording' ? 'Worker已完成，结果如下' : '直接答复', sourceReplyId: source?.id ?? (origin === 'invalid-source' ? 'missing-worker-result' : undefined), key: 'direct', policyRevision: 1 })
+    await f.bridge.sendReply(reply)
+    const received = JSON.parse(new TextDecoder().decode(open(new Uint8Array(32).fill(7), Buffer.from(posted[0].payload.ct, 'base64'))))
+    expect(received.quote).toBeUndefined(); expect(received.replyTo).toBeUndefined()
+  } finally { await f.close() }
+})
+
+test('mixed Router presentation only auto-quotes the bubble bound to the Worker result', async () => {
+  const f = await fixture(); const posted: any[] = []
+  f.engine.options.sendEnvelope = envelope => queueMicrotask(() => {
+    if (envelope.op === 'group-post') posted.push(envelope)
+    f.engine.onEnvelope({ op: 'group-result', payload: { reqId: envelope.reqId!, ok: true, data: envelope.op === 'group-sync' ? { messengerApiVersion: 1, meta: f.meta, members: [f.owner, f.mine], msgs: [], seq: 1 } : { seq: posted.length + 1 } } })
+  })
+  try {
+    f.add(1); await f.bridge.drain(); const input = f.store.inboxBySeq('person', 'project', 1)!
+    const source = f.store.reply({ botId: 'person', groupId: 'project', inputId: input.id, author: 'worker', purpose: 'result', text: '实际Worker结果', key: 'mixed-result', policyRevision: 1 })
+    f.store.presentWorkerReply('person', source.id, ['任务结果', '顺便回答你的问题'], '仅第一泡使用Worker结果', { indexes: [0], user: { botId: 'person', groupId: 'project', inputId: input.id, author: 'router', purpose: 'chat', key: 'direct-side', policyRevision: 1 } })
+    const replies = f.store.replies('person').filter(reply => reply.replyGroupId === `${source.id}:router`)
+    for (const reply of replies) await f.bridge.sendReply(reply)
+    const decoded = posted.map(envelope => JSON.parse(new TextDecoder().decode(open(new Uint8Array(32).fill(7), Buffer.from(envelope.payload.ct, 'base64')))))
+    expect(decoded).toHaveLength(2)
+    expect(decoded[0].quote?.messageRef).toBe('project:1')
+    expect(decoded[1].quote).toBeUndefined(); expect(decoded[1].replyTo).toBeUndefined()
+  } finally { await f.close() }
 })
