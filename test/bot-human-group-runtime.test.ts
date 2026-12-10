@@ -97,9 +97,32 @@ test('private continuation never creates a new public task record',async()=>{
  f.store.acceptInput({inputId:source.id,taskId:task.id,expectedRevision:1,kind:'append',replies:[]});f.store.updateTask(task.id,{state:'completed'})
  await (f.runtime as any).syncGroupActivities();expect(f.published).toHaveLength(0)
 })
-for(const state of ['stopping','recovering'] as const)test(`${state} does not declare cancellation before execution settles`,async()=>{
- const f=fixture(),task=await f.start();f.store.updateTask(task.id,{state})
- await (f.runtime as any).syncGroupActivities();expect(f.published[0][2].state).toBe('running')
+test('stopping stays running and recovering reports waiting without declaring cancellation before execution settles',async()=>{
+ const f=fixture(),task=await f.start()
+ f.store.updateTask(task.id,{state:'stopping'})
+ await (f.runtime as any).syncGroupActivities();expect(f.published.at(-1)?.[2].state).toBe('running')
+ f.store.updateTask(task.id,{state:'recovering',error:'远程终端清理未确认，请先核对后继续或停止。'})
+ await (f.runtime as any).syncGroupActivities();expect(f.published.at(-1)?.[2]).toMatchObject({state:'waiting'})
+ expect(f.published.at(-1)?.[2].summary).toContain('核对')
+})
+test('human commander stopping a recovering group task reconciles unknown runs, stops cleanly, and syncs cancelled; peer bot or unknown tool op cannot silently fake-stop',async()=>{
+ const f=fixture(),task=await f.start()
+ f.store.saveRun({id:'run_unknown',botId:'b',taskId:task.id,state:'unknown',createdAt:1,updatedAt:1} as any)
+ f.store.updateTask(task.id,{state:'recovering',latestRunId:'run_unknown',error:'远程终端清理未确认'})
+ // 1) Peer bot cannot auto-confirm stopping a recovering task (must throw instead of falsely replying stopped)
+ await expect(f.decide(f.input({author:'bot',senderId:'other',memberId:'other-member',text:'停止吧'}),f.decision('stop',{taskId:task.id,expectedRevision:1}))).rejects.toThrow(/人类核对/)
+ expect(f.store.task(task.id)?.state).toBe('recovering')
+ // 2) If an unknown tool operation exists, even human stop must throw instead of silently keeping recovering
+ f.store.saveOperation({id:'op_unknown',botId:'b',taskId:task.id,runId:'run_unknown',tool:'edit_file',operation:'edit',arguments:{path:'a.ts'},state:'unknown',policyRevision:1,createdAt:1,updatedAt:1} as any)
+ await expect(f.decide(f.input({author:'human',senderId:'owner',memberId:'human',text:'停止任务'}),f.decision('stop',{taskId:task.id,expectedRevision:1}))).rejects.toThrow(/逐项核对/)
+ expect(f.store.task(task.id)?.state).toBe('recovering')
+ // 3) Once no unknown tool ops remain, human commander explicitly saying stop reconciles the unknown run, transitions to stopped, and syncs cancelled to blackboard
+ f.store.saveOperation({id:'op_unknown',botId:'b',taskId:task.id,runId:'run_unknown',tool:'edit_file',operation:'edit',arguments:{path:'a.ts'},state:'reconciled',policyRevision:1,createdAt:1,updatedAt:2} as any)
+ await f.decide(f.input({author:'human',senderId:'owner',memberId:'human',text:'停止任务吧'}),f.decision('stop',{taskId:task.id,expectedRevision:1}))
+ expect(f.store.task(task.id)?.state).toBe('stopped')
+ expect(f.store.runs('b').find(r=>r.id==='run_unknown')?.state).toBe('exited')
+ await (f.runtime as any).syncGroupActivities()
+ expect(f.published.at(-1)?.[2]).toMatchObject({taskId:task.id,state:'cancelled'})
 })
 test('a new membership epoch is not suppressed by the previous activity fingerprint',async()=>{
  const f=fixture(),task=await f.start();await (f.runtime as any).syncGroupActivities()

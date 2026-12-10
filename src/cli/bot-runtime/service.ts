@@ -207,6 +207,32 @@ export const REMOTE_WORKER_TOOLS: CodexToolSpec[] = [
 const REMOTE_TOOL_NAMES = new Set(REMOTE_WORKER_TOOLS.map(t => t.name))
 
 /** 一个本地宿主，两条独立 Agent 通道；网络发送、派工、模型生成互不阻塞。 */
+function mapTaskStateToGroupActivity(
+  state: RuntimeTask['state'],
+  publicContent: boolean,
+): import('../../shared/group-blackboard').GroupActivityDraft['state'] {
+  switch (state) {
+    case 'queued':
+    case 'running':
+    case 'stopping':
+      return 'running'
+    case 'waiting_user':
+      return publicContent ? 'waiting' : 'running'
+    case 'recovering':
+      return 'waiting'
+    case 'completed':
+      return 'completed'
+    case 'failed':
+      return 'failed'
+    case 'stopped':
+      return 'cancelled'
+    default: {
+      const exhaustive: never = state
+      return exhaustive
+    }
+  }
+}
+
 export class BotRuntimeService {
   groups?: GroupCollaborationService
   private groupHost?: GroupRuntimeHost
@@ -980,11 +1006,21 @@ export class BotRuntimeService {
           const questionRef=question&&this.store.messagingSourceRef(task.botId,question.id)
           const result=sent.findLast(reply=>reply.purpose==='result')
           const resultRef=result&&this.store.messagingSourceRef(task.botId,result.id)
-          const state:import('../../shared/group-blackboard').GroupActivityDraft['state']=task.state==='waiting_user'&&publicContent?'waiting':task.state==='completed'?'completed':task.state==='failed'?'failed':task.state==='stopped'?'cancelled':'running'
-          const statusSummary=state==='completed'?'任务已完成。':state==='cancelled'?'任务已取消。':state==='failed'?'任务执行失败。':undefined
-          const rawPublicSummary = state === 'completed'
-            ? (result?.text || this.taskView(task,roomId).summary || sent.at(-1)?.text || '')
-            : (this.taskView(task,roomId).summary || sent.at(-1)?.text || '')
+          const state = mapTaskStateToGroupActivity(task.state, publicContent)
+          const statusSummary = task.state === 'recovering'
+            ? '任务已暂停，待核对确认。'
+            : state === 'completed'
+              ? '任务已完成。'
+              : state === 'cancelled'
+                ? '任务已取消。'
+                : state === 'failed'
+                  ? '任务执行失败。'
+                  : undefined
+          const rawPublicSummary = task.state === 'recovering'
+            ? (task.error || '任务已暂停，待核对确认。')
+            : state === 'completed'
+              ? (result?.text || this.taskView(task,roomId).summary || sent.at(-1)?.text || '')
+              : (this.taskView(task,roomId).summary || sent.at(-1)?.text || '')
           const conciseTitle = (task.title??task.goal).slice(0,80)
           const conciseSummary = summarizeForGroupBlackboard(rawPublicSummary, state, conciseTitle, 120)
           const draft:import('../../shared/group-blackboard').GroupActivityDraft=previous
@@ -2074,15 +2110,54 @@ export class BotRuntimeService {
     if (message) this.store.requireBatch(message.id, inputIds)
     for (const id of d.cancelReplyIds) if (!this.store.replies(bot.botId).some(r => r.id === id && r.author === 'router' && r.attemptedAt === undefined && r.state !== 'sent' && !(r.sourceReplyId && (r.artifactIds?.length || r.purpose === 'question' || r.purpose === 'unable')))) throw new Error('只能取消当前 Bot 尚未尝试发送的前台气泡')
     if (d.action === 'stop' || d.action === 'resume') {
-      if (message!.groupId === bot.groupId) await this.control(bot.botId,message!.senderId,{action:d.action,taskId:d.taskId!,expectedRevision:d.expectedRevision!,requestId:message!.id},inputIds)
-      else {
-        const task=this.requireTask(botId,d.taskId!)
-        if(!this.taskVisible(task,message!.groupId)||task.revision!==d.expectedRevision)throw new Error('任务归属或版本已改变')
-        if(!this.store.hasControl(botId,message!.id)) {
-          if(d.action==='stop'){await this.stopTask(botId,task.id);this.store.control(botId,message!.id,()=>({stopped:true}))}
-          else if(task.state==='stopping')this.store.control(botId,`${message!.id}:intent`,()=>this.store.updateTask(task.id,{resumeIntent:{requestId:message!.id,actor:message!.senderId,requestedAt:Date.now(),expiresAt:Date.now()+(this.opts.resumeIntentMs??RESUME_INTENT_MS),inputIds}}))
-          else this.resumeTask(bot,task,message!.id,inputIds)
+      const targetTask = this.requireTask(botId, d.taskId!)
+      const hasUnknownRuns = this.store.runs(botId).some(r => r.taskId === targetTask.id && r.state === 'unknown')
+      const confirmingRecoveringStop =
+        d.action === 'stop' &&
+        targetTask.state === 'recovering' &&
+        hasUnknownRuns &&
+        !this.active.has(targetTask.id)
+      if (confirmingRecoveringStop && message!.author === 'bot') {
+        throw new Error('旧执行是否已停止尚未确认，需由人类核对确认后才能彻底停止')
+      }
+      if (message!.groupId === bot.groupId) {
+        await this.control(
+          bot.botId,
+          message!.senderId,
+          {
+            action: d.action,
+            taskId: d.taskId!,
+            expectedRevision: d.expectedRevision!,
+            requestId: message!.id,
+            ...(confirmingRecoveringStop ? { confirmedStopped: true, text: message!.text.slice(0, 500) || '主人明确要求停止待核对任务' } : {}),
+          },
+          inputIds,
+        )
+      } else {
+        if (!this.taskVisible(targetTask, message!.groupId) || targetTask.revision !== d.expectedRevision) throw new Error('任务归属或版本已改变')
+        if (!this.store.hasControl(botId, message!.id)) {
+          if (d.action === 'stop') {
+            if (confirmingRecoveringStop) {
+              this.finalizeRecoveringStop(
+                botId,
+                targetTask.id,
+                message!.senderId,
+                message!.id,
+                message!.text.slice(0, 500) || '群指挥官明确要求停止待核对任务',
+              )
+            } else {
+              await this.stopTask(botId, targetTask.id)
+              this.store.control(botId, message!.id, () => ({ stopped: true }))
+            }
+          } else if (targetTask.state === 'stopping') {
+            this.store.control(botId, `${message!.id}:intent`, () => this.store.updateTask(targetTask.id, { resumeIntent: { requestId: message!.id, actor: message!.senderId, requestedAt: Date.now(), expiresAt: Date.now() + (this.opts.resumeIntentMs ?? RESUME_INTENT_MS), inputIds } }))
+          } else {
+            this.resumeTask(bot, targetTask, message!.id, inputIds)
+          }
         }
+      }
+      if (d.action === 'stop' && this.store.task(targetTask.id)?.state === 'recovering') {
+        throw new Error('旧执行是否已停止尚未确认，任务已转入待核对状态；请告知用户先核对后再确认停止。')
       }
     }
     if (d.action === 'approve_directory') {
@@ -2586,6 +2661,7 @@ export class BotRuntimeService {
       if (this.active.get(run.taskId) === worker) this.active.delete(run.taskId)
       this.notifyPeers(worker)
       if (!uncertain && this.store.task(run.taskId)?.state === 'stopping') this.store.updateTask(run.taskId, { state: 'stopped' })
+      void this.syncGroupActivities()
       void this.flush(bot.botId); if (!this.stopped) for (const id of new Set(this.store.tasks().filter(t => t.state === 'queued').map(t => t.botId))) void this.pump(id)
     }
   }
@@ -3043,15 +3119,8 @@ export class BotRuntimeService {
       if (unknownRuns.length && !this.active.has(task.id) && p.confirmedStopped === true) {
         // owner 确认旧执行已停:核对并直接结束。不进队列 —— queued 会被 pump 立刻重跑,
         // 而重跑可能真的去连生产环境。未带确认时走 stopTask,它会说明需要先核对。
-        if (this.store.operations(task.id).some(o => o.state === 'unknown')) throw new Error('仍有结果未知的操作，请先逐项核对再停止')
         const note = boundedText(p.text ?? '', '核对说明', 2000) || 'owner 确认旧执行已停止，不再重跑'
-        this.store.control(bot.botId, p.requestId, () => {
-          for (const run of unknownRuns) this.store.saveRun({ ...run, state: 'exited', updatedAt: Date.now(), reconciliation: { actor, at: Date.now(), note, confirmedStopped: true } })
-          this.store.cancelReplies(bot.botId, task.id)
-          this.store.updateTask(task.id, { state: 'stopped', automationOccurrenceId: undefined, error: undefined, question: undefined, followup: undefined })
-          return { stopped: true }
-        })
-        this.resumeAfterStop(bot.botId); this.dispatchPeers()
+        this.finalizeRecoveringStop(bot.botId, task.id, actor, p.requestId, note)
       } else {
         await this.stopTask(bot.botId, task.id)
         this.store.control(bot.botId, p.requestId, () => ({ stopped: true }))
@@ -3154,6 +3223,25 @@ export class BotRuntimeService {
       return updated
     }); void this.pump(bot.botId)
   }
+  /** Single source of truth for stopping a `recovering` task once human confirmation is present and no unknown tool ops remain. */
+  private finalizeRecoveringStop(botId: string, taskId: string, actor: string, requestId: string, note: string): void {
+    const unknownRuns = this.store.runs(botId).filter(r => r.taskId === taskId && r.state === 'unknown')
+    if (this.store.operations(taskId).some(o => o.state === 'unknown')) {
+      throw new Error('仍有结果未知的操作，请先逐项核对再停止')
+    }
+    this.store.control(botId, requestId, () => {
+      const now = Date.now()
+      for (const run of unknownRuns) {
+        this.store.saveRun({ ...run, state: 'exited', updatedAt: now, reconciliation: { actor, at: now, note, confirmedStopped: true } })
+      }
+      this.store.cancelReplies(botId, taskId)
+      this.store.updateTask(taskId, { state: 'stopped', automationOccurrenceId: undefined, error: undefined, question: undefined, followup: undefined })
+      return { stopped: true }
+    })
+    this.resumeAfterStop(botId)
+    this.dispatchPeers()
+    void this.syncGroupActivities()
+  }
   private async stopTask(botId: string, taskId: string, reason?: string, keepPeerLease = false): Promise<void> {
     const stoppedTask=this.store.task(taskId)
     if (!keepPeerLease && stoppedTask?.peer?.external) void this.peerTransport.cancelTask(taskId).catch(() => undefined)
@@ -3169,6 +3257,7 @@ export class BotRuntimeService {
     if (worker?.run.taskId !== taskId && this.store.runs(botId).some(r => r.taskId === taskId && r.state === 'unknown')) {
       this.store.cancelReplies(botId, taskId)
       this.store.updateTask(taskId, { state: 'recovering', error: '旧执行是否已停止尚未确认；请核对执行与项目结果后继续。' })
+      void this.syncGroupActivities()
       return
     }
     this.store.updateTask(taskId, { state: 'stopping', error: reason })
@@ -3189,6 +3278,7 @@ export class BotRuntimeService {
         if (this.active.get(taskId) === worker) this.active.delete(taskId)
         const updated = this.store.updateTask(taskId, { state: 'recovering', error })
         this.notifySystemInterruption(updated, 'recovering', error)
+        void this.syncGroupActivities()
         void this.pump(botId)
       }
       const closed = await this.bounded(this.closeWorkerClient(worker))
@@ -3199,6 +3289,7 @@ export class BotRuntimeService {
     this.store.updateTask(taskId, { state: 'stopped', error: reason })
     this.resumeAfterStop(botId)
     this.dispatchPeers()
+    void this.syncGroupActivities()
   }
   async stopBot(botId: string): Promise<void> {
     const approval = this.directoryApprovals.get(botId)
