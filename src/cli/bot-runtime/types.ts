@@ -352,6 +352,7 @@ export interface RuntimeOperation {
   reconciliation?: { actor: string; at: number; note: string; confirmedStopped: true }
 }
 export interface RuntimeReply {
+  directedMessage?: {instructionId: string; requestText: string}
   /** Host-created public synthesis; never accepted from model or application JSON. */
   groupSummary?: {cardId:string;goalEpoch:number;membershipEpoch:number;resultDigest:string;attachments:RuntimeAttachment[]}
   /** Exact host-approved fragment delivery; never accepted from model output. */

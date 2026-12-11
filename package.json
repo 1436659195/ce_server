@@ -1,6 +1,6 @@
 {
   "name": "ce-server",
-  "version": "0.1.0-v3-result-delivery.20261211.1",
+  "version": "0.1.0-v3-directed-message.20261211.1",
   "private": true,
   "type": "module",
   "description": "Coding Everywhere 中继 + ce CLI(TS,Bun 构建)",
