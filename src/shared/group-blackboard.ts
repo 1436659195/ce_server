@@ -11,6 +11,8 @@ export interface GroupActivityDraft {
   questionId?: string
   questionMessageRef?: string
   resultMessageRef?: string
+  resultDelivery?: { state: 'pending' | 'accepted' | 'blocked'; reason?: string; retryable: boolean }
+  taskRevision?: number
   updatedAt: number
 }
 export interface GroupActivityEntry extends GroupActivityDraft {
@@ -54,7 +56,11 @@ export function isGroupActivity(value: unknown): value is GroupActivityEvent {
     ['running','waiting','completed','failed','cancelled'].includes(entry.state) && bounded(entry.title, 300) && bounded(entry.summary, 4000, true) && bounded(entry.sourceMessageRef, 400) &&
     Number.isFinite(entry.updatedAt) && entry.updatedAt >= 0 && (entry.question === undefined || bounded(entry.question, 1000)) &&
     (entry.questionId === undefined || bounded(entry.questionId, 400)) && (entry.questionMessageRef === undefined || bounded(entry.questionMessageRef, 400)) &&
-    (entry.resultMessageRef === undefined || bounded(entry.resultMessageRef, 400))
+    (entry.resultMessageRef === undefined || bounded(entry.resultMessageRef, 400)) &&
+    (entry.taskRevision === undefined || Number.isSafeInteger(entry.taskRevision) && entry.taskRevision > 0) &&
+    (entry.resultDelivery === undefined || !!entry.resultDelivery && typeof entry.resultDelivery === 'object' &&
+      ['pending','accepted','blocked'].includes(entry.resultDelivery.state) && typeof entry.resultDelivery.retryable === 'boolean' &&
+      (entry.resultDelivery.reason === undefined || bounded(entry.resultDelivery.reason, 1000)))
 }
 export function isGroupCollaborationGraph(value: unknown): value is GroupCollaborationGraph {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false

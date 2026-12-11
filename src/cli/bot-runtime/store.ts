@@ -15,7 +15,7 @@ import type { RuntimeArtifactSummaryInput } from './types'
 import type { RuntimeCaseUpdate, RuntimeCaseDecision } from './types'
 import { AutomationStore } from './automation/store'
 import { CollaborationStore } from './collaboration'
-import { ConversationStore, conversationAudience } from './conversations'
+import { ConversationStore, conversationAudience, seqInConversationWindows } from './conversations'
 import { PeerStore, type PeerRequest } from './peer'
 import { PeerTransport, purgePeerTransport, type PeerGrant, type PeerTransportOptions } from './peer-transport'
 import { RemoteApprovalStore } from './remote-approval'
@@ -114,7 +114,16 @@ export class BotRuntimeStore {
     })
     this.experienceLibrary = new ExperienceLibrary(this.db, botId => this.isPurged(botId))
     this.memoryLibrary = new MemoryLibrary(this.db, botId => this.isPurged(botId))
-    this.conversations = new ConversationStore(this.db, botId => this.isPurged(botId))
+    this.conversations = new ConversationStore(this.db, botId => this.isPurged(botId), (botId, id) => {
+      const input = this.inbox(id)
+      if (!input || input.botId !== botId) return undefined
+      const conversation = this.conversations.get(botId, input.groupId)
+      if (input.revokedAt) return false
+      if (!conversation) return undefined // Legacy owner-only records have no room snapshot.
+      if (!conversation.active) return false
+      if (conversation.kind === 'dm' && input.seq < 0 && input.senderId === conversation.ownerPhoneId && input.author !== 'bot') return true
+      return seqInConversationWindows(conversation, input.conversationEpoch, input.sourceSeq ?? input.seq)
+    })
     this.sharing = new SharingStore(this.db, {
       source: (botId, sourceId) => {
         if (this.isPurged(botId)) return undefined
@@ -947,8 +956,18 @@ export class BotRuntimeStore {
     const attempts = (source.routingAttempts ?? 0) + 1
     this.put('outbox', { ...source, routingAttempts: attempts, routingError: error, nextRoutingAt: attempts >= 3 ? Number.MAX_SAFE_INTEGER : Date.now() + 5000 * attempts })
   }
-  retryWorkerReplies(botId: string): void {
-    for (const source of this.pendingReplies(botId).filter(r => r.author === 'worker' && r.routingError)) this.put('outbox', { ...source, routingAttempts: 0, nextRoutingAt: undefined, routingError: undefined })
+  retryWorkerReplies(botId: string, taskId?: string): void {
+    for (const source of this.pendingReplies(botId).filter(r => r.author === 'worker' && r.routingError && (!taskId || r.taskId === taskId))) this.put('outbox', { ...source, routingAttempts: 0, nextRoutingAt: undefined, routingError: undefined })
+  }
+  retryResultReply(replyId: string): void {
+    const r = this.replyRecord(replyId)
+    if (r?.author !== 'router' || r.purpose !== 'result' || r.state === 'sent' || r.supersededBy) return
+    // Preserve id, attemptedAt, body, attachments and the transport idempotency key.
+    this.put('outbox', { ...r, state: 'pending', cancelReason: undefined, deliveryBlocked: undefined, deliveryError: undefined })
+  }
+  markReplyDeliveryError(replyId: string, error: string): void {
+    const r = this.replyRecord(replyId)
+    if (r?.state === 'pending') this.put('outbox', { ...r, deliveryError: error })
   }
   markReplyAttempted(replyId: string, messagingTurnRequired?: true): void { const r = this.get<RuntimeReply>('outbox', replyId); if (r?.state === 'pending') this.put('outbox', { ...r, attemptedAt: r.attemptedAt ?? Date.now(), ...(messagingTurnRequired ? { messagingTurnRequired } : {}) }) }
   markReplySent(replyId: string): void {
@@ -957,12 +976,12 @@ export class BotRuntimeStore {
       if (!r || r.state === 'sent') return
       const sent = this.sentReplies(r.botId)
       const sentOrder = sent.reduce((max, reply) => Math.max(max, reply.sentOrder ?? 0), sent.length) + 1
-      this.put('outbox', { ...r, state: 'sent', sentAt: Date.now(), sentOrder })
+      this.put('outbox', { ...r, state: 'sent', deliveryError: undefined, sentAt: Date.now(), sentOrder })
     })
   }
-  cancelReply(replyId: string, cancelReason: string, supersededBy?: string): void {
+  cancelReply(replyId: string, cancelReason: string, supersededBy?: string, deliveryBlocked?: true): void {
     const r = this.get<RuntimeReply>('outbox', replyId)
-    if (r?.state === 'pending') this.put('outbox', { ...r, state: 'cancelled', cancelReason, ...(supersededBy ? { supersededBy } : {}) })
+    if (r?.state === 'pending') this.put('outbox', { ...r, state: 'cancelled', cancelReason, deliveryBlocked, ...(supersededBy ? { supersededBy } : {}) })
   }
   cancelReplies(botId: string, taskId?: string): void { for (const r of this.pendingReplies(botId)) if (!taskId || r.taskId === taskId) this.put('outbox', { ...r, state: 'cancelled' }) }
   saveArtifact(artifact: RuntimeArtifact): void { this.put('artifacts', artifact) }

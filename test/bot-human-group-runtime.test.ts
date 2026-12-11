@@ -7,6 +7,33 @@ import {BotRuntimeStore} from '../src/cli/bot-runtime/store'
 import {ROUTER_INSTRUCTIONS,ROUTER_TOOLS} from '../src/cli/bot-runtime/router'
 import type {RuntimeBot,RuntimeInbox} from '../src/cli/bot-runtime/types'
 const cleanups:Array<()=>Promise<void>>=[]
+
+test('completion links the current result after a membership change during execution',async()=>{
+ const f=fixture(),task=await f.start()
+ const before=f.store.conversations.get('b','g')!
+ f.runtime.registerConversation('b',{...before,epoch:3,revision:2})
+ const source=f.store.reply({botId:'b',groupId:'g',taskId:task.id,taskRevision:task.revision,inputId:task.originInputId,author:'worker',purpose:'result',text:'已完成。',key:'epoch-result',policyRevision:1})
+ f.store.updateTask(task.id,{state:'completed'})
+ f.store.presentWorkerReply('b',source.id,['已完成。'],'审核通过')
+ const result=f.store.replies('b').find(r=>r.sourceReplyId===source.id)!
+ ;(f.runtime as any).opts.sendReply=async(reply:any)=>{f.store.saveMessagingSourceRef('b',reply.id,'actual-result-ref')}
+ await BotRuntimeService.prototype.flush.call(f.runtime,'b')
+ expect(f.store.replyRecord(result.id)?.state).toBe('sent')
+ await (f.runtime as any).syncGroupActivities()
+ expect(f.published.at(-1)?.[2]).toMatchObject({state:'completed',resultMessageRef:'actual-result-ref',taskRevision:1,resultDelivery:{state:'accepted'}})
+})
+
+test('a delivery change during activity publication is published before synchronization settles',async()=>{
+ const f=fixture(),task=await f.start()
+ let release!:()=>void;const gate=new Promise<void>(resolve=>release=resolve)
+ f.runtime.configureGroupChat({verifyGroupObservation:()=>true,publishActivity:async(...args:any[])=>{f.published.push(args);if(f.published.length===1)await gate}})
+ const first=(f.runtime as any).syncGroupActivities()
+ await Bun.sleep(5)
+ f.store.updateTask(task.id,{state:'completed'})
+ const second=(f.runtime as any).syncGroupActivities()
+ release();await Promise.all([first,second])
+ expect(f.published.at(-1)?.[2].state).toBe('completed')
+})
 afterEach(async()=>{for(const fn of cleanups.splice(0))await fn()})
 function fixture(){
  const directory=mkdtempSync(join(tmpdir(),'human-group-')),store=new BotRuntimeStore(join(directory,'runtime.sqlite'))

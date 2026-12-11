@@ -155,7 +155,7 @@ interface ActiveWorker {
   /** 阻塞提问后给模型自行结束本轮的宽限；到点仍未结束就强制中断，保证槽位一定释放。 */
   turnGrace?: ReturnType<typeof setTimeout>
 }
-export interface RuntimeControl { action: 'stop' | 'answer' | 'correct' | 'resume' | 'approve_directory' | 'reconcile' | 'retry_input'; taskId?: string; expectedRevision?: number; requestId: string; inputId?: string; text?: string; questionId?: string; operationId?: string; confirmedStopped?: boolean }
+export interface RuntimeControl { action: 'stop' | 'answer' | 'correct' | 'resume' | 'approve_directory' | 'reconcile' | 'retry_input' | 'retry_result'; taskId?: string; expectedRevision?: number; requestId: string; inputId?: string; text?: string; questionId?: string; operationId?: string; confirmedStopped?: boolean }
 const opForTool: Record<string, BotOperation> = { list_files: 'read', read_file: 'read', export_file: 'read', create_file: 'create', edit_file: 'edit', delete_file: 'delete', run_command: 'execute' }
 const scalar = { type: 'string' }
 const array = { type: 'array', items: scalar }
@@ -239,6 +239,7 @@ export class BotRuntimeService {
   private groupHost?: GroupRuntimeHost
   private groupChat?: GroupChatHooks
   private groupActivitySync?: Promise<void>
+  private groupActivityDirty = false
   private readonly groupActivityVersions = new Map<string, string>()
   readonly automations: AutomationScheduler
   readonly store: BotRuntimeStore
@@ -821,7 +822,28 @@ export class BotRuntimeService {
     const messageRef = this.store.messagingSourceRef(bot.botId, reply.id)
     return { state: current.state === 'sent' && messageRef ? 'accepted' : current.state === 'cancelled' ? 'failed' : 'queued', replyId: reply.id, ...(messageRef ? { messageRef } : {}), ...(current.cancelReason ? { error: current.cancelReason } : {}) }
   }
+  private recoverableResult(reply: RuntimeReply): boolean {
+    return reply.state !== 'cancelled' || reply.deliveryBlocked === true || reply.cancelReason === '回复引用的来源已失效或无权读取'
+  }
+  private resultReplies(task: RuntimeTask, groupId: string): RuntimeReply[] {
+    return this.store.replies(task.botId).filter(r => r.author === 'router' && r.purpose === 'result' && r.taskId === task.id && r.groupId === groupId && r.taskRevision === task.revision && !r.supersededBy && this.recoverableResult(r))
+  }
+  private resultDelivery(task: RuntimeTask, groupId: string): import('./types').ResultDelivery {
+    const replies = this.resultReplies(task, groupId)
+    if (!replies.length) {
+      const source = this.store.replies(task.botId).findLast(r => r.author === 'worker' && r.purpose === 'result' && r.taskId === task.id && r.groupId === groupId && r.taskRevision === task.revision)
+      if (source?.state === 'cancelled') return { state: 'blocked', reason: source.cancelReason ?? '结果来源已失效', retryable: false }
+      if (source?.state === 'routed') return { state: 'blocked', reason: '结果未保留可发送正文，需前台重新整理', retryable: false }
+      if (source?.routingError) return { state: 'blocked', reason: '结果整理受阻，等待前台重试', retryable: true }
+      return { state: 'pending', reason: '等待结果整理与审核', retryable: false }
+    }
+    const blocked = replies.find(r => r.state === 'cancelled' || r.deliveryError)
+    if (blocked) return { state: 'blocked', reason: blocked.cancelReason ?? '发送未确认，请重试', retryable: !blocked.messagingTurnRequired }
+    if (replies.every(r => r.state === 'sent')) return { state: 'accepted', retryable: false }
+    return { state: 'pending', retryable: true }
+  }
   private taskView(task: RuntimeTask, groupId: string): RuntimeTask {
+      task = { ...task, resultDelivery: this.resultDelivery(task, groupId) };
       if (groupId === this.opts.getBot(task.botId).groupId)
           return task;
       const publicDone = !!task.publicResult && !this.store.inputs(task.id).some(i => !i.resolution && this.inputInConversation(i, groupId));
@@ -985,7 +1007,7 @@ export class BotRuntimeService {
     this.stopLegacyGroupWork()
   }
   private syncGroupActivities(): Promise<void> {
-    if (this.groupActivitySync) return this.groupActivitySync
+    if (this.groupActivitySync) { this.groupActivityDirty = true; return this.groupActivitySync }
     const hooks=this.groupChat
     if (!hooks || this.stopped) return Promise.resolve()
     const sync=Promise.resolve().then(async()=>{
@@ -1002,7 +1024,7 @@ export class BotRuntimeService {
           // their title, summary, question or result into the original group.
           // Only a task already disclosed there may receive a state-only update.
           if(!publicContent&&!previous)continue
-          const sent=this.store.sentReplies(task.botId).filter(reply=>reply.groupId===roomId&&reply.taskId===task.id&&reply.conversationEpoch===source.conversationEpoch&&this.store.conversations.canUse(task.botId,reply.id,this.store.conversations.audience(task.botId,bot.ownerPhoneId,roomId)))
+          const sent=this.store.sentReplies(task.botId).filter(reply=>reply.groupId===roomId&&reply.taskId===task.id&&reply.taskRevision===task.revision&&reply.conversationEpoch===epoch&&this.store.conversations.canUse(task.botId,reply.id,this.store.conversations.audience(task.botId,bot.ownerPhoneId,roomId)))
           const question=task.question&&sent.findLast(reply=>reply.purpose==='question'&&reply.questionId===task.question!.id)
           const questionRef=question&&this.store.messagingSourceRef(task.botId,question.id)
           const result=sent.findLast(reply=>reply.purpose==='result')
@@ -1026,7 +1048,7 @@ export class BotRuntimeService {
           const conciseSummary = summarizeForGroupBlackboard(rawPublicSummary, state, conciseTitle, 120)
           const draft:import('../../shared/group-blackboard').GroupActivityDraft=previous
             ?{taskId:task.id,state,title:previous.title.slice(0,80),summary:statusSummary??summarizeForGroupBlackboard(previous.summary, state, previous.title, 120),sourceMessageRef:previous.sourceMessageRef,updatedAt:task.updatedAt}
-            :{taskId:task.id,state,title:conciseTitle,summary:conciseSummary,sourceMessageRef:source.sourceMessageRef,updatedAt:task.updatedAt,...(question&&questionRef?{question:question.text.slice(0,200),questionId:question.questionId,questionMessageRef:questionRef}:{}),...(resultRef?{resultMessageRef:resultRef}:{})}
+            :{taskId:task.id,state,title:conciseTitle,summary:conciseSummary,sourceMessageRef:source.sourceMessageRef,updatedAt:task.updatedAt,...(question&&questionRef?{question:question.text.slice(0,200),questionId:question.questionId,questionMessageRef:questionRef}:{}),...(resultRef?{resultMessageRef:resultRef}:{}),...(state==='completed'?{resultDelivery:this.resultDelivery(task,roomId),taskRevision:task.revision}:{})}
           const key=JSON.stringify([task.botId,roomId,epoch,task.id])
           // Exclude updatedAt from dedup fingerprint so timestamp-only touches never flood group history.
           const { updatedAt: _ignoredUpdatedAt, ...stableDraft } = draft
@@ -1036,7 +1058,10 @@ export class BotRuntimeService {
           if(this.groupChat===hooks)this.groupActivityVersions.set(key,version)
         } catch { /* The host outbox retries; public chat must not fail with blackboard I/O. */ }
       }
-    }).finally(()=>{if(this.groupActivitySync===sync)this.groupActivitySync=undefined})
+    }).finally(async()=>{
+      if(this.groupActivitySync===sync)this.groupActivitySync=undefined
+      if(this.groupActivityDirty) { this.groupActivityDirty=false; await this.syncGroupActivities() }
+    })
     this.groupActivitySync=sync;return sync
   }
   private readGroupBlackboard(botId:string,roomId:string):unknown {
@@ -3113,6 +3138,43 @@ export class BotRuntimeService {
     if (conversationId && !this.taskVisible(task,conversationId)) throw new Error('任务不存在或无权访问')
     if (this.store.hasControl(bot.botId, p.requestId)) return this.view(bot.botId, actor, conversationId)
     if (task.revision !== p.expectedRevision) throw new Error('工单版本已变化，请刷新后重试')
+    if (p.action === 'retry_result') {
+      const target = conversationId ?? task.groupId
+      if (task.state !== 'completed' || this.store.taskDisclosureGroup(task) !== target) throw new Error('当前任务尚未完成或结果不属于此会话')
+      if (!this.taskExecutionCurrent(task)) throw new Error('原任务来源或参与权限已失效')
+      const replies = this.resultReplies(task, target)
+      if (!replies.length) {
+        const source = this.store.pendingReplies(botId).find(r => r.author === 'worker' && r.purpose === 'result' && r.taskId === task.id && r.taskRevision === task.revision && r.groupId === target && r.routingError)
+        if (source) {
+          const audience = this.store.conversations.audience(botId, actor, target)
+          if (!this.store.conversations.canUse(botId, source.id, audience)) throw new Error('结果引用的来源已失效或无权读取')
+          this.store.control(botId, p.requestId, () => { this.store.retryWorkerReplies(botId, task.id); return { accepted: true } })
+          await this.flush(botId)
+          void this.syncGroupActivities()
+          return this.view(botId, actor, conversationId)
+        }
+      }
+      if (task.review && task.review.state !== 'approved') throw new Error('结果尚未通过审核')
+      if (!replies.length) throw new Error('结果尚未整理，暂不能重试')
+      let failure: string | undefined
+      this.store.transaction(() => {
+        for (const reply of replies) {
+          if (reply.state === 'sent') continue
+          if (reply.messagingTurnRequired) { failure = '该结果需要原授权会话确认'; break }
+          // Recompute from the exact original versioned provenance, never from
+          // the newest versions and never by dropping restricted dependencies.
+          if (reply.sourceRefs?.length) this.store.conversations.derive(botId, reply.id, reply.sourceRefs, true)
+          this.store.retryResultReply(reply.id)
+          const reason = this.replyStaleReason(this.store.replyRecord(reply.id)!)
+          if (reason) { this.store.cancelReply(reply.id, reason, undefined, true); failure = reason }
+        }
+        if (!failure) this.store.control(botId, p.requestId, () => ({ accepted: true }))
+      })
+      void this.syncGroupActivities()
+      if (failure) throw new Error(failure)
+      await this.flush(botId)
+      return this.view(botId, actor, conversationId)
+    }
     if (p.action === 'stop') {
       const approval = this.directoryApprovals.get(bot.botId)
       if (approval?.taskId === task.id) approval.cancelled = true
@@ -3407,7 +3469,7 @@ export class BotRuntimeService {
     if (!this.store.proactive.currentReply(bot, reply, this.opts.automationNow?.())) return '主动联系计划已失效或不在可发送时段'
     if (reply.policyRevision !== bot.policyRevision) return `权限版本已变化(回复 ${reply.policyRevision} / 当前 ${bot.policyRevision})`
     if(reply.groupSummary&&!this.groupSummaryCurrent(reply))return '群汇总目标、公开结果或主人授权已改变'
-    try { const c = this.conversationScope(bot,reply.groupId); if(reply.conversationEpoch!==undefined && reply.conversationEpoch!==c.epoch) return '会话纪元已变化'; if(reply.sourceRefs?.length && !this.store.conversations.canUse(reply.botId,reply.id,this.store.conversations.audience(reply.botId,bot.ownerPhoneId,reply.groupId))) return '回复引用的来源已失效或无权读取'; if (reply.inputId) { const m=this.store.inbox(reply.inputId); if(m?.revokedAt || m?.groupId===c.id && m.conversationEpoch!==undefined && m.conversationEpoch!==c.epoch) return '原消息已撤回或会话纪元已变化' } } catch { return '会话范围无法确认' }
+    try { const c = this.conversationScope(bot,reply.groupId); if(reply.conversationEpoch!==undefined && reply.conversationEpoch!==c.epoch) return '会话纪元已变化'; if(reply.sourceRefs?.length && !this.store.conversations.canUse(reply.botId,reply.id,this.store.conversations.audience(reply.botId,bot.ownerPhoneId,reply.groupId))) return '回复引用的来源已失效或无权读取'; if (reply.inputId) { const m=this.store.inbox(reply.inputId); if(m?.revokedAt || m?.groupId===c.id && !this.messageInWindow(c,m)) return '原消息已撤回或不在参与窗口' } } catch { return '会话范围无法确认' }
     if (reply.taskId && (!this.store.task(reply.taskId) || !this.taskVisible(this.store.task(reply.taskId)!,reply.groupId))) return '关联工单不存在或对该会话不可见'
     const automationId = reply.automationOccurrenceId ?? (reply.taskId ? this.store.task(reply.taskId)?.automationOccurrenceId : undefined)
     if (automationId) {
@@ -3450,7 +3512,8 @@ export class BotRuntimeService {
       if (stale === undefined) return true
       if (reply.proactiveRunId) this.store.proactive.discard(this.opts.getBot(botId), reply, this.opts.automationNow?.())
       console.warn(`[ce:bot-runtime] ${botId} 丢弃待发回复 ${reply.id}: ${stale}`)
-      this.store.cancelReply(reply.id, stale)
+      this.store.cancelReply(reply.id, stale, undefined, true)
+      void this.syncGroupActivities()
       return false
     })
     const hasNewInput = this.store.pendingInbox(botId).length > 0
@@ -3525,8 +3588,12 @@ export class BotRuntimeService {
         void this.syncGroupActivities()
         this.store.proactive.sent(this.opts.getBot(botId), reply, this.opts.automationNow?.())
       }
-    } catch {
-      if (attempted) this.store.proactive.uncertain(attempted, this.opts.automationNow?.())
+    } catch (error) {
+      if (attempted) {
+        this.store.markReplyDeliveryError(attempted.id, error instanceof Error ? error.message : 'send_failed')
+        this.store.proactive.uncertain(attempted, this.opts.automationNow?.())
+        void this.syncGroupActivities()
+      }
       // 普通输出保留原 ID 重试；主动输出结果未知时单独隔离。
     }
   }
