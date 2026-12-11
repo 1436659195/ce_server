@@ -1735,7 +1735,7 @@ export class BotRuntimeService {
             readBudget -= size; return result
           }
           const boundedExperience = (result: unknown): unknown => {
-            if (groupId === baseBot.groupId) captureSources(result)
+            if (groupId === baseBot.groupId && ((result as { currentState?: string }).currentState ?? 'active') === 'active') captureSources({ ...(result as object), source: undefined })
             const size = JSON.stringify(result).length
             if (size > Math.min(16000, experienceBudget)) throw new Error('经验查询结果超出本轮内容预算，请分页读取或缩小查询范围')
             session!.contextChars += size; experienceBudget -= size; return result
@@ -1858,7 +1858,7 @@ export class BotRuntimeService {
                 if (!parsed.success) throw new Error('经验状态参数无效')
                 if (!disclosedExperiences.has(`${parsed.data.id}:${parsed.data.expectedVersion}`)) throw new Error('请先读取经验当前版本')
                 const receipt = this.store.experienceLibrary.changeState(botId, { ...parsed.data, requestId: `${turnSourceId}:${parsed.data.requestId}` }, { inboxId: message.id })
-                disclosedExperiences.add(`${receipt.id}:${receipt.version}`); return receipt
+                this.store.experience(receipt.id)?.state === 'active' ? session!.sources!.set(receipt.id, receipt.version) : session!.sources!.delete(receipt.id); disclosedExperiences.add(`${receipt.id}:${receipt.version}`); return receipt
               }
               const parsed = EXPERIENCE_ROUTER_SAVE_SCHEMA.safeParse(call.arguments)
               if (!parsed.success) throw new Error('经验保存参数无效')
@@ -1873,7 +1873,7 @@ export class BotRuntimeService {
                 source = { ...source, taskId: task.id, replyId: result.id }
               }
               const receipt = this.store.experienceLibrary.save(botId, { ...command, requestId: `${turnSourceId}:${command.requestId}` }, source)
-              disclosedExperiences.add(`${receipt.id}:${receipt.version}`); return receipt
+              this.store.experience(receipt.id)?.state === 'active' ? session!.sources!.set(receipt.id, receipt.version) : session!.sources!.delete(receipt.id); disclosedExperiences.add(`${receipt.id}:${receipt.version}`); return receipt
             }
             if (call.tool === 'experience_search' || call.tool === 'experience_read') {
               if (++experienceReads > 8) throw new Error('本轮经验读取预算已用尽')
