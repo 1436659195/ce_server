@@ -3,6 +3,36 @@ import { Database } from 'bun:sqlite'
 import { ConversationStore } from '../src/cli/bot-runtime/conversations'
 import policies from './fixtures/source-dag-20261201.json'
 
+test('mixed same-room epochs derive the same disclosure decision as every original source',()=>{
+ const db=new Database(':memory:'),book=new ConversationStore(db,()=>false)
+ book.save({id:'g',botId:'b',ownerPhoneId:'owner',kind:'group',name:'g',epoch:5,revision:1,active:true,fromSeq:0,roles:[]})
+ for(const [id,audiences] of [['old',['owner','g@4']],['new',['owner','g@5']],['dm',['owner']],['other',['owner','other@5']]] as const)
+  book.source({id,botId:'b',version:1,valid:true,audiences:[...audiences],dependencies:[]})
+ for(const ids of [['old','new'],['new','old']]){
+  const p=book.derive('b','reply_mixed',ids.map(id=>({id,version:1})))
+  expect(p.dependencies).toHaveLength(2)
+  expect(book.canUse('b',p.id,'g@5')).toBe(true)
+  expect(book.canUse('b',p.id,'g@4')).toBe(false)
+  for(const restricted of ['dm','other']){
+   book.derive('b','restricted',[...p.dependencies,{id:restricted,version:1}])
+   expect(book.canUse('b','restricted','g@5')).toBe(false)
+  }
+ }
+ book.source({...book.policy('b','old')!,valid:false,version:2})
+ expect(book.canUse('b','reply_mixed','g@5')).toBe(false)
+ db.close()
+})
+
+test('source disclosure checks the same participation window as reading a message',()=>{
+ const db=new Database(':memory:'),book=new ConversationStore(db,()=>false)
+ book.save({id:'g',botId:'b',ownerPhoneId:'owner',kind:'group',name:'g',epoch:4,revision:1,active:true,fromSeq:10,roles:[]})
+ book.message({id:'old',botId:'b',conversationId:'g',epoch:4,seq:12,senderId:'owner',author:'human',text:'old',createdAt:1,activity:'human'})
+ book.save({...book.get('b','g')!,epoch:5,revision:2,fromSeq:30,windows:[{epoch:5,fromSeq:30}]})
+ expect(book.canUse('b','old','g@5')).toBe(false)
+ expect(()=>book.read('b','owner','old')).toThrow()
+ db.close()
+})
+
 test('actual failure source DAG validates with bounded SQLite reads without changing the answer',()=>{
  const db=new Database(':memory:');const store=new ConversationStore(db,()=>false)
  for(const p of policies){if(p.conversationId)store.save({id:p.conversationId,botId:p.botId,ownerPhoneId:'owner',kind:'dm',name:'fixture',epoch:p.epoch!,revision:1,active:true,fromSeq:0,roles:[]});store.source(p as any)}

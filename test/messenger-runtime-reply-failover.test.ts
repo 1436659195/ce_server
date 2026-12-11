@@ -53,6 +53,30 @@ test('Runtime reply refreshes signed membership and sends through a secondary Re
   expect(await f.control.store.query('SELECT event_id FROM messaging_event_receipts WHERE room_id=?',[f.roomId])).toHaveLength(1)
  }finally{await f.close()}
 },5000)
+
+test('result retry after a lost acknowledgement reuses the signed event and durable message reference',async()=>{
+ const f=await fixture()
+ try{
+  const bot=f.chat.runtimeBot(f.botId)
+  const input=f.store.receive({botId:f.botId,groupId:f.roomId,seq:8,senderId:'owner',memberId:'human',text:'交付结果',createdAt:Date.now()})
+  const task=f.store.acceptWork({inputId:input.id,newCase:{title:'测试',object:'本机回归',goal:'结果投递'},goal:'交付结果',acceptance:[],mandate:{ownerPhoneId:'owner',policyRevision:1,directory:bot.directory,allowedOps:['read'],exclusions:[],mode:'execute'},replies:[]})
+  f.store.updateTask(task.id,{state:'completed'})
+  const source=f.store.reply({botId:f.botId,groupId:f.roomId,author:'worker',purpose:'result',taskId:task.id,taskRevision:1,inputId:input.id,key:'signed-result',text:'结果已完成。',policyRevision:1})
+  f.store.presentWorkerReply(f.botId,source.id,['结果已完成。'],'审核通过')
+  let loseAck=true
+  ;(f.runtime as any).opts.sendReply=async(reply:any)=>{await f.chat.sendRuntimeReply(reply);if(loseAck){loseAck=false;throw Error('lost acknowledgement')}}
+  await f.runtime.flush(f.botId)
+  const reply=f.store.replies(f.botId).find(r=>r.sourceReplyId===source.id)!,ref=f.store.messagingSourceRef(f.botId,reply.id)
+  expect(ref).toStartWith('evt_');expect(f.store.replyRecord(reply.id)?.state).toBe('pending')
+  const request={action:'retry_result' as const,taskId:task.id,expectedRevision:1,requestId:'signed-result-retry'}
+  await f.runtime.control(f.botId,'owner',request,undefined,f.roomId)
+  expect(f.store.replyRecord(reply.id)?.state).toBe('sent')
+  expect(f.store.messagingSourceRef(f.botId,reply.id)).toBe(ref)
+  expect(await f.control.store.query('SELECT event_id FROM messaging_event_receipts WHERE room_id=?',[f.roomId])).toHaveLength(1)
+  await f.runtime.control(f.botId,'owner',{...request,requestId:'signed-again'},undefined,f.roomId)
+  expect(await f.control.store.query('SELECT event_id FROM messaging_event_receipts WHERE room_id=?',[f.roomId])).toHaveLength(1)
+ }finally{await f.close()}
+},5000)
 test('Runtime numeric message alias revokes the exact signed event through a secondary Relay',async()=>{
  const f=await fixture()
  try{

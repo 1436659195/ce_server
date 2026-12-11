@@ -10,6 +10,76 @@ import type { RuntimeBot, RuntimeReply } from '../src/cli/bot-runtime/types'
 import type { ChatHistoryPage } from '../src/cli/bot-runtime/history'
 
 const cleanups: Array<() => Promise<void>> = []
+
+test('a retry never revives a result explicitly withdrawn by the Router',async()=>{
+ let offline=true;const f=fixture(async()=>{if(offline)throw Error('offline')})
+ const {task,input}=f.task();f.store.cancelReplies('bot')
+ const stale=f.enqueue('旧结果。',{author:'worker',purpose:'result',taskId:task.id,inputId:input.id})
+ f.store.cancelReply(stale.id,'取消过时或重复的未发送气泡')
+ const current=f.enqueue('当前结果。',{author:'router',purpose:'result',taskId:task.id,taskRevision:1,inputId:input.id})
+ await f.runtime.flush('bot');offline=false
+ await f.runtime.control('bot','owner',{action:'retry_result',taskId:task.id,expectedRevision:1,requestId:'current-only'},undefined,'dm')
+ expect(f.sent.map(r=>r.id)).toEqual([current.id])
+ expect(f.store.replyRecord(stale.id)?.state).toBe('cancelled')
+})
+
+test('a failed Router presentation is shown as blocked instead of silently pending forever',()=>{
+ const f=fixture();const {task,input}=f.task();f.store.cancelReplies('bot')
+ f.store.updateTask(task.id,{state:'completed',review:{state:'pending',rounds:0}})
+ const worker=f.store.reply({botId:'bot',groupId:'dm',author:'worker',purpose:'result',text:'完整结果。',taskId:task.id,inputId:input.id,taskRevision:1,policyRevision:1,key:'failed-presentation'})
+ f.store.deferWorkerReply(worker.id,'model unavailable')
+ expect((f.runtime as any).resultDelivery(f.store.task(task.id),'dm')).toMatchObject({state:'blocked',reason:'结果整理受阻，等待前台重试',retryable:true})
+})
+
+test('a historical inbox dependency cannot disclose a message outside the current participation windows',async()=>{
+ const f=fixture();const {task}=f.task();f.store.cancelReplies('bot')
+ const book=f.store.conversations
+ book.save({id:'g',botId:'bot',ownerPhoneId:'owner',kind:'group',name:'群',epoch:4,revision:1,active:true,fromSeq:1,roles:[]})
+ const original=f.store.receive({botId:'bot',groupId:'g',seq:10,conversationEpoch:4,senderId:'owner',memberId:'human',text:'旧资料',createdAt:1})
+ book.source({id:original.id,botId:'bot',version:1,valid:true,audiences:['owner','g@4'],dependencies:[]})
+ book.save({...book.get('bot','g')!,epoch:5,revision:2,fromSeq:30,windows:[{epoch:5,fromSeq:30}]})
+ f.store.markInput(original.id,'routed')
+ const result=f.enqueue('历史摘要。',{author:'worker',purpose:'result',taskId:task.id,sourceRefs:[{id:original.id,version:1}]})
+ await f.runtime.flush('bot')
+ expect(f.sent).toHaveLength(0)
+ expect(f.store.replyRecord(result.id)?.state).toBe('cancelled')
+})
+
+test('execution completion is separate from durable result acceptance and concurrent retry reuses the reply', async()=>{
+ let offline=true
+ const ids:string[]=[]
+ const f=fixture(async r=>{ids.push(r.id);if(offline)throw Error('network unavailable')})
+ const {task,input}=f.task();f.store.cancelReplies('bot')
+ const result=f.enqueue('结果已整理。',{author:'worker',purpose:'result',taskId:task.id,inputId:input.id})
+ const provenanceVersion=f.store.conversations.policy('bot',result.id)!.version
+ expect((f.runtime as any).resultDelivery(f.store.task(task.id),'dm').state).toBe('pending')
+ await f.runtime.flush('bot')
+ expect(f.store.task(task.id)?.state).toBe('completed')
+ expect((f.runtime as any).resultDelivery(f.store.task(task.id),'dm')).toMatchObject({state:'blocked',reason:'发送未确认，请重试',retryable:true})
+ offline=false
+ const request={action:'retry_result' as const,taskId:task.id,expectedRevision:1,requestId:'retry-result'}
+ await Promise.all([f.runtime.control('bot','owner',request,undefined,'dm'),f.runtime.control('bot','owner',request,undefined,'dm')])
+ expect(ids).toEqual([result.id,result.id])
+ expect(f.store.conversations.policy('bot',result.id)?.version).toBe(provenanceVersion)
+ expect((f.runtime as any).resultDelivery(f.store.task(task.id),'dm').state).toBe('accepted')
+ await f.runtime.control('bot','owner',{...request,requestId:'again'},undefined,'dm')
+ expect(ids).toHaveLength(2)
+})
+
+test('retry rechecks revoked provenance and never sends superseded results or accepts a different owner',async()=>{
+ const f=fixture();const {task,input}=f.task();f.store.cancelReplies('bot')
+ const result=f.enqueue('报告已整理。',{author:'worker',purpose:'result',taskId:task.id,inputId:input.id})
+ const p=f.store.conversations.policy('bot',input.id)!
+ f.store.conversations.source({...p,valid:false,version:p.version+1})
+ await f.runtime.flush('bot')
+ const request={action:'retry_result' as const,taskId:task.id,expectedRevision:1,requestId:'blocked-result'}
+ await expect(f.runtime.control('bot','owner',request,undefined,'dm')).rejects.toThrow(/来源/)
+ await expect(f.runtime.control('bot','stranger',request,undefined,'dm')).rejects.toThrow(/owner/)
+ expect(f.sent).toHaveLength(0)
+ expect(f.store.replyRecord(result.id)?.state).toBe('cancelled')
+ f.store.updateTask(task.id,{revision:2})
+ await expect(f.runtime.control('bot','owner',request,undefined,'dm')).rejects.toThrow(/版本/)
+})
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })
 function gate() { let release!: () => void; const promise = new Promise<void>(r => { release = r }); return { promise, release } }
 async function until(check: () => boolean) { for (let i = 0; i < 100 && !check(); i++) await Bun.sleep(5); expect(check()).toBe(true) }

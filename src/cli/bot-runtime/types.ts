@@ -265,7 +265,14 @@ export interface RuntimeUsageSummary {
   }
 }
 export type RuntimeTaskState = 'queued' | 'running' | 'waiting_user' | 'completed' | 'stopping' | 'stopped' | 'recovering' | 'failed'
+export interface ResultDelivery {
+  state: 'pending' | 'accepted' | 'blocked'
+  reason?: string
+  retryable: boolean
+}
 export interface RuntimeTask {
+  /** Computed from durable result replies, independent of execution state. */
+  resultDelivery?: ResultDelivery
   /** The immutable real human message which explicitly addressed this Bot for the original work. */
   /** Host-issued group assignment, never supplied by the model. */
   groupWork?: import('../../shared/group-collaboration').GroupWorkBinding
@@ -364,6 +371,8 @@ export interface RuntimeReply {
   attemptedAt?: number; sentAt?: number; sentOrder?: number
   /** A Runtime-only tool send needs a live authorized turn before entering the IM outbox. */
   messagingTurnRequired?: true
+  deliveryBlocked?: true
+  deliveryError?: string
   cancelReason?: string; supersededBy?: string
   /** 一次模型回复的气泡分组，发送间隔从上一泡实际送达起算。 */
   replyGroupId?: string; bubbleIndex?: number

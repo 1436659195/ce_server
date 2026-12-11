@@ -4,6 +4,15 @@ import { GroupBlackboardStore } from '../src/cli/bot-runtime/group-blackboard-st
 import { GroupBlackboardService } from '../src/cli/bot-runtime/group-blackboard-service'
 import type { GroupCollaborationDelivery, GroupRoomContext } from '../src/shared/group-collaboration'
 import type { GroupActivityEvent, GroupAnnouncementEvent } from '../src/shared/group-blackboard'
+import { isGroupActivity } from '../src/shared/group-blackboard'
+
+test('result delivery status is independent, bounded and rejects false read receipts',()=>{
+ const event=activity()
+ expect(isGroupActivity({...event,entry:{...event.entry,resultDelivery:{state:'blocked',reason:'来源无权读取',retryable:true},taskRevision:1}})).toBe(true)
+ for(const resultDelivery of [{state:'read',retryable:false},{state:'blocked',retryable:'yes'},{state:'blocked',retryable:true,reason:'x'.repeat(1001)}])
+  expect(isGroupActivity({...event,entry:{...event.entry,resultDelivery}})).toBe(false)
+ expect(isGroupActivity({...event,entry:{...event.entry,taskRevision:0}})).toBe(false)
+})
 
 const owner = { memberId: 'human', ownerId: 'owner', human: true }
 const actor = { memberId: 'bot-seat', ownerId: 'owner', human: false, botId: 'bot' }

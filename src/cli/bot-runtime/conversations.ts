@@ -107,10 +107,24 @@ export function seqInConversationWindows(c: RuntimeConversation, epoch: number |
     }
     return seq >= c.fromSeq && (c.toSeq === undefined || seq <= c.toSeq);
 }
+const audienceMatches = (audiences: string[], target: string): boolean => {
+    if (audiences.includes(target)) return true;
+    const sep = target.lastIndexOf('@');
+    if (sep <= 0) return false;
+    const targetRoom = target.slice(0, sep), targetEpoch = Number(target.slice(sep + 1));
+    if (!Number.isSafeInteger(targetEpoch)) return false;
+    return audiences.some(entry => {
+        const idx = entry.lastIndexOf('@');
+        if (idx <= 0 || entry.slice(0, idx) !== targetRoom) return false;
+        const entryEpoch = Number(entry.slice(idx + 1));
+        return Number.isSafeInteger(entryEpoch) && entryEpoch <= targetEpoch;
+    });
+};
+
 /** Conversation navigation and source policies share the existing SQLite transaction boundary. */
 export class ConversationStore {
     private readonly secret: string;
-    constructor(private readonly db: Database, private readonly purged: (botId: string) => boolean) {
+    constructor(private readonly db: Database, private readonly purged: (botId: string) => boolean, private readonly sourceCurrent?: (botId: string, id: string) => boolean | undefined) {
         for (const table of ['bot_conversations', 'conversation_messages', 'source_policies']) {
             db.exec(`CREATE TABLE IF NOT EXISTS ${table}(id TEXT NOT NULL, bot_id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)), PRIMARY KEY(bot_id,id))`);
         }
@@ -402,12 +416,15 @@ export class ConversationStore {
         }
         return [...flat.values()];
     }
-    derive(botId: string, id: string, dependencies: SourcePolicy['dependencies']): SourcePolicy {
+    derive(botId: string, id: string, dependencies: SourcePolicy['dependencies'], reuseUnchangedVersion = false): SourcePolicy {
         const flat = this.flatten(botId, dependencies);
         const sources = flat.map(d => this.policy(d.botId ?? botId, d.id));
         const valid = sources.length > 0 && sources.every((p, i) => p?.valid && p.version === flat[i]!.version);
-        const audiences = valid ? sources[0]!.audiences.filter(a => sources.every(p => p!.audiences.includes(a))) : [];
-        const value = { id, botId, version: (this.policy(botId, id)?.version ?? 0) + 1, dependencies: flat, audiences, valid };
+        const candidates = [...new Set(sources.flatMap(p => p?.audiences ?? []))];
+        const audiences = valid ? candidates.filter(a => sources.every(p => audienceMatches(p!.audiences, a))) : [];
+        const previous = this.policy(botId, id);
+        const unchanged = reuseUnchangedVersion && previous && previous.valid === valid && JSON.stringify(previous.dependencies) === JSON.stringify(flat) && JSON.stringify(previous.audiences) === JSON.stringify(audiences);
+        const value = { id, botId, version: unchanged ? previous.version : (previous?.version ?? 0) + 1, dependencies: flat, audiences, valid };
         this.source(value);
         return value;
     }
@@ -436,25 +453,14 @@ export class ConversationStore {
             // 表现为一个聊了很久的数字人突然永久不回消息。
             if (++checks > 16384) { console.warn(`[ce:bot-runtime] ${botId} 来源图超出校验上限(${source}),按无效处理`); return false; }
             const p = policy(bot, source);
-            const audienceMatches = (audiences: string[], target: string): boolean => {
-                if (audiences.includes(target)) return true;
-                const sep = target.lastIndexOf('@');
-                if (sep <= 0) return false;
-                const targetRoom = target.slice(0, sep), targetEpoch = Number(target.slice(sep + 1));
-                if (!Number.isSafeInteger(targetEpoch)) return false;
-                return audiences.some(entry => {
-                    const idx = entry.lastIndexOf('@');
-                    if (idx <= 0 || entry.slice(0, idx) !== targetRoom) return false;
-                    const entryEpoch = Number(entry.slice(idx + 1));
-                    return Number.isSafeInteger(entryEpoch) && entryEpoch <= targetEpoch;
-                });
-            };
-            if (!p?.valid || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !audienceMatches(p.audiences, audience)) return false;
+            if (!p?.valid || this.sourceCurrent?.(bot, source) === false || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !audienceMatches(p.audiences, audience)) return false;
             if (p.conversationId) {
                 const key = JSON.stringify([bot, p.conversationId]);
                 if (!conversations.has(key)) conversations.set(key, this.get(bot, p.conversationId));
                 const c = conversations.get(key);
                 if (!c?.active || p.epoch !== undefined && p.epoch > c.epoch) return false;
+                const message = this.messageRecord(bot, source);
+                if (message && (message.revoked || !seqInConversationWindows(c, message.epoch, message.seq))) return false;
             }
             const key = `${bot}:${source}`;
             path.add(key);
