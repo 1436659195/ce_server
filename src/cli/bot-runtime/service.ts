@@ -35,6 +35,7 @@ import type { collectHostMetric } from './automation/collectors'
 import { FULL_ACCESS_OPERATIONS, workerExecutionPolicy, type WorkerAccessMode } from './worker-policy'
 import type { BlobService } from '../messaging/blob-service'
 import { MESSAGING_TOOLS, MESSAGING_INSTRUCTIONS, MESSAGING_READ_TOOLS, isMessagingTool, assertMessagingArguments, messagingSourceIds } from './messaging-tools'
+import { DIRECTED_MESSAGE_INSTRUCTIONS, DIRECTED_MESSAGE_TOOL, directedMessagePolicy } from './directed-message'
 import type { RuntimeArtifact, RuntimeArtifactSummaryInput, RuntimeAttachment, RuntimeAutomationControl, RuntimeAutomationItem, RuntimeBot, RuntimeGroupGovernanceControl, RuntimeInbox, RuntimeMemoryControl, RuntimeOperation, RuntimeReply, RuntimeRun, RuntimeSettings, RuntimeSettingsPatch, RuntimeTask, RuntimeTaskInput, RuntimeUploadRequest, RuntimeView } from './types'
 import { type GroupCollaborationService } from './group-collaboration-service'
 import { type GroupRuntimeHost } from './group-collaboration-runtime'
@@ -120,6 +121,7 @@ interface Options {
 }
 interface RouterSession {
   client: RuntimeClient; groupId: string; fingerprint: string; threadId?: string; turns: number; contextChars: number; lastUsedAt: number
+  children?: Set<RuntimeClient>; directedMessages?: Map<string, Promise<unknown>>
   active?: { handler: RuntimeClientOptions['onToolCall']; turn?: Promise<CodexActiveTurn>; groupId: string; proactive?: boolean; inputIds: string[]; workerReplyId?: string; automationOccurrenceId?: string; superseded: boolean; committed: boolean }
   memoryRevision?: string; disclosedMemories?: Map<string, number>
   sources?:Map<string,number>
@@ -749,8 +751,72 @@ export class BotRuntimeService {
       return [...new Map([...(worker.run.sourceRefs ?? []), ...this.store.taskSourceIds(task).filter(sourceId => id === worker.bot.groupId || this.store.inbox(sourceId)?.groupId === id).flatMap(sourceId => { const p = this.store.conversations.policy(task.botId, sourceId); return p ? [{ id: sourceId, version: p.version }] : []; })].map(ref => [ref.id, ref])).values()];
   }
   /** Model sends enter the ordinary Runtime outbox; the host still owns the actual IM permit. */
-  private async messagingSend(args: Record<string, unknown>, context: { bot: RuntimeBot; outputRoomId: string; author: 'router' | 'worker'; sourceRefs: () => NonNullable<RuntimeReply['sourceRefs']>; assertCurrent: () => void; input?: RuntimeInbox; task?: RuntimeTask; workerReply?: RuntimeReply; runId?: string; automationOccurrenceId?: string }): Promise<unknown> {
+  private async directedMessageSend(args: Record<string, unknown>, bot: RuntimeBot, inputs: RuntimeInbox[], assertCurrent: () => void, session: RouterSession): Promise<unknown> {
+    if (!inputs.some(input=>input.groupId===bot.groupId&&input.senderId===bot.ownerPhoneId&&input.author!=='bot')) throw new Error('限定指令发言需要本轮主人私聊输入')
+    const instructionId = boundedText(args.instructionId, '主人指令', 200), targetId = boundedText(args.conversationId, '目标会话', 200), opKey = boundedText(args.opKey, '幂等编号', 100)
+    if (args.sharingFragmentId !== undefined || args.artifactIds !== undefined && (!Array.isArray(args.artifactIds) || args.artifactIds.length)) throw new Error('指令发言不能附带参考资料或附件，请使用分享机制')
+    const target = this.conversationScope(bot, targetId), key = `msg:router:${createHash('sha256').update(JSON.stringify([targetId,opKey])).digest('hex')}`
+    if (target.kind !== 'group') throw new Error('主人私聊指令仅可向已加入群发言')
+    const existing = this.store.replies(bot.botId).find(reply => reply.key === key)
+    if (existing && (existing.directedMessage?.instructionId !== instructionId || existing.directedMessage.requestText !== args.text)) throw new Error('event_conflict: 同一opKey的指令和请求必须一致')
+    const input = this.store.inbox(instructionId), policy = this.store.conversations.policy(bot.botId, instructionId)
+    if (!input || input.botId !== bot.botId || input.groupId !== bot.groupId || input.senderId !== bot.ownerPhoneId || input.author === 'bot' || input.revokedAt || !policy || !this.store.conversations.canUse(bot.botId,instructionId,'owner') || !existing && !inputs.some(item => item.id === instructionId)) throw new Error('需要本轮真实主人的直接私聊指令，参考资料不能授权发言')
+    const members = this.store.conversations.policy(bot.botId,`group-members:${targetId}`)
+    if (!members || !this.store.conversations.canUse(bot.botId,members.id,`${targetId}@${target.epoch}`)) throw new Error('目标群成员来源不可用')
+    const refs = [{id:instructionId,version:policy.version},{id:members.id,version:members.version}]
+    let text = existing?.text
+    const current = () => {
+      assertCurrent()
+      const source = this.store.inbox(instructionId), room = this.conversationScope(this.opts.getBot(bot.botId), targetId)
+      if (source?.revokedAt || source?.text !== input.text || this.store.conversations.policy(bot.botId,instructionId)?.version !== policy.version || this.store.conversations.policy(bot.botId,members.id)?.version !== members.version || !this.store.conversations.canUse(bot.botId,instructionId,'owner') || room.epoch !== target.epoch || JSON.stringify([...(room.recipientIds??[])].sort()) !== JSON.stringify([...(target.recipientIds??[])].sort())) throw new Error('主人指令、目标成员或权限已改变')
+    }
+    current()
+    if (!existing) {
+      let result: Record<string, unknown> | undefined, turn: Promise<CodexActiveTurn> | undefined, closed = false
+      const client = this.client('router',bot,async call => {
+        const active = await turn
+        current()
+        if (closed || !active || call.threadId !== active.threadId || call.turnId !== active.turnId || call.tool !== 'directed_message' || result || Object.keys(call.arguments).some(key => !['conversationId','text','clarification'].includes(key))) throw new Error('独立发言只能提交一次限定表达')
+        const value = call.arguments
+        if (value.clarification !== undefined) {
+          if (value.conversationId !== undefined || value.text !== undefined) throw new Error('必要澄清不能同时包含发送内容')
+          result = {clarification:boundedText(value.clarification,'必要澄清',1000)}
+        } else {
+          if (value.conversationId !== targetId) throw new Error('主人指令未明确指向所选群，请澄清必要目标')
+          result = {text:boundedText(value.text,'限定正文',4000)}
+        }
+        return {recorded:true}
+      })
+      session.children ??= new Set(); session.children.add(client)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        await Promise.race([(async () => {
+          await client.initialize()
+          current()
+          if (closed) throw new Error('独立发言已关闭')
+          const thread = await this.startOwnedThread(bot,client,{instructions:DIRECTED_MESSAGE_INSTRUCTIONS,tools:[DIRECTED_MESSAGE_TOOL],ephemeral:true})
+          current()
+          if (closed) throw new Error('独立发言已关闭')
+          const groups = this.store.conversations.activeGroupIds(bot.botId).map(id=>this.conversationScope(bot,id)).map(c => ({id:c.id,name:c.name,...(c.id===targetId?{members:c.members??[],ownerMemberId:c.members?.find(m=>m.human&&c.memberOwners?.[m.memberId]===bot.ownerPhoneId)?.memberId}:{})}))
+          turn = client.startTurn(thread,JSON.stringify({instruction:{id:input.id,text:input.text},groups}),input.id)
+          const completed = await (await turn).done
+          if (completed.status !== 'completed' || !result) throw new Error('独立发言未完成，消息未发送')
+        })(),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('独立发言超时，消息未发送')),this.opts.routerTurnTimeoutMs??90_000)})])
+      } finally { closed = true; clearTimeout(timer); try { await client.close() } finally { session.children.delete(client) } }
+      current()
+      if (result!.clarification) return {state:'needs_clarification',question:result!.clarification}
+      text = String(result!.text)
+    }
+    const source = directedMessagePolicy(bot,target,text!,refs)
+    if (existing && !existing.sourceRefs?.some(ref => ref.id === source.id && ref.version === source.version)) throw new Error('原指令发言的内容或授权已改变')
+    current()
+    if (!existing) this.store.conversations.source(source)
+    const receipt = await this.messagingSend({...args,text}, {bot,outputRoomId:bot.groupId,author:'router',sourceRefs:()=>[{id:source.id,version:source.version}],assertCurrent:current,input,directedMessage:{instructionId,requestText:boundedText(args.text,'请求正文',4000)}})
+    return {...receipt as Record<string, unknown>,text}
+  }
+  private async messagingSend(args: Record<string, unknown>, context: { bot: RuntimeBot; outputRoomId: string; author: 'router' | 'worker'; sourceRefs: () => NonNullable<RuntimeReply['sourceRefs']>; assertCurrent: () => void; input?: RuntimeInbox; task?: RuntimeTask; workerReply?: RuntimeReply; runId?: string; automationOccurrenceId?: string; directedMessage?: RuntimeReply['directedMessage'] }): Promise<unknown> {
     context.assertCurrent()
+    if (args.instructionId !== undefined && !context.directedMessage) throw new Error('只有主人私聊前台可执行限定指令发言')
     const { bot } = context, targetId = args.conversationId === undefined ? context.outputRoomId : boundedText(args.conversationId, '目标会话', 200)
     if (context.outputRoomId !== bot.groupId && targetId !== context.outputRoomId) throw new Error('目标会话未获当前群披露许可')
     const target = this.conversationScope(bot, targetId), audience = this.store.conversations.audience(bot.botId, bot.ownerPhoneId, targetId)
@@ -806,7 +872,7 @@ export class BotRuntimeService {
       return reply
     })) : undefined
     const reply = existing ?? presented ?? this.store.transaction(() => this.store.withReplySources(sourceRefs, () => this.store.reply({ botId: bot.botId, groupId: targetId, text, key, author: context.author, purpose: context.author === 'worker' ? 'answer' : 'chat', policyRevision: bot.policyRevision, sourceRefs,
-      ...(!sharingFragmentId && context.input ? { inputId: context.input.id } : {}), ...(task ? { taskId: task.id, taskRevision: task.revision } : {}), ...(context.runId ? { runId: context.runId } : {}),
+      ...(!sharingFragmentId && context.input ? { inputId: context.input.id } : {}), ...(context.directedMessage ? {directedMessage:context.directedMessage} : {}), ...(task ? { taskId: task.id, taskRevision: task.revision } : {}), ...(context.runId ? { runId: context.runId } : {}),
       ...(artifactIds.length ? { artifactIds: artifactIds as string[] } : {}), ...(sharingFragmentId ? { sharingFragmentId } : {}), ...(context.author === 'router' ? { messagingTurnRequired: true } : {}), ...(context.author === 'router' && context.workerReply && !sharingFragmentId ? { sourceReplyId: context.workerReply.id, artifactSummaries: context.workerReply.artifactSummaries } : {}), ...(context.automationOccurrenceId ? { automationOccurrenceId: context.automationOccurrenceId } : {}),
     })))
     if (context.author === 'worker') { void this.flush(bot.botId); return { state: 'queued_for_router', replyId: reply.id } }
@@ -1445,7 +1511,7 @@ export class BotRuntimeService {
     if (session) {
       clearTimeout(session.idleTimer); session.active = undefined
       const key = this.routerSessionKey(botId, session.groupId)
-      return session.closing ??= session.client.close().finally(() => {
+      return session.closing ??= Promise.all([session.client.close(),...[...(session.children??[])].map(client=>client.close())]).then(()=>undefined).finally(() => {
         if (this.routerClients.get(key) === session) this.routerClients.delete(key)
       })
     }
@@ -1759,6 +1825,14 @@ export class BotRuntimeService {
               }
               assertCurrent()
               if (toolsLocked) throw new Error('本轮只整理Worker结果，不提供独立通信操作')
+              if (call.tool === 'msg_send' && call.arguments.instructionId !== undefined) {
+                if (groupId !== baseBot.groupId) throw new Error('只有主人直接私聊轮可执行限定指令发言')
+                const args = {...call.arguments,conversationId:boundedText(call.arguments.conversationId,'目标会话',200),opKey:boundedText(call.arguments.opKey,'幂等编号',100),instructionId:boundedText(call.arguments.instructionId,'主人指令',200),text:boundedText(call.arguments.text,'请求正文',4000)}
+                const key = JSON.stringify([args.conversationId,args.opKey,args.instructionId,args.text,call.arguments.artifactIds??[],call.arguments.sharingFragmentId]), jobs = session!.directedMessages ??= new Map()
+                let job = jobs.get(key)
+                if (!job) { job = this.directedMessageSend(args,baseBot,messages,assertCurrent,session!).finally(()=>jobs.delete(key)); jobs.set(key,job) }
+                return job
+              }
               if (call.tool === 'msg_send') return this.messagingSend(call.arguments, { bot: baseBot, outputRoomId: groupId, author: 'router', sourceRefs: () => [...session!.sources!].map(([id, version]) => ({ id, version })), assertCurrent, input: message, workerReply: workerMessage, automationOccurrenceId: automationEvent?.occurrence.id })
               if (!this.opts.communicationTool) throw new Error('即时通信工具尚未连接宿主')
               if (MESSAGING_READ_TOOLS.has(call.tool) && ++messagingReads > 8) throw new Error('本轮即时通信读取预算已用尽')
@@ -3468,6 +3542,12 @@ export class BotRuntimeService {
     }
     if (!this.store.proactive.currentReply(bot, reply, this.opts.automationNow?.())) return '主动联系计划已失效或不在可发送时段'
     if (reply.policyRevision !== bot.policyRevision) return `权限版本已变化(回复 ${reply.policyRevision} / 当前 ${bot.policyRevision})`
+    if (reply.directedMessage) {
+      try {
+        const target = this.conversationScope(bot,reply.groupId), ref = reply.sourceRefs?.find(ref=>ref.id.startsWith('directive_')), source = ref && this.store.conversations.policy(bot.botId,ref.id)
+        if (!source?.invalidationRefs?.length || source.version !== ref!.version || directedMessagePolicy(bot,target,reply.text,source.invalidationRefs).id !== source.id || reply.artifactIds?.length) return '限定发言正文、目标或成员已改变'
+      } catch { return '限定发言目标不可用' }
+    }
     if(reply.groupSummary&&!this.groupSummaryCurrent(reply))return '群汇总目标、公开结果或主人授权已改变'
     try { const c = this.conversationScope(bot,reply.groupId); if(reply.conversationEpoch!==undefined && reply.conversationEpoch!==c.epoch) return '会话纪元已变化'; if(reply.sourceRefs?.length && !this.store.conversations.canUse(reply.botId,reply.id,this.store.conversations.audience(reply.botId,bot.ownerPhoneId,reply.groupId))) return '回复引用的来源已失效或无权读取'; if (reply.inputId) { const m=this.store.inbox(reply.inputId); if(m?.revokedAt || m?.groupId===c.id && !this.messageInWindow(c,m)) return '原消息已撤回或不在参与窗口' } } catch { return '会话范围无法确认' }
     if (reply.taskId && (!this.store.task(reply.taskId) || !this.taskVisible(this.store.task(reply.taskId)!,reply.groupId))) return '关联工单不存在或对该会话不可见'
@@ -3983,7 +4063,7 @@ export class BotRuntimeService {
     await this.automations.stop()
     for (const timer of [...this.routeTimers.values(), ...this.replyTimers.values()]) clearTimeout(timer)
     this.routeTimers.clear(); this.replyTimers.clear()
-    await Promise.allSettled([...this.initializationClients.values()].map(c => c.close()).concat([...this.routerClients.values()].map(session => session.closing ??= session.client.close())))
+    await Promise.allSettled([...this.initializationClients.values()].map(c => c.close()).concat([...new Set([...this.routerClients.keys()].map(key=>key.split('\0')[0]!))].map(botId=>this.closeRouter(botId))))
     await Promise.allSettled([...this.routerBusy.values()])
     await Promise.allSettled([...this.active.values()].map(w => this.stopTask(w.bot.botId, w.run.taskId)))
     await Promise.allSettled([...this.workerJobs.values()])
