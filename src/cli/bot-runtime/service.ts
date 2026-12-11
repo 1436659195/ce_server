@@ -126,7 +126,8 @@ interface RouterSession {
   idleTimer?: ReturnType<typeof setTimeout>; closing?: Promise<void>
 }
 const MAX_ROUTER_SESSIONS_PER_BOT = 3
-export const ROUTER_IDLE_MS = 600_000
+/** 默认常驻保活（0 表示不按空闲超时关闭；仍受每 Bot 最多 3 会话 LRU、上下文上限、配置/记忆变更及停机回收约束）。 */
+export const ROUTER_IDLE_MS = 0
 export const ROUTER_TURN_TIMEOUT_MS = 180_000
 /** 主人安静满 1 秒才开轮；从第一条算起最多等 12 秒，防止连着发个不停。 */
 export const ROUTER_QUIET_MS = 1_000
@@ -1440,9 +1441,12 @@ export class BotRuntimeService {
     const key = this.routerSessionKey(botId, session.groupId)
     if (session.closing || this.routerClients.get(key) !== session) return
     clearTimeout(session.idleTimer)
+    session.idleTimer = undefined
+    const idleMs = this.opts.routerIdleMs ?? ROUTER_IDLE_MS
+    if (!Number.isFinite(idleMs) || idleMs <= 0) return
     session.idleTimer = setTimeout(() => {
       if (!session.active) void this.closeRouter(botId, session).catch(() => undefined)
-    }, this.opts.routerIdleMs ?? ROUTER_IDLE_MS)
+    }, idleMs)
     session.idleTimer.unref?.()
   }
   private routeFailures = new Map<string, { count: number; nextRetryAt: number }>()
