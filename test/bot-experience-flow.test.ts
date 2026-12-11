@@ -159,6 +159,21 @@ test('小经验库提供完整候选，主动搜索可用长期规矩展开查�
   expect(f.store.experienceLibrary.usage('b', receipt.id)).toHaveLength(0)
 })
 
+test('留存经验独立于出处群的成员版本和活跃状态，读取后仍可提交决策', async () => {
+  const f = fixture(), c = f.store.conversations
+  c.save({ id: 'g', botId: 'b', ownerPhoneId: 'owner', kind: 'group', name: '产品与开发群', epoch: 1, revision: 1, active: true, fromSeq: 0, roles: [] })
+  const source = f.store.receive({ botId: 'b', groupId: 'g', seq: 1, text: '保存重启经验', senderId: 'owner', memberId: 'om', createdAt: Date.now() })
+  c.source({ id: source.id, botId: 'b', version: 1, valid: true, audiences: ['owner', 'g@1'], dependencies: [], conversationId: 'g', epoch: 1 })
+  const saved = f.store.experienceLibrary.save('b', { requestId: 'retained', ...draft() }, { inboxId: source.id })
+  c.derive('b', saved.id, [{ id: source.id, version: c.policy('b', source.id)!.version }])
+  c.save({ ...c.get('b', 'g')!, active: false, epoch: 2, revision: 2 })
+  f.send('查询重启经验'); await until(() => f.routers.length === 1)
+  await f.routers[0].call('experience_search', { query: '重启' })
+  expect((await f.routers[0].call('experience_read', { experienceId: saved.id, version: 1 })).source).toEqual({ inboxId: source.id })
+  await f.routers[0].call('router_decide', routerCall({ action: 'reply', replies: ['找到重启经验。'] })); f.routers[0].finish()
+  f.store.experienceLibrary.changeState('b', { requestId: 'retire', id: saved.id, expectedVersion: 1, state: 'retired', reason: '停用' }, { inboxId: f.source().id })
+  expect(c.policy('b', saved.id)).toMatchObject({ version: 2, valid: false }); expect(c.canUse('b', saved.id, 'owner')).toBe(false)
+})
 test('选中版本传入 Worker；看过不等于采用；实际采用和验收成功独立记账', async () => {
   const f = fixture(); const receipt = f.seed(); const refs = [{ experienceId: receipt.id, version: 1 }]
   const worker = await startTask(f, refs)

@@ -123,6 +123,10 @@ export class BotRuntimeStore {
       if (!conversation.active) return false
       if (conversation.kind === 'dm' && input.seq < 0 && input.senderId === conversation.ownerPhoneId && input.author !== 'bot') return true
       return seqInConversationWindows(conversation, input.conversationEpoch, input.sourceSeq ?? input.seq)
+    }, (botId, id, stored) => {
+      const lesson = this.experienceLibrary.get(botId, id)
+      if (lesson?.kind !== 'lesson') return undefined
+      return { id, botId, version: lesson.version ?? 1, valid: lesson.state === 'active', audiences: stored?.audiences ?? ['owner'], dependencies: [] }
     })
     this.sharing = new SharingStore(this.db, {
       source: (botId, sourceId) => {
