@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { BOT_TOOLS, BOT_EXPORT_TOOL } from '../bot-tools'
+import { CommandNotStartedError } from '../bot-command-sandbox'
 import { operationMode, type BotApproval, type BotOperation, type BotPermissions } from '../bot-permissions'
 import { ClaudeRuntime } from './claude'
 import { CodexAppServer, CodexToolOutput, type CodexActiveTurn, type CodexToolCall, type CodexToolSpec, type CodexTurn } from './codex'
@@ -3032,7 +3033,7 @@ export class BotRuntimeService {
         this.store.saveOperation({ ...this.store.operation(operationId)!, state: 'completed', result })
       } catch (error) {
         const current = this.store.operation(operationId)!
-        this.store.saveOperation({ ...current, state: current.state === 'running' && operation.operation !== 'read' ? 'unknown' : 'failed', error: this.error(error) })
+        this.store.saveOperation({ ...current, state: current.state === 'running' && operation.operation !== 'read' && !(error instanceof CommandNotStartedError) ? 'unknown' : 'failed', error: this.error(error) })
       } finally { grant?.close(); worker.grants.delete(operationId); this.executing.delete(operationId) }
     })()
     this.executing.set(operationId, run)

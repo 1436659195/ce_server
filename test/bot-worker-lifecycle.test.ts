@@ -1,7 +1,7 @@
 import { routerCall } from './helpers/router-decision'
 import { afterEach, expect, spyOn, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { BotRuntimeService, WORKER_TOOLS, type RuntimeClientOptions } from '../src/cli/bot-runtime/service'
@@ -11,6 +11,7 @@ import type { RuntimeBot, RuntimeTask } from '../src/cli/bot-runtime/types'
 import type { BotOperation } from '../src/cli/bot-permissions'
 import type { CodexToolCall, CodexTurn } from '../src/cli/bot-runtime/codex'
 import * as workerPolicy from '../src/cli/bot-runtime/worker-policy'
+import { commandSandboxAvailable, runProjectCommand } from '../src/cli/bot-command-sandbox'
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })
@@ -855,6 +856,50 @@ test('必要答案在 Worker 关闭期间到达，原话留给后继轮次且不
   expect(payload.pendingInputs[0].text).toBe('面向研究人员，务必保留局限分析')
   expect(payload.task.revision).toBe(2)
   expect(f.store.task(task.id)?.state).toBe('running')
+})
+
+test.skipIf(!await commandSandboxAvailable())('命令在启动前被硬链接检查拒绝后，可正常重试、结单并释放执行槽', async () => {
+  const f = fixture([{ ...start, allowedOps: ['read', 'create', 'edit', 'delete', 'execute'] }], {
+    runTool: async (_tool, args, dir) => runProjectCommand({ directory: dir, command: String(args.command) }),
+  })
+  Object.assign(f.bot.permissions, { delete: 'allow', execute: 'allow' })
+  const source = join(f.dir, 'source.txt'), link = join(f.dir, 'linked.txt'), marker = join(f.dir, 'started.txt')
+  writeFileSync(source, '保留原始文件')
+  linkSync(source, link)
+  f.send(1, '核查项目命令'); await waitFor(() => f.started() === 1)
+  const task = f.store.tasks()[0], command = 'printf started > started.txt'
+  const rejected = await f.workerCall('project_run_command', { command }) as { operationId: string }
+  await waitFor(() => ['failed', 'unknown'].includes(f.store.operation(rejected.operationId)?.state ?? ''))
+  expect(f.store.operation(rejected.operationId)).toMatchObject({ state: 'failed', error: expect.stringContaining('工作范围包含硬链接，命令未执行') })
+  expect(existsSync(marker)).toBe(false)
+
+  rmSync(link)
+  const retry = await f.workerCall('project_run_command', { command }) as { operationId: string }
+  await waitFor(() => f.store.operation(retry.operationId)?.state === 'completed')
+  expect(readFileSync(marker, 'utf8')).toBe('started')
+  await f.workerCall('work_finish', { noLessonReason: '本次仅验证命令执行与结单，没有新增可复用方法。', revision: task.revision, text: '核查完成', artifactIds: [], checks: ['命令执行成功'] })
+  f.complete()
+  await waitFor(() => f.store.runs().every(r => r.state === 'exited') && (f.service as any).workerScheduling(f.bot.botId).occupied === 0)
+  expect(f.store.task(task.id)?.state).toBe('completed')
+  expect(f.service.view(f.bot.botId, 'owner').recoveries).toEqual([])
+})
+
+test.skipIf(!await commandSandboxAvailable())('命令启动后取消保留真实副作用，仍须核对未知状态', async () => {
+  const abort = new AbortController()
+  const f = fixture([{ ...start, allowedOps: ['read', 'create', 'edit', 'delete', 'execute'] }], {
+    runTool: async (_tool, args, dir) => runProjectCommand({ directory: dir, command: String(args.command), signal: abort.signal }),
+  })
+  Object.assign(f.bot.permissions, { delete: 'allow', execute: 'allow' })
+  f.send(1, '核查项目命令'); await waitFor(() => f.started() === 1)
+  const op = await f.workerCall('project_run_command', { command: 'printf started > started.txt; sleep 10' }) as { operationId: string }
+  await waitFor(() => existsSync(join(f.dir, 'started.txt')))
+  abort.abort()
+  await waitFor(() => f.store.operation(op.operationId)?.state === 'unknown')
+  expect(readFileSync(join(f.dir, 'started.txt'), 'utf8')).toBe('started')
+  expect(f.store.operation(op.operationId)?.error).toContain('已取消')
+  await expect(f.workerCall('project_run_command', { command: 'pwd' })).rejects.toThrow(/未知|核对/)
+  const task = f.store.tasks()[0]
+  await expect(f.workerCall('work_finish', { noLessonReason: '执行中断尚待核对。', revision: task.revision, text: '核查完成', artifactIds: [], checks: ['核查'] })).rejects.toThrow(/未结束|未知/)
 })
 
 test('写入后异常保留真实副作用，未知结果只允许读取，owner 核对后不自动重播', async () => {
