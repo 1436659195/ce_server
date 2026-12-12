@@ -99,6 +99,7 @@ else:
 `
 
 interface CommandOptions { directory: string; command: string; signal?: AbortSignal; timeoutMs?: number }
+export class CommandNotStartedError extends Error {}
 let availability: Promise<boolean> | undefined
 export function commandSandboxAvailable(): Promise<boolean> {
   if (process.platform !== 'linux') return Promise.resolve(false)
@@ -106,9 +107,13 @@ export function commandSandboxAvailable(): Promise<boolean> {
 }
 
 export async function runProjectCommand(options: CommandOptions): Promise<string> {
-  if (!await commandSandboxAvailable()) throw new Error('当前机器不支持受控命令沙箱，命令未执行')
-  if (!options.command.trim() || options.command.length > 16000) throw new Error('命令为空或过长')
-  rejectHardlinks(realpathSync(options.directory))
+  try {
+    if (!await commandSandboxAvailable()) throw new Error('当前机器不支持受控命令沙箱，命令未执行')
+    if (!options.command.trim() || options.command.length > 16000) throw new Error('命令为空或过长')
+    rejectHardlinks(realpathSync(options.directory))
+  } catch (error) {
+    throw new CommandNotStartedError(error instanceof Error ? error.message : String(error), { cause: error })
+  }
   return sandboxProcess(options)
 }
 
