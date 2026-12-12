@@ -35,6 +35,7 @@ export class RuntimeMessagingHistory {
     return this.source(accountId, message, scope)
   }
   private source(accountId: string, message: MessagingMessage, scope: Scope): string | undefined {
+    if (this.runtime.settings(accountId).communicationMode !== 'scoped') scope = { ...scope, audience: 'owner' }
     const candidate = message.seq === undefined ? undefined : this.runtime.inboxBySeq(accountId, message.roomId, message.seq)
     const candidateRef = candidate && (candidate.sourceMessageRef ?? this.runtime.messagingSourceRef(accountId, candidate.id) ?? this.im.resolveAlias({ sourceSystem: 'runtime-inbox', accountId, roomId: message.roomId, legacyId: candidate.id }))
     const relayRef = message.seq === undefined ? undefined : this.im.resolveAlias({ sourceSystem: 'relay', accountId, roomId: message.roomId, legacyId: `${message.roomId}:${message.seq}` })

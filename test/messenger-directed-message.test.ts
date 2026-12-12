@@ -4,6 +4,7 @@ import {routerCall} from './helpers/router-decision'
 
 test('owner private greeting reaches a signed joined group once, excludes private drafts, and can be revoked',async()=>{
   const f=await createMessengerToolsFixture()
+  f.store.saveSettings({...f.store.settings(f.botId),communicationMode:'scoped'})
   try {
     const event=await f.humanSend(f.dmRoomId,'去项目讨论群@我，给我打个招呼。私密背景不要公开。')
     await f.waitUntil(()=>f.turns.some(t=>t.payload.conversation?.id===f.dmRoomId),'owner DM router')
@@ -37,6 +38,7 @@ test('owner private greeting reaches a signed joined group once, excludes privat
 
 test('a Worker cannot turn its private materials into a group instruction authorization',async()=>{
   const f=await createMessengerToolsFixture()
+  f.store.saveSettings({...f.store.settings(f.botId),communicationMode:'scoped'})
   try {
     const event=await f.humanSend(f.dmRoomId,'交给后台检查资料，在私聊回复。')
     await f.waitUntil(()=>f.turns.some(t=>t.payload.conversation?.id===f.dmRoomId),'private router')

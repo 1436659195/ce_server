@@ -19,6 +19,7 @@ export type RuntimeUploadRequest =
   | { action: 'cancel'; uploadId: string }
 
 export interface RuntimeSettings {
+  communicationMode?: 'open' | 'scoped'
   assistantDetached?: boolean
   botId: string
   mode: 'disabled' | 'router-worker'
@@ -33,7 +34,7 @@ export interface RuntimeSettings {
   rounds?: number
 }
 export type RuntimeSettingsPatch = Partial<
-  Pick<RuntimeSettings, 'mode' | 'profile' | 'model' | 'avatarId' | 'scope' | 'exclusions'>
+  Pick<RuntimeSettings, 'mode' | 'profile' | 'model' | 'avatarId' | 'scope' | 'exclusions' | 'communicationMode'>
 > & { proactive?: ContactPatch }
 /** Reusable content is separate from the delivery report and belongs to one Bot. */
 export interface ExperienceScope { project?: string; service?: string; os?: string; versionRange?: string | null; version?: string }
@@ -352,6 +353,7 @@ export interface RuntimeOperation {
   reconciliation?: { actor: string; at: number; note: string; confirmedStopped: true }
 }
 export interface RuntimeReply {
+  openCommunication?: true
   directedMessage?: {instructionId: string; requestText: string}
   /** Host-created public synthesis; never accepted from model or application JSON. */
   groupSummary?: {cardId:string;goalEpoch:number;membershipEpoch:number;resultDigest:string;attachments:RuntimeAttachment[]}

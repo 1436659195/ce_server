@@ -15,7 +15,7 @@ async function fixture(instruction = '去产品与开发群@我，给我打个�
   const directory = mkdtempSync(join(import.meta.dir, '../.tmp-directed-'))
   let store = new BotRuntimeStore(join(directory, 'runtime.sqlite'))
   const bot: RuntimeBot = {botId:'b', name:'Bot', groupId:'dm', ownerPhoneId:'owner', platform:'codex', directory, sourceCwd:directory, policyRevision:1, commandSandbox:false, permissions:{version:1,directory:'.',read:'allow',create:'deny',edit:'deny',delete:'deny',execute:'deny',commanders:'owner',allowedPhoneIds:[]}}
-  store.saveSettings({...store.settings('b'), mode:'router-worker', revision:1})
+  store.saveSettings({...store.settings('b'), mode:'router-worker', communicationMode:'scoped', revision:1})
   let main!: RuntimeClientOptions, mainTurn = 0, finish!: (v: CodexTurn) => void
   const contexts: any[] = [], sent: RuntimeReply[] = []
   let draft: Record<string,unknown> = {conversationId:'team', text:'@主人 你好！'}, beforeCompose: (() => Promise<void>) | undefined, offline = false, isolatedCloses = 0, compose: ((n:number)=>Record<string,unknown>) | undefined

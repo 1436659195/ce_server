@@ -35,23 +35,23 @@ export class RuntimeMessagingOperations {
     if (['accountId', 'account', 'ownerId', 'executorId', 'token', 'credentialId', 'files'].some(key => key in args)) throw new Error('identity_is_host_bound')
     const operation = action[tool]
     if (!operation) throw new Error('unsupported_messaging_tool')
-    const { engine, runtime } = this.options, bot = this.options.getBot(accountId)
+    const { engine, runtime } = this.options, bot = this.options.getBot(accountId), open = runtime.settings(accountId).communicationMode !== 'scoped'
     const generation = engine.store.setting<number>(`executor-generation:${accountId}`) ?? 0
     const assertActive = () => {
-      if (bot.botId !== accountId || !this.options.enabled(accountId) || engine.store.setting(`executor-detached:${accountId}`) || (engine.store.setting<number>(`executor-generation:${accountId}`) ?? 0) !== generation || this.options.getBot(accountId).policyRevision !== bot.policyRevision) throw new Error('not_authorized')
+      if (bot.botId !== accountId || !this.options.enabled(accountId) || engine.store.setting(`executor-detached:${accountId}`) || (engine.store.setting<number>(`executor-generation:${accountId}`) ?? 0) !== generation || this.options.getBot(accountId).policyRevision !== bot.policyRevision || (runtime.settings(accountId).communicationMode !== 'scoped') !== open) throw new Error('not_authorized')
     }
     assertActive()
     if (engine.identity(accountId).account.ownerId !== bot.ownerPhoneId) throw new Error('not_authorized')
     const output = runtime.conversations.get(accountId, outputRoomId)
     if (!output?.active || output.ownerPhoneId !== bot.ownerPhoneId) throw new Error('not_authorized')
-    const allowedRooms = Object.entries(engine.identity(accountId).groups).filter(([id, binding]) => binding.active !== false && (outputRoomId === bot.groupId || id === outputRoomId)).map(([id]) => id)
+    const allowedRooms = Object.entries(engine.identity(accountId).groups).filter(([id, binding]) => binding.active !== false && engine.store.membership(accountId, id)?.active && (open || outputRoomId === bot.groupId || id === outputRoomId)).map(([id]) => id)
     if (!allowedRooms.includes(outputRoomId)) throw new Error('not_authorized')
     const roomId = string(args.conversationId ?? args.roomId) ?? outputRoomId
     if (!allowedRooms.includes(roomId)) throw new Error('not_authorized')
     const token = engine.authority.issue({ accountIds: [accountId], roomIds: allowedRooms, executorId: accountId, actions })
     this.options.credentials?.add(token)
     const ctx = engine.authority.resolve(token, accountId, operation, roomId)
-    const scope = { ownerId: bot.ownerPhoneId, audience: runtime.conversations.audience(accountId, bot.ownerPhoneId, outputRoomId), epoch: output.epoch }
+    const scope = { ownerId: bot.ownerPhoneId, audience: open ? 'owner' : runtime.conversations.audience(accountId, bot.ownerPhoneId, outputRoomId), epoch: output.epoch }
     const check = () => {
       assertActive(); engine.authority.assert(ctx, operation, roomId)
       const current = runtime.conversations.get(accountId, outputRoomId)

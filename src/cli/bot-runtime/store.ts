@@ -25,6 +25,7 @@ import type { GroupWorkBinding } from '../../shared/group-collaboration'
 import { GroupBlackboardStore } from './group-blackboard-store'
 import { GroupCollaborationStore } from './group-collaboration-store'
 import { GroupGovernanceStore } from './group-governance'
+import { directedMessagePolicy } from './directed-message'
 
 type Table = 'proactive_contacts' | 'proactive_runs' | 'settings' | 'inbox' | 'cases' | 'tasks' | 'task_inputs' | 'runs' | 'tool_operations' | 'outbox' | 'artifacts' | 'controls' | 'uploads' | 'memories' | 'memory_log' | 'experiences' | 'remote_ops' | 'token_usage'
 const tables: Table[] = ['proactive_contacts', 'proactive_runs', 'settings', 'inbox', 'cases', 'tasks', 'task_inputs', 'runs', 'tool_operations', 'outbox', 'artifacts', 'controls', 'uploads', 'memories', 'memory_log', 'experiences', 'remote_ops', 'token_usage']
@@ -914,6 +915,12 @@ export class BotRuntimeStore {
     const task = p.taskId ? this.task(p.taskId) : undefined
     const sources = p.sourceRefs!==undefined||this.replySources.length ? [] : [...new Set([...(task?this.taskSourceIds(task):[]),...(p.inputId?[p.inputId]:[])])]
     reply.sourceRefs = [...new Map([...this.replySources,...(p.sourceRefs??[]),...sources.flatMap(id=>{const source=this.inboxSource(p.botId,id);return source?[{id,version:source.version}]:[]})].map(r=>[r.id,r])).values()]
+    if (conversation && this.settings(p.botId).communicationMode !== 'scoped' && !p.sharingFragmentId && !p.directedMessage) {
+      const publication = directedMessagePolicy(reply, conversation, reply.text, this.conversations.invalidationRefs(p.botId, reply.sourceRefs))
+      this.conversations.source(publication)
+      reply.openCommunication = true
+      reply.sourceRefs = [{id:publication.id, version:publication.version}]
+    }
     if (reply.sourceRefs.length) this.conversations.derive(p.botId,reply.id,reply.sourceRefs)
     this.put('outbox', reply); return reply
   }

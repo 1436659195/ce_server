@@ -403,20 +403,23 @@ export class ConversationStore {
      *  原始消息、上传和记忆是叶子,保留身份 —— 记忆还要能追溯"这条回复用了哪条记忆"。
      *  不裁剪:裁掉一条私密来源会放宽受众,等于把私聊内容放行到群里;条数多只是线性成本。
      *  被引用的中间产物若已失效或版本不符,原样留作叶子,让校验照旧判失败,不因展开而洗白。 */
-    private flatten(botId: string, dependencies: SourcePolicy['dependencies'], seen = new Set<string>()): SourcePolicy['dependencies'] {
+    private flatten(botId: string, dependencies: SourcePolicy['dependencies'], seen = new Set<string>(), invalidationOnly = false, path = new Set<string>()): SourcePolicy['dependencies'] {
         const flat = new Map<string, SourcePolicy['dependencies'][number]>();
         for (const dependency of dependencies) {
             const owner = dependency.botId ?? botId;
             const key = JSON.stringify([owner, dependency.id]);
+            if (invalidationOnly && path.has(key)) { flat.set(key, dependency); continue; }
             if (seen.has(key)) continue;
             seen.add(key);
             const policy = this.policy(owner, dependency.id);
-            const expandable = !!policy?.dependencies?.length && policy.valid && policy.version === dependency.version && /^(reply|artifact)_/.test(dependency.id);
-            if (expandable) for (const ref of this.flatten(owner, policy.dependencies!, seen)) flat.set(JSON.stringify([ref.botId ?? owner, ref.id]), ref);
+            const children = [...(policy?.dependencies ?? []), ...(invalidationOnly ? policy?.invalidationRefs ?? [] : [])];
+            const expandable = !!children.length && policy?.valid && policy.version === dependency.version && (invalidationOnly ? /^(reply|artifact|directive)_/ : /^(reply|artifact)_/).test(dependency.id);
+            if (expandable) for (const ref of this.flatten(owner, children, seen, invalidationOnly, new Set([...path, key]))) flat.set(JSON.stringify([ref.botId ?? owner, ref.id]), ref);
             else flat.set(key, dependency);
         }
         return [...flat.values()];
     }
+    invalidationRefs(botId: string, refs: SourcePolicy['dependencies']): SourcePolicy['dependencies'] { return this.flatten(botId, refs, new Set(), true); }
     derive(botId: string, id: string, dependencies: SourcePolicy['dependencies'], reuseUnchangedVersion = false): SourcePolicy {
         const flat = this.flatten(botId, dependencies);
         const sources = flat.map(d => this.policy(d.botId ?? botId, d.id));

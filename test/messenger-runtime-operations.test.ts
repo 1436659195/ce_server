@@ -51,6 +51,7 @@ test('the package exposes unread/history using bound identity and only acknowled
 
 test('group navigation and events cannot reveal another conversation or raw control data', async () => {
   const f = fixture(); f.message('dm:1', 'PRIVATE SECRET', 'dm'); f.message('group:1', 'public')
+  f.runtime.saveSettings({ ...f.runtime.settings('a'), communicationMode: 'scoped' } as any)
   f.engine.store.appendEvent('a', 'connection', 'group', undefined, { token: 'SECRET TOKEN', key: 'SECRET KEY' })
   expect((await f.call('msg_rooms', {}, 'group')).items.map((room: any) => room.roomId)).toEqual(['group'])
   await expect(f.call('msg_read', { conversationId: 'dm' }, 'group')).rejects.toThrow('not_authorized')
@@ -58,6 +59,30 @@ test('group navigation and events cannot reveal another conversation or raw cont
   const events = await f.call('msg_watch', { limit: 20 }, 'group')
   expect(JSON.stringify(events)).not.toContain('PRIVATE SECRET'); expect(JSON.stringify(events)).not.toContain('SECRET TOKEN'); expect(JSON.stringify(events)).not.toContain('SECRET KEY')
   expect(events.items.every((event: any) => event.roomId === 'group')).toBe(true)
+})
+
+test('open by default lets a group discover joined rooms, read another room and acknowledge only that coverage', async () => {
+  const f = fixture(); f.message('dm:1', 'owner-only reply', 'dm')
+  f.runtime.conversations.source({ id: 'dm:1', botId: 'a', version: 1, valid: true, audiences: ['owner'], dependencies: [] })
+  expect((await f.call('msg_rooms', {}, 'group')).items.map((room: any) => room.roomId).sort()).toEqual(['dm', 'group'])
+  const page = await f.call('msg_read', { conversationId: 'dm' }, 'group')
+  expect(page.items.map((item: any) => item.text)).toEqual(['owner-only reply'])
+  await expect(f.call('msg_ack', { conversationId: 'group', coverageToken: page.coverageToken, messageRefs: ['dm:1'] }, 'group')).rejects.toThrow('invalid_coverage')
+  await f.call('msg_ack', { conversationId: 'dm', coverageToken: page.coverageToken, messageRefs: ['dm:1'] }, 'group')
+  expect(f.engine.store.readState('a', 'dm').readRefs).toEqual(['dm:1'])
+  f.engine.store.revokeMessage('dm:1', Date.now())
+  expect((await f.call('msg_read', { conversationId: 'dm' }, 'group')).items).toHaveLength(0)
+  await expect(f.call('msg_read', { conversationId: 'dm', accountId: 'someone' }, 'group')).rejects.toThrow('identity_is_host_bound')
+  f.runtime.saveSettings({ ...f.runtime.settings('a'), communicationMode: 'scoped' } as any)
+  await expect(f.call('msg_read', { conversationId: 'dm' }, 'group')).rejects.toThrow('not_authorized')
+})
+
+test('open navigation and event pages exclude stale bindings after actual membership ends', async () => {
+  const f = fixture(); f.message('group:1', 'left room')
+  f.engine.store.setMembership({ accountId: 'a', roomId: 'group', memberId: 'me', active: false })
+  expect((await f.call('msg_rooms')).items.map((room: any) => room.roomId)).not.toContain('group')
+  expect((await f.call('msg_watch', { limit: 20 })).items.some((event: any) => event.roomId === 'group')).toBe(false)
+  await expect(f.call('msg_read', { conversationId: 'group' })).rejects.toThrow('not_authorized')
 })
 
 test('msg_read resolves a real Relay sequence without consuming a polluted numeric Runtime alias',async()=>{
@@ -89,6 +114,15 @@ test('a paused read loses executor access before returning and its old coverage 
   await expect(pending).rejects.toThrow('not_authorized')
   await expect(f.call('msg_ack', { conversationId: 'group', coverageToken: page.coverageToken })).rejects.toThrow('not_authorized')
   expect(f.engine.store.visibleMessage('a', 'group:1')?.text).toBe('hello')
+})
+
+test('switching to scoped mode invalidates an in-flight cross-room read before disclosure', async () => {
+  const f = fixture(); f.message('dm:1', 'pending private reply', 'dm')
+  const held = f.holdSync(), pending = f.call('msg_read', { conversationId: 'dm' }, 'group')
+  await held.waiting
+  f.runtime.saveSettings({ ...f.runtime.settings('a'), communicationMode: 'scoped' } as any)
+  held.release()
+  await expect(pending).rejects.toThrow('not_authorized')
 })
 
 test('history pages stay inside the model budget even with long attachment metadata and retain continuation', async () => {

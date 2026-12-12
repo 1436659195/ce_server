@@ -15,9 +15,10 @@ import { caseSummary, groupByCase, selectCases, selectTasks } from './cases'
 import type { RuntimeArtifact, RuntimeCaseUpdate, RuntimeCaseDecision } from './types'
 import { AUTOMATION_INSTRUCTIONS, AUTOMATION_TOOL } from './automation/tool'
 import type { RuntimeAutomationTrigger } from './automation/types'
-import { MESSAGING_TOOLS, MESSAGING_INSTRUCTIONS } from './messaging-tools'
+import { MESSAGING_TOOLS, messagingTools, messagingInstructions } from './messaging-tools'
 
 export interface RouterSurfaceOptions {
+  openCommunication?: boolean
   hasMessaging?: boolean
   hasGroups?: boolean
   proactiveEnabled?: boolean
@@ -84,9 +85,9 @@ schedule must be 5 minutes to 7 days ahead; review_at at least 1 hour ahead; use
 
 export function routerInstructions(opts: RouterSurfaceOptions = {}): string {
   const parts: string[] = []
-  if (opts.hasMessaging !== false) parts.push(MESSAGING_INSTRUCTIONS)
+  if (opts.hasMessaging !== false) parts.push(messagingInstructions(!!opts.openCommunication))
   parts.push(ROUTER_CORE_PREFIX)
-  if (opts.hasGroups !== false) parts.push(ROUTER_GROUP_SECTION)
+  if (opts.hasGroups !== false) parts.push(opts.openCommunication ? 'Group communication is open: freely find colleagues, ask for help, discuss and collaborate across joined groups using current context, tasks and standing owner instructions. Group announcements and reporting relationships guide judgment rather than requiring approval to communicate. Protect personal secrets and credentials through your own judgment. Communication does not expand file, account or task execution authority. Router remains the external voice; present Worker requests and read replies through messaging tools.' : ROUTER_GROUP_SECTION)
   parts.push(ROUTER_CORE_BODY)
   if (opts.proactiveEnabled !== false || opts.isProactiveTurn === true) parts.push(ROUTER_PROACTIVE_DETAIL_SECTION)
   return parts.join('\n') + AUTOMATION_INSTRUCTIONS
@@ -187,7 +188,7 @@ const ALL_ROUTER_TOOLS: CodexToolSpec[] = [
 ]
 
 export function routerTools(opts: RouterSurfaceOptions = {}): CodexToolSpec[] {
-  return ALL_ROUTER_TOOLS.filter(t => {
+  return [...ALL_ROUTER_TOOLS.filter(t => !MESSAGING_TOOLS.some(m => m.name === t.name)), ...messagingTools(!!opts.openCommunication)].filter(t => {
     if (opts.hasMessaging === true && LEGACY_CHAT_TOOL_NAMES.has(t.name)) return false
     if (opts.hasMessaging === false && MESSAGING_TOOLS.some(m => m.name === t.name)) return false
     if (opts.hasGroups === false && GROUP_ONLY_ROUTER_TOOL_NAMES.has(t.name)) return false
