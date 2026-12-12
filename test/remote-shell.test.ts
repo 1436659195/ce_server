@@ -7,7 +7,7 @@ import { RemoteShellPool, cleanOutput, findSentinel, shellQuote, type RemoteChan
 const COMPUTER = { id: 'c1', label: '运维@机器B', directory: '/proj', directoryAbs: '/srv/proj' }
 const TICKET = { grantId: 'grant_abc', key: 'k', peerId: 'grant-abc', relayUrl: 'ws://relay.test', sid: 's', cliPub: 'p', token: 't' }
 
-function fake(opts: { pwd?: string } = {}) {
+function fake(opts: { pwd?: string; shell?: 'powershell' | 'cmd' } = {}) {
   const calls: Array<Record<string, unknown>> = []
   const replies = new Map<string, string[]>()
   const held = new Set<string>()
@@ -30,7 +30,17 @@ function fake(opts: { pwd?: string } = {}) {
     },
     stdin: (name: string, text: string) => {
       calls.push({ kind: 'stdin', name, text })
-      const sentinel = /^echo "__CE_RDY_(op\d+)__\$\?"\r$/.exec(text) // 精确匹配哨兵行(引号包着字面 $?)
+      if (text.startsWith('echo "__CE_SHELL_')) {
+        queueMicrotask(() => {
+          api.emit(`PS> ${text}\r\n`)
+          const value = opts.shell === 'powershell' ? 'True' : '$?'
+          const output = text.slice(5).trim().replace('$?', value) + (opts.shell === 'cmd' ? '\x1b[13;1HD:\\>' : '\r\n')
+          api.emit(output.slice(0, 8))
+          api.emit(output.slice(8))
+        })
+        return
+      }
+      const sentinel = /__CE_RDY_(op\d+)__/.exec(text)
       if (sentinel) {
         const finish = () => api.emit(`__CE_RDY_${sentinel[1]}__${state.nextExit}\r\n`)
         if (held.size) waiting.push(finish)
@@ -40,7 +50,7 @@ function fake(opts: { pwd?: string } = {}) {
       const command = text.slice(0, -1)
       queueMicrotask(() => {
         api.emit(`\x1b[?2004h${text}\r\n`) // 回显,顺带一个终端转义
-        if (command.includes('pwd')) api.emit(`${opts.pwd ?? '/srv/proj'}\r\n`)
+        if (command.includes('pwd') || command.includes('Get-Location') || command.includes('&& cd')) api.emit(`${opts.pwd ?? '/srv/proj'}\r\n`)
         for (const line of replies.get(command) ?? []) api.emit(`${line}\r\n`)
       })
     },
@@ -67,6 +77,21 @@ async function open(opts: { pwd?: string } = {}) {
 }
 
 describe('打开和关闭会话', () => {
+  for (const shell of ['powershell', 'cmd'] as const) {
+    test(`Windows 根据实际 ${shell} 初始化目录和完成标记`, async () => {
+      const f = fake({ shell, pwd: 'D:\\' })
+      const pool = new RemoteShellPool({ connect: async () => f.channel, settleMs: 0 })
+      const session = await pool.open('bot-1', { ...COMPUTER, platform: 'win32', directoryAbs: 'D:\\' }, TICKET)
+      const inputs = f.calls.filter(c => c.kind === 'stdin').map(c => String(c.text))
+      expect(inputs[0]).toStartWith('echo "__CE_SHELL_')
+      expect(inputs[1]).toContain(shell === 'powershell' ? "Set-Location -LiteralPath 'D:\\'" : 'cd /d "D:\\" && cd')
+      expect(inputs[2]).toContain(shell === 'powershell' ? '$LASTEXITCODE' : '%ERRORLEVEL%')
+      f.state.nextExit = 7
+      expect(await session.run('native-failure')).toMatchObject({ state: 'done', exitCode: 7 })
+      await pool.close('bot-1')
+    }, 1000)
+  }
+
   test('先清掉自己上回留下的终端,再在授权目录里新建、接上,并核对当前目录', async () => {
     const { f, pool, session } = await open()
     expect(f.calls.slice(0, 5)).toEqual([
@@ -259,6 +284,7 @@ describe('纯函数', () => {
     expect(findSentinel('echo "__CE_RDY_op1__$?"\r\n', 'op1')).toBeUndefined()
     expect(findSentinel('__CE_RDY_op2__0\n', 'op1')).toBeUndefined()
     expect(findSentinel('__CE_RDY_op1__0', 'op1')).toMatchObject({ exitCode: 0 }) // 换行还没到也算结束
+    expect(findSentinel('__CE_RDY_op1__-1073741510\n', 'op1')?.exitCode).toBe(-1073741510)
   })
 
   test('清理输出:去回显行、去哨兵行、去回车;回显被折行时不动输出', () => {
@@ -267,11 +293,13 @@ describe('纯函数', () => {
     expect(cleanOutput('$ echo hi\r\nfirst\r\nsecond\r\n', 'echo "wrapped')).toBe('$ echo hi\nfirst\nsecond\n') // 回显被折行对不上:整段保留,一个字不删
     // 多行命令:回显的每一行都删,输出里和命令同文的行不删
     expect(cleanOutput("$ cat <<'EOF'\r\n> line1\r\n> line2\r\n> EOF\r\nline1\r\nline2\r\n$ echo \"__CE_RDY_op1__$?\"\r\n__CE_RDY_op1__0\r\n", "cat <<'EOF'\nline1\nline2\nEOF")).toBe('line1\nline2\n')
+    expect(cleanOutput('D:\\>cd\r\nD:\\\x1b[13;1HD:\\>echo __CE_RDY_op1__%ERRORLEVEL%\r\n', 'cd')).toBe('D:\\\n')
   })
 
   test('路径加引号:非 Windows 用单引号,Windows 用双引号', () => {
     expect(shellQuote("/srv/it's here", 'linux')).toBe("'/srv/it'\\''s here'")
     expect(shellQuote('/srv/plain', 'linux')).toBe("'/srv/plain'")
     expect(shellQuote('C:\\work dir', 'win32')).toBe('"C:\\work dir"')
+    expect(shellQuote("D:\\it's $here`[1]", 'powershell')).toBe("'D:\\it''s $here`[1]'")
   })
 })
