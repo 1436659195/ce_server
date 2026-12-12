@@ -7,6 +7,8 @@ import { stripAnsi } from '../ansi'
 import { RemotePeer, type RemoteTicket } from '../remote-peer'
 export type { RemoteTicket } from '../remote-peer'
 
+const terminalText = (text: string) => stripAnsi(text.replace(/\x1b\[\d+;1[Hf]/g, '\n')).replace(/\r/g, '')
+
 /** 通道的最小形状:真实实现是 RemotePeer,测试用假对象。 */
 export interface RemoteChannel {
   readonly isOpen: boolean
@@ -46,12 +48,16 @@ export interface RemoteRunResult {
 /** 起步参数:真实使用后可调。 */
 export const REMOTE_LIMITS = { commandChars: 4000, waitMs: 20_000, maxWaitMs: 60_000, pageChars: 8000, keepChars: 200_000 } as const
 
-const sentinelFor = (opId: string, platform?: string): string =>
-  platform === 'win32' ? `echo __CE_RDY_${opId}__%ERRORLEVEL%` : `echo "__CE_RDY_${opId}__$?"`
+const sentinelFor = (opId: string, shell: string): string =>
+  shell === 'powershell'
+    ? `$ceExit = if ($?) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }; `
+      + `if ($Error[0] -ne $ceError -and $Error[0] -is [Management.Automation.ParseException]) { $ceExit = 1 }; `
+      + `$ceError = $Error[0]; echo "__CE_RDY_${opId}__$ceExit"; $global:LASTEXITCODE = 0`
+    : shell === 'cmd' ? `echo __CE_RDY_${opId}__%ERRORLEVEL%` : `echo "__CE_RDY_${opId}__$?"`
 
 /** 找结束标记:只认带数字退出码的;回显里的 $? 不是数字,不会误中;紧贴着输出(没有换行)也能认。 */
 export function findSentinel(text: string, opId: string): { exitCode: number; start: number; end: number } | undefined {
-  const m = new RegExp(`__CE_RDY_${opId}__(\\d{1,3})(?:\\r?\\n|$)`).exec(text)
+  const m = new RegExp(`__CE_RDY_${opId}__(-?\\d+)(?:\\r?\\n|$)`).exec(text)
   return m ? { exitCode: Number(m[1]), start: m.index, end: m.index + m[0].length } : undefined
 }
 
@@ -94,12 +100,13 @@ export class OutputCleaner {
 
 /** 清理一段完整的输出(纯函数,单测用)。 */
 export function cleanOutput(raw: string, command: string): string {
-  return new OutputCleaner(command).feed(stripAnsi(raw).replace(/\r/g, ''), true)
+  return new OutputCleaner(command).feed(terminalText(raw), true)
 }
 
 /** 路径加引号:非 Windows 用单引号,Windows 用双引号。 */
-export function shellQuote(path: string, platform?: string): string {
-  return platform === 'win32' ? `"${path.replace(/"/g, '\\"')}"` : `'${path.replace(/'/g, `'\\''`)}'`
+export function shellQuote(path: string, shell?: string): string {
+  if (shell === 'powershell') return `'${path.replace(/'/g, "''")}'`
+  return shell === 'win32' || shell === 'cmd' ? `"${path.replace(/"/g, '\\"')}"` : `'${path.replace(/'/g, `'\\''`)}'`
 }
 
 interface RemoteOp {
@@ -127,10 +134,10 @@ export class RemoteShellSession {
   private closed = false
   private deleted = false
   private closing: Promise<void> | undefined
+  private shell = 'posix'
 
   private constructor(
     private peer: RemoteChannel,
-    private readonly computer: RemoteComputerTarget,
     readonly name: string,
     private readonly limits: { keepChars: number; pageChars: number },
     private readonly reconnect?: () => Promise<RemoteChannel>,
@@ -139,7 +146,7 @@ export class RemoteShellSession {
       const op = this.current
       // 没有进行中的命令时,终端吐的东西(提示符、上条命令的收尾)不算谁的输出
       if (sid !== name || !op || op.done) return
-      this.feed(op, stripAnsi(text).replace(/\r/g, ''))
+      this.feed(op, terminalText(text))
     }
     peer.onControl = (msg) => {
       if (msg.op === 'grantRevoked') this.breakOff('对端已撤销授权')
@@ -164,17 +171,24 @@ export class RemoteShellSession {
     }
     const created = await peer.rpc<{ ok: boolean; data?: { name: string; finger?: string }; error?: string }>({ op: 'createTerminal', cwd: computer.directory })
     if (!created.ok || !created.data?.name) throw new Error(`对端开不了终端:${created.error ?? '未知原因'}`)
-    const session = new RemoteShellSession(peer, computer, created.data.name, limits, opts.reconnect)
+    const session = new RemoteShellSession(peer, created.data.name, limits, opts.reconnect)
     try {
       opts.onCreated?.(session)
       assertOpen()
-      peer.attach(created.data.name, created.data.finger, 24, 200)
+      peer.attach(created.data.name, created.data.finger, 24, computer.platform === 'win32' ? 400 : 200)
       if (opts.settleMs) await Bun.sleep(opts.settleMs) // 等 shell 起来、吐完横幅,再发第一条命令
       assertOpen()
-      const check = await session.run(`cd ${shellQuote(computer.directoryAbs, computer.platform)} && pwd`)
+      if (computer.platform === 'win32') await session.detectShell()
       assertOpen()
+      const path = shellQuote(computer.directoryAbs, session.shell)
+      const check = await session.run(session.shell === 'powershell'
+        ? `Set-Location -LiteralPath ${path} -ErrorAction Stop; (Get-Location).ProviderPath`
+        : session.shell === 'cmd' ? `cd /d ${path} && cd` : `cd ${path} && pwd`)
+      assertOpen()
+      if (check.state !== 'done' || check.exitCode !== 0) throw new Error(`对端目录检查失败:state=${check.state} exit=${check.exitCode} output=${JSON.stringify(check.output)}`)
       const pwd = check.output.trim().split('\n').at(-1) ?? ''
-      if (check.state !== 'done' || check.exitCode !== 0 || pwd.replace(/\/+$/, '') !== computer.directoryAbs.replace(/\/+$/, '')) {
+      const normalize = (value: string) => (computer.platform === 'win32' ? value.replace(/\\/g, '/').toLowerCase() : value).replace(/\/+$/, '')
+      if (normalize(pwd) !== normalize(computer.directoryAbs)) {
         throw new Error(`对端当前目录对不上:要在 ${computer.directoryAbs},实际在「${pwd}」(state=${check.state} exit=${check.exitCode} output=${JSON.stringify(check.output)})`)
       }
     } catch (error) {
@@ -182,6 +196,27 @@ export class RemoteShellSession {
       throw error
     }
     return session
+  }
+
+  private async detectShell(): Promise<void> {
+    const marker = `__CE_SHELL_${crypto.randomUUID()}__`
+    const previous = this.peer.onOutput
+    let output = ''
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('对端 Shell 识别超时，未执行目录检查')), REMOTE_LIMITS.waitMs)
+        this.peer.onOutput = (sid, text) => {
+          if (sid !== this.name) return
+          output = (output + terminalText(text)).slice(-8000)
+          const match = new RegExp(`(?:^|\\n)"?${marker}(True|False|\\$\\?|\\d+)(?:"|\\n)`).exec(output)
+          if (!match) return
+          this.shell = match[1] === '$?' ? 'cmd' : /True|False/.test(match[1]!) ? 'powershell' : 'posix'
+          clearTimeout(timer)
+          resolve()
+        }
+        this.peer.stdin(this.name, `echo "${marker}$?"\r`)
+      })
+    } finally { this.peer.onOutput = previous }
   }
 
   /** 执行一条命令,最多等 waitMs;没结束就返回 running,之后用 poll 接着取。 */
@@ -195,7 +230,7 @@ export class RemoteShellSession {
     this.ops.set(op.opId, op)
     this.current = op
     this.peer.stdin(this.name, `${command}\r`)
-    this.peer.stdin(this.name, `${sentinelFor(op.opId, this.computer.platform)}\r`) // 单独一行:$? 是上一条命令的状态
+    this.peer.stdin(this.name, `${sentinelFor(op.opId, this.shell)}\r`) // 单独一行:$? 是上一条命令的状态
     return this.settle(op, waitMs)
   }
 
