@@ -10,7 +10,7 @@ export const DIRECTED_MESSAGE_INSTRUCTIONS = `你是独立的群发言执行上�
 
 export const DIRECTED_MESSAGE_TOOL: CodexToolSpec = {name:'directed_message', description:'提交本次限定目标与正文，或必要澄清；不发送消息。', inputSchema:{type:'object',additionalProperties:false,properties:{conversationId:{type:'string'},text:{type:'string',maxLength:4000},clarification:{type:'string',maxLength:1000}}}}
 
-export function directedMessagePolicy(bot: RuntimeBot, target: RuntimeConversation, text: string, refs: NonNullable<SourcePolicy['invalidationRefs']>): SourcePolicy {
+export function directedMessagePolicy(bot: Pick<RuntimeBot, 'botId' | 'policyRevision'>, target: RuntimeConversation, text: string, refs: NonNullable<SourcePolicy['invalidationRefs']>): SourcePolicy {
   const id = `directive_${createHash('sha256').update(JSON.stringify([bot.botId,bot.policyRevision,target.id,target.epoch,[...(target.recipientIds??[])].sort(),text,refs])).digest('hex')}`
   return {id,botId:bot.botId,version:1,valid:true,audiences:['owner',`${target.id}@${target.epoch}`],dependencies:[],invalidationRefs:refs,conversationId:target.id,epoch:target.epoch}
 }

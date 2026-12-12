@@ -40,6 +40,55 @@ async function fixture(options: { pendingMembers?: boolean; legacyPrivateSeat?: 
   return { bot, owner, mine, meta, engine, store, blobs, runtime, bridge, add, setActive(value: boolean) { active = value }, close: async () => { await bridge.close(); await runtime.close(); engine.close(); store.close(); blobStore.close(); rmSync(root, { recursive: true, force: true }) } }
 }
 
+function botOnlyTransport(f: Awaited<ReturnType<typeof fixture>>) {
+  const identity = f.engine.identity(f.bot.botId), members = [f.mine, { ...f.mine, memberId: 'colleague-seat', botId: 'colleague', name: 'Colleague' }], posted: unknown[] = []
+  f.engine.importIdentity({ account: identity.account, groups: { project: { ...identity.groups.project!, members } } })
+  f.engine.options.sendEnvelope = envelope => queueMicrotask(() => {
+    if (envelope.op === 'group-post') posted.push(envelope)
+    f.engine.onEnvelope({ op: 'group-result', payload: { reqId: envelope.reqId!, ok: true, data: envelope.op === 'group-sync' ? { messengerApiVersion: 1, meta: f.meta, members, msgs: [], seq: 0 } : { seq: 1 } } })
+  })
+  return posted
+}
+
+for (const communicationMode of ['open', 'scoped'] as const) test(`${communicationMode} communication in a bot-only group preserves its mode contract`, async () => {
+  const f = await fixture(), posted = botOnlyTransport(f)
+  try {
+    f.store.saveSettings({ ...f.store.settings(f.bot.botId), communicationMode })
+    f.bridge.refreshMembership(f.bot.botId, 'project')
+    expect(f.engine.store.membership(f.bot.botId, 'project')?.active).toBe(true)
+    expect(f.engine.identity(f.bot.botId).groups.project!.members!.every(member => !member.human)).toBe(true)
+    const reply = f.store.reply({ botId: f.bot.botId, groupId: 'project', author: 'router', purpose: 'chat', text: 'Hello colleagues', key: 'bot-only-greeting', policyRevision: f.bot.policyRevision })
+    if (communicationMode === 'scoped') {
+      await expect(f.bridge.sendReply(reply)).rejects.toThrow('owner 已不在聊天中')
+      expect(posted).toHaveLength(0)
+    } else {
+      await f.bridge.sendReply(reply)
+      expect(posted).toHaveLength(1)
+      const messageRef = f.store.messagingSourceRef(f.bot.botId, reply.id)!
+      const outbox = f.engine.store.outbox(f.bot.botId).find(item => item.opKey === `runtime_${reply.id}`)!
+      expect(outbox).toMatchObject({ state: 'accepted', accountId: f.bot.botId, roomId: 'project', receipt: { state: 'accepted', messageRef }, message: { ref: messageRef, roomId: 'project', text: reply.text, authorAccountId: f.bot.botId } })
+    }
+  } finally { await f.close() }
+})
+
+for (const change of ['identity', 'membership', 'revision'] as const) test(`open bot-only communication still rejects a changed ${change}`, async () => {
+  const f = await fixture(), posted = botOnlyTransport(f)
+  try {
+    f.store.saveSettings({ ...f.store.settings(f.bot.botId), communicationMode: 'open' })
+    f.bridge.refreshMembership(f.bot.botId, 'project')
+    const reply = f.store.reply({ botId: f.bot.botId, groupId: 'project', author: 'router', purpose: 'chat', text: 'Bound identity', key: `bot-only-${change}`, policyRevision: f.bot.policyRevision })
+    f.engine.sync = async () => {}
+    if (change === 'membership') f.engine.store.setMembership({ accountId: f.bot.botId, roomId: 'project', memberId: f.mine.memberId, active: false })
+    else if (change === 'revision') f.bot.policyRevision++
+    else {
+      const identity = f.engine.identity(f.bot.botId)
+      f.engine.importIdentity({ account: identity.account, groups: { project: { ...identity.groups.project!, members: [{ ...f.mine, botId: 'different-person' }] } } })
+    }
+    await expect(f.bridge.sendReply(reply)).rejects.toThrow(change === 'identity' ? '新版群身份或主人不匹配' : '回复的权限或接收者已改变')
+    expect(posted).toHaveLength(0)
+  } finally { await f.close() }
+})
+
 test('broadcast routes never count as explicit human group addressing', async () => {
   const f = await fixture()
   try {

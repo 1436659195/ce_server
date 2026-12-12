@@ -140,7 +140,7 @@ test('事件处理中暂停会拦住旧Router提交；暂停后的回调不能�
 
 test('Router轮换会话后释放原触发，再开轮也只处理一次', async () => {
   const f = fixture(); await create(f)
-  const session = (f.service as any).routerClients.get('b'); session.turns = 8
+  const session = (f.service as any).routerClients.get('b\0dm'); session.turns = 8
   f.advance(60_000); await f.service.pollAutomations(); await until(() => f.turns.length === 2)
   await f.turns[1].decide({ replies: ['开会时间到了。'] }); f.turns[1].finish()
   await until(() => f.sent.length === 2)

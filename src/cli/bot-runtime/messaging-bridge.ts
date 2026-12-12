@@ -447,7 +447,7 @@ export class DigitalPersonMessagingBridge {
       if (roomId !== bot.groupId && (binding.meta?.protocol !== 2 || binding.meta.keyRotationRequired)) throw new Error('目标群的成员或群钥已改变')
       const roomOwnerId = binding.meta?.createdBy ?? bot.ownerPhoneId
       const hasOwnerOrRoomOwner = binding.members?.some(member => member.human && !member.guest && (member.phoneId === bot.ownerPhoneId || member.phoneId === roomOwnerId))
-      if (!hasOwnerOrRoomOwner) throw new Error('owner 已不在聊天中')
+      if (runtime.store.settings(bot.botId).communicationMode === 'scoped' && !hasOwnerOrRoomOwner) throw new Error('owner 已不在聊天中')
       if (!runtime.maySend(reply)) throw new Error('回复已因任务状态变化失效')
     }
     const { ctx, token } = this.context(bot.botId)

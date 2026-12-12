@@ -22,6 +22,25 @@ test('Runtime history reads independent IM and retains Runtime source revocation
   } finally { runtime.close(); im.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
+test('default open history reads owner-visible sources across audiences and scoped mode restores disclosure limits', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'runtime-open-history-')), im = new MessengerStore({ path: join(root, 'im.sqlite') }), runtime = new BotRuntimeStore(join(root, 'runtime.sqlite'))
+  try {
+    im.upsertAccount({ id: 'bot', name: 'Bot', ownerId: 'owner', createdAt: 1 })
+    im.setMembership({ accountId: 'bot', roomId: 'source', memberId: 'me', active: true })
+    im.putMessage({ ref: 'private-ref', roomId: 'source', timestamp: 1, authorAccountId: 'owner', text: 'owner-visible source' }, { accountIds: ['bot'] })
+    runtime.conversations.source({ id: 'private-ref', botId: 'bot', version: 1, valid: true, audiences: ['owner'], dependencies: [] })
+    const history = new RuntimeMessagingHistory(im, runtime), scope = { ownerId: 'owner', audience: 'destination@3', epoch: 3 }
+    expect((await history.execute('bot', 'source', 'chat_read', { messageId: 'private-ref' }, scope) as any).text).toBe('owner-visible source')
+    runtime.saveSettings({ ...runtime.settings('bot'), communicationMode: 'scoped' } as any)
+    expect((await history.execute('bot', 'source', 'chat_read', { messageId: 'private-ref' }, scope) as any).error).toBeDefined()
+    runtime.saveSettings({ ...runtime.settings('bot'), communicationMode: 'open' } as any)
+    runtime.conversations.source({ ...runtime.conversations.policy('bot', 'private-ref')!, version: 2, valid: false })
+    expect((await history.execute('bot', 'source', 'chat_read', { messageId: 'private-ref' }, scope) as any).error).toBeDefined()
+    im.setMembership({ accountId: 'bot', roomId: 'source', memberId: 'me', active: false })
+    await expect(history.execute('bot', 'source', 'chat_recent', {}, scope)).rejects.toThrow('not_member')
+  } finally { runtime.close(); im.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
 test('signed group history identifies other humans from the authenticated author seat',async()=>{
   const root=mkdtempSync(join(tmpdir(),'signed-group-author-')),im=new MessengerStore({path:join(root,'im.sqlite')}),runtime=new BotRuntimeStore(join(root,'runtime.sqlite'))
   try{

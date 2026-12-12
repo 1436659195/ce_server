@@ -28,7 +28,7 @@ async function fixture(){
  chat.messenger.deviceAuthorize({accountId:botId,roomId,certificate,ownerSigningPublicKey:b64(root.publicKey)},'owner')
  await control.createRoom('owner',{roomId,ownerId:'owner',version:1,membershipEpoch:1,keyEpoch:1,members:['human','member'],memberOwners:{human:'owner',member:'owner'},memberProfiles:{human:{name:'Owner',human:true},member:{name:'Bot',accountId:botId,deviceId:'machine',signingDeviceId:device.deviceId}}},'bootstrap')
  chat.messenger.store.saveSetting(`signed-room:${roomId}`,await control.roomCommit(roomId));chat.messenger.importIdentity({account:chat.messenger.identity(botId).account,groups:{[roomId]:{memberId:'member',groupName:meta.name,meta,members,active:true,signedOnly:true,messengerApiVersion:1}}});chat.messenger.setKey(roomId,key,1)
- const store=new BotRuntimeStore(join(directory,'runtime.sqlite'));store.saveSettings({...store.settings(botId),mode:'router-worker',revision:1})
+ const store=new BotRuntimeStore(join(directory,'runtime.sqlite'));store.saveSettings({...store.settings(botId),communicationMode:'scoped',mode:'router-worker',revision:1})
  const runtime=new BotRuntimeService({store,rootDir:directory,tickMs:60000,getBot:id=>chat.runtimeBot(id),sendReply:reply=>chat.sendRuntimeReply(reply),checkAccess:(bot,member,operation)=>chat.checkRuntimeAccess(bot.botId,member,operation),openTools:()=>{throw new Error('unexpected model')},createClient:()=>{throw new Error('unexpected model')},purgeSessions:()=>{}})
  await chat.attachBotRuntime(runtime)
  return{chat,store,runtime,relay,control,roomId,botId,outgoing,close:async()=>{await runtime.close();await chat.close();store.close();await server.close();db.close();rmSync(directory,{recursive:true,force:true})}}

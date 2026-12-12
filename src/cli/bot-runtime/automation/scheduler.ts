@@ -179,7 +179,7 @@ export class AutomationScheduler {
     else {
       this.store.transition(id, r.taskId ? 'needs_attention' : 'failed', this.now(), { error: error.slice(0, 1000) })
       const job = this.store.get(r.botId, r.jobId)
-      if (job.schedule.kind === 'at') this.store.saveJob({ ...job, status: 'paused', error: error.slice(0, 1000), nextCheckAt: undefined })
+      this.store.saveJob({ ...job, failures: job.failures + 1, ...(job.schedule.kind === 'at' ? { status: 'paused' as const, error: error.slice(0, 1000), nextCheckAt: undefined } : {}) })
     }
   }
   run(botId: string, jobId: string, requestKey: string): Promise<AutomationOccurrence | undefined> {

@@ -11,6 +11,7 @@ const roomId=(room:any):string=>room.id??room.roomId??room.conversationId
 
 test('a new digital person discovers and calls all nine IM tools over real WebSockets',async()=>{
   const f=await createMessengerToolsFixture()
+  f.store.saveSettings({...f.store.settings(f.botId),communicationMode:'scoped'})
   try{
     const target=await f.humanSend(f.groupRoomId,'项目资料：工具链验收标记 PROJECT-731',{actor:'colleague'})
     const observedButUnread=await f.humanSend(f.groupRoomId,'这条也可查看，但不要确认已读 SPARSE-733',{actor:'colleague'})
@@ -57,6 +58,7 @@ test('a new digital person discovers and calls all nine IM tools over real WebSo
 
 test('Worker IM tools queue an internal reply and Router delivers it once to the real human',async()=>{
   const f=await createMessengerToolsFixture()
+  f.store.saveSettings({...f.store.settings(f.botId),communicationMode:'scoped'})
   try{
     const source=await f.humanSend(f.dmRoomId,'请交给后台核查这条通信验收消息 WORKER-935。'),router=await activeTurn(f,f.dmRoomId)
     expect(await router.call('router_decide',routerCall({action:'start',feasibility:'can',replies:[],goal:'核查通信消息 WORKER-935 并回复主人',delivery:'chat',newCase:{title:'通信核查',object:'通信消息',goal:'核查消息'},allowedOps:['read']}))).toMatchObject({accepted:true})
@@ -82,6 +84,7 @@ test('Worker IM tools queue an internal reply and Router delivers it once to the
 
 test('group model tools deliver to a human, reject unauthorized rooms and stop after detach while humans keep chatting',async()=>{
   const f=await createMessengerToolsFixture()
+  f.store.saveSettings({...f.store.settings(f.botId),communicationMode:'scoped'})
   try{
     await f.humanSend(f.groupRoomId,'Assistant，请在本群回复验收确认。')
     const turn=await activeTurn(f,f.groupRoomId)
@@ -109,6 +112,7 @@ test('group model tools deliver to a human, reject unauthorized rooms and stop a
 
 test('cross-room disclosure requires the existing owner approval and delivers only its exact fragment once',async()=>{
   const f=await createMessengerToolsFixture()
+  f.store.saveSettings({...f.store.settings(f.botId),communicationMode:'scoped'})
   try{
     const publicText='项目公开进度 PUBLIC-934。',privateText=`保密合同 OWNER-SECRET-933。${publicText}请先提出准确分享申请，等我批准。`
     const source=await f.humanSend(f.dmRoomId,privateText),turn=await activeTurn(f,f.dmRoomId)
