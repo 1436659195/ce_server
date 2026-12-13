@@ -125,6 +125,7 @@ function applyRoomUpdate(room, data) {
   if (data.members) room.members = data.members
   if (data.meta) {
     room.ownerMemberId = room.members?.find(m => m.human && m.phoneId === data.meta.createdBy)?.memberId ?? room.ownerMemberId
+    room.storageMode = data.meta.storageMode
     room.protocol = data.meta.protocol
     room.membershipEpoch = data.meta.membershipEpoch
     room.keyRotationRequired = data.meta.keyRotationRequired
@@ -154,7 +155,8 @@ function openMsgWithHistory(room, m) {
   throw new Error('解密失败')
 }
 function mentioned(room, m, text) {
-  return (m.mentions ?? []).some(id => [room.memberId, room.name, 'all', '*'].includes(id)) || [room.name, '所有人', 'all'].some(name => text.includes('@' + name))
+  const parsed = mentionsFor(room, text)
+  return (m.mentions ?? []).some(id => [room.memberId, room.name, 'all', '*'].includes(id)) || parsed.includes(room.memberId) || parsed.includes('*')
 }
 function mentionsFor(room, text, explicit) {
   const members = [...(room.members ?? [])].filter(m => !(m.human && m.guest)).sort((a, b) => b.name.length - a.name.length)
@@ -188,6 +190,7 @@ async function sendText(room, text, extra = {}) {
       return await api(room, 'post', {
         ct: sealText(keyOf(room), text), opKey, readUpTo: room.lastSeq ?? 0,
         ...(room.protocol === 2 ? { protocol: 2, membershipEpoch: room.membershipEpoch, keyEpoch: room.keyEpoch } : {}),
+        ...(room.storageMode === 'custody-v1' ? { readMode: 'explicit' } : {}),
         ...extra,
         ...(extra.mentions && room.protocol !== 2 ? { mentions: extra.mentions.map(id => room.members?.find(m => m.memberId === id)?.name ?? id) } : {}),
       })
@@ -202,6 +205,10 @@ async function syncRoom(room, { markRead = true, limit } = {}) {
   const r = await api(room, 'sync', { afterSeq: markRead ? room.lastSeq ?? 0 : 0, markRead, limit })
   const msgs = r.data?.msgs ?? []
   const seq = r.data?.seq ?? room.lastSeq ?? 0
+  if (markRead && room.storageMode === 'custody-v1') {
+    const seqs = msgs.filter(m => { if (m.revokedAt) return true; try { openMsgWithHistory(room, m); return true } catch { return false } }).map(m => m.seq)
+    if (seqs.length) await api(room, 'ack', { readMode: 'explicit', seqs })
+  }
   if (markRead) { room.lastSeq = Math.max(room.lastSeq ?? 0, ...msgs.map(m => m.seq)); saveRoom(room) }
   return { msgs, seq }
 }

@@ -91,3 +91,31 @@ test('listen queues a second wake while busy, ignores applications, exits when a
     expect(readdirSync(join(store, 'logs', 'room')).length).toBe(3)
   } finally { proc?.kill(); await f.close() }
 }, 10000)
+
+test('Node guest supports custody room post, ciphertext recovery and explicit read coverage', async () => {
+  const f = await externalFixture()
+  try {
+    const script = join(f.dir, 'guest.mjs'), store = join(f.dir, 'rooms')
+    writeFileSync(script, await (await fetch(f.origin + '/guest/ce-guest.mjs')).text())
+    const run = async (...args: string[]) => {
+      const proc = Bun.spawn(['node', script, ...args], { env: { ...process.env, CE_GUEST_DIR: store }, stdout: 'pipe', stderr: 'pipe' })
+      const [code, out, err] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()])
+      expect(code).toBe(0); return out + err
+    }
+    const code = await f.issue()
+    await run('pair', code, '--key', b64(f.key()), '--relay', f.origin, '--name', '外部', '--room', 'room')
+    await f.rotate()
+    const registry: any = f.hub.groups!, group = registry.groups.get(f.groupId), envelopes = new Map<string, any>()
+    registry.ctx.custody = {
+      coordinated: false, refreshStatus: async () => {}, status: () => ({ used: 0, limit: 20, allOffline: false }), historySources: () => ['memory-fixture'],
+      ensureDurable: async (e: any) => { envelopes.set(e.eventId, structuredClone(e)) }, ledger: { hasCustodyReceipt: () => true }, notifyCommitted() {},
+      readPublished: async (_owner: string, _room: string, id: string) => envelopes.get(id),
+    }
+    group.meta.storageMode = 'custody-v1'
+    expect(await run('send', '托管消息', '--room', 'room')).toContain('已发')
+    expect(group.msgs.at(-1)).toMatchObject({ custodyStored: true, ct: '', messageClass: 'text' })
+    expect(await run('read', '--room', 'room')).toContain('托管消息')
+    const memberId = JSON.parse(readFileSync(join(store, 'room.json'), 'utf8')).memberId
+    expect(group.members.get(memberId).explicitReadUpTo).toBe(1)
+  } finally { await f.close() }
+})

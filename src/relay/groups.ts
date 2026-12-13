@@ -1406,6 +1406,7 @@ export class GroupRegistry {
       }
       if (!peer && p.cooperation !== undefined) { this.reply(src, err('not_member', '普通消息不可冒充协作事件'), env.reqId); return }
     }
+    if (m.guest && p.ct.length > GROUP_LIMITS.plaintextMaxChars * 2) { this.reply(src, err('too_large', '正文超限'), env.reqId); return }
     if(g.meta.storageMode==='custody-v1') {
       void this.doPostCustody(src,g,m,p,env).catch(error=>this.reply(src,err(error instanceof CustodyError?error.code:'storage_error',String(error)),env.reqId))
       return
