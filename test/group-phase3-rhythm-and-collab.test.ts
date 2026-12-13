@@ -22,8 +22,8 @@ async function until(fn: () => boolean) {
   expect(fn()).toBe(true)
 }
 
-test('Phase 3.1: @other-bot skips Router with 0 LLM calls, and bot-to-bot chatter brake stops peer loops until a human speaks', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'phase3-brake-'))
+test('Phase 3.1: unrelated bot messages skip Router, while addressed peers can continue beyond three reply turns', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phase3-peer-turns-'))
   const store = new BotRuntimeStore(join(dir, 'rt.sqlite'))
   const bot: RuntimeBot = {
     botId: 'bot-a', name: 'A', groupId: 'dm', ownerPhoneId: 'owner', directory: dir, sourceCwd: dir,
@@ -31,9 +31,10 @@ test('Phase 3.1: @other-bot skips Router with 0 LLM calls, and bot-to-bot chatte
     permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'allow', execute: 'allow', commanders: 'owner', allowedPhoneIds: [] },
   }
   let routerTurns = 0
+  let sentReplies = 0
   const runtime = new BotRuntimeService({
-    store, rootDir: dir, getBot: () => bot, tickMs: 100000, routerQuietMs: 0, routerMaxWaitMs: 0, maxBotToBotTurns: 2,
-    sendReply: async () => {},
+    store, rootDir: dir, getBot: () => bot, tickMs: 100000, routerQuietMs: 0, routerMaxWaitMs: 0,
+    sendReply: async () => { sentReplies++ },
     checkAccess: async () => { throw new Error('unused') },
     openTools: () => { throw new Error('unused') },
     createClient: (_role, options) => ({
@@ -76,19 +77,19 @@ test('Phase 3.1: @other-bot skips Router with 0 LLM calls, and bot-to-bot chatte
   expect(routerTurns).toBe(0)
   expect(store.inbox(peerGreeting.id)?.decision).toMatchObject({ action: 'silent', reason: 'unaddressed_peer_bot' })
 
-  // 3) Explicitly @mentioned peer bot ping-pong: allowed for maxBotToBotTurns=2, then 3rd consecutive peer ping-pong is hard-braked!
-  const b1 = runtime.receive('bot-a', { groupId: 'g', seq: 3, senderId: 'bot-b', memberId: 'm-b', author: 'bot', text: '@A 我改好了', createdAt: 3, conversationEpoch: 1, sourceMessageRef: 'g:3', mentioned: true, groupAddressing: { botIds: ['bot-a'], all: false } })
-  await until(() => store.inbox(b1.id)?.state === 'routed')
-  const b2 = runtime.receive('bot-a', { groupId: 'g', seq: 4, senderId: 'bot-b', memberId: 'm-b', author: 'bot', text: '@A 你也看看', createdAt: 4, conversationEpoch: 1, sourceMessageRef: 'g:4', mentioned: true, groupAddressing: { botIds: ['bot-a'], all: false } })
-  await until(() => store.inbox(b2.id)?.state === 'routed')
-  expect(routerTurns).toBe(2)
+  // 3) Six consecutive addressed peer messages all reach Router and deliver replies without human intervention.
+  for (let round = 1; round <= 6; round++) {
+    const seq = round + 2
+    const input = runtime.receive('bot-a', { groupId: 'g', seq, senderId: 'bot-b', memberId: 'm-b', author: 'bot', text: `@A 核对第 ${round} 项`, createdAt: seq, conversationEpoch: 1, sourceMessageRef: `g:${seq}`, mentioned: true, groupAddressing: { botIds: ['bot-a'], all: false } })
+    await until(() => store.inbox(input.id)?.state === 'routed')
+    expect(routerTurns).toBe(round)
+    expect(store.inbox(input.id)?.decision).toMatchObject({ action: 'reply', replies: ['收到！'] })
+    await until(() => store.replies('bot-a').some(reply => reply.inputId === input.id && reply.state === 'sent'))
+    expect(sentReplies).toBe(round)
+    expect(store.replies('bot-a').filter(reply => reply.inputId === input.id)).toMatchObject([{ author: 'router', groupId: 'g', text: '收到！', state: 'sent' }])
+  }
 
-  const b3 = runtime.receive('bot-a', { groupId: 'g', seq: 5, senderId: 'bot-b', memberId: 'm-b', author: 'bot', text: '@A 再聊一句', createdAt: 5, conversationEpoch: 1, sourceMessageRef: 'g:5', mentioned: true, groupAddressing: { botIds: ['bot-a'], all: false } })
-  await until(() => store.inbox(b3.id)?.state === 'routed')
-  expect(routerTurns).toBe(2) // Hard braked, 0 LLM call!
-  expect(store.inbox(b3.id)?.decision).toMatchObject({ action: 'silent', reason: 'bot_chatter_limit_reached' })
-
-  // 4) A verified collaboration-graph commander bot wakes bot-a even without @mention and bypasses chatter brake.
+  // 4) A verified collaboration-graph commander bot still wakes bot-a without @mention.
   runtime.configureGroupChat({
     verifyGroupObservation: () => true,
     publishActivity: async () => {},
@@ -102,14 +103,14 @@ test('Phase 3.1: @other-bot skips Router with 0 LLM calls, and bot-to-bot chatte
       },
     }),
   })
-  const cmd = runtime.receive('bot-a', { groupId: 'g', seq: 6, senderId: 'bot-lead', memberId: 'm-lead', author: 'bot', text: '同步一下测试进度', createdAt: 6, conversationEpoch: 1, sourceMessageRef: 'g:6', mentioned: false, groupAddressing: { botIds: [], all: false } })
+  const cmd = runtime.receive('bot-a', { groupId: 'g', seq: 9, senderId: 'bot-lead', memberId: 'm-lead', author: 'bot', text: '同步一下测试进度', createdAt: 9, conversationEpoch: 1, sourceMessageRef: 'g:9', mentioned: false, groupAddressing: { botIds: [], all: false } })
   await until(() => store.inbox(cmd.id)?.state === 'routed')
-  expect(routerTurns).toBe(3)
+  expect(routerTurns).toBe(7)
 
-  // 5) A new human message resets the chatter brake.
-  const h1 = runtime.receive('bot-a', { groupId: 'g', seq: 7, senderId: 'owner', memberId: 'm-owner', author: 'human', text: '继续讨论', createdAt: 7, conversationEpoch: 1, sourceMessageRef: 'g:7', groupAddressing: { botIds: [], all: false } })
+  // 5) Human messages continue to route normally.
+  const h1 = runtime.receive('bot-a', { groupId: 'g', seq: 10, senderId: 'owner', memberId: 'm-owner', author: 'human', text: '继续讨论', createdAt: 10, conversationEpoch: 1, sourceMessageRef: 'g:10', groupAddressing: { botIds: [], all: false } })
   await until(() => store.inbox(h1.id)?.state === 'routed')
-  expect(routerTurns).toBe(4)
+  expect(routerTurns).toBe(8)
 })
 
 test('Phase 3.2: sibling bot bubble does not supersede an in-flight turn, while multi-room RouterSession LRU reuses sessions across DM <-> group', async () => {
