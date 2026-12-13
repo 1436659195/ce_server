@@ -606,7 +606,7 @@ export function createRelayServer(
           return
         }
         guestFails.delete(ip)
-        const sync = await registry.callAsGuest({ op: 'group-sync', groupId: r.groupId, reqId, payload: { groupId: r.groupId, memberId: r.memberId, afterSeq: 0, markRead: false, limit: 1 } })
+        const sync = await registry.callAsGuest({ op: 'group-sync', groupId: r.groupId, reqId, payload: { storageVersion: 1, groupId: r.groupId, memberId: r.memberId, afterSeq: 0, markRead: false, limit: 1 } })
         const seq = (sync.data as { seq?: number } | undefined)?.seq ?? 0
         json({ ok: true, groupId: r.groupId, memberId: r.memberId, groupName: r.groupName, seq, ...registry.getGuestSyncExtras(r.groupId, r.memberId) })
         return
@@ -622,11 +622,11 @@ export function createRelayServer(
         return
       }
       if (kind === 'post') {
-        json(await registry.callAsGuest({ op: 'group-post', groupId: seat.groupId, reqId, payload: { storageVersion: 1, protocol: num(body.protocol), membershipEpoch: num(body.membershipEpoch), keyEpoch: num(body.keyEpoch), ct: str(body.ct), opKey: str(body.opKey) || undefined, readUpTo: num(body.readUpTo) ?? 0, replyTo: num(body.replyTo), mentions: Array.isArray(body.mentions) ? (body.mentions as unknown[]).map(String) : undefined, memberId: seat.memberId } }))
+        json(await registry.callAsGuest({ op: 'group-post', groupId: seat.groupId, reqId, payload: { storageVersion: 1, ...(body.readMode === 'explicit' ? { readMode: 'explicit' as const } : {}), messageClass: 'text' as const, protocol: num(body.protocol), membershipEpoch: num(body.membershipEpoch), keyEpoch: num(body.keyEpoch), ct: str(body.ct), opKey: str(body.opKey) || undefined, readUpTo: num(body.readUpTo) ?? 0, replyTo: num(body.replyTo), mentions: Array.isArray(body.mentions) ? (body.mentions as unknown[]).map(String) : undefined, memberId: seat.memberId } }))
         return
       }
       if (kind === 'ack') {
-        json(await registry.callAsGuest({ op: 'group-ack', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId, upToSeq: num(body.upToSeq) ?? 0 } }))
+        json(await registry.callAsGuest({ op: 'group-ack', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId, upToSeq: num(body.upToSeq) ?? 0, ...(body.readMode === 'explicit' ? { readMode: 'explicit' as const, seqs: Array.isArray(body.seqs) ? body.seqs as number[] : [], reason: 'context_read' as const } : {}) } }))
         return
       }
       if (kind === 'leave') {
