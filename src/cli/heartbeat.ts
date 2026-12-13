@@ -5,9 +5,12 @@
  * 处理器 → 指数退避重连 → 带 cid 回原 sid,手机配对不失效。
  * 依赖对端为标准 WS(relay 用 ws 库自动回 pong;ws 服务端 ping 时本端也自动回 pong)。
  */
+import { connectionEvent, connectionError } from '../shared/connection-diagnostics'
+
 export class Heartbeat {
   private timer: ReturnType<typeof setInterval> | null = null
   private missed = 0
+  private lastPongAt = 0
 
   constructor(
     private ws: {
@@ -17,9 +20,9 @@ export class Heartbeat {
       /** ws 库 WebSocket 有 readyState(1=OPEN);测试假对象可不带(undefined → 不 guard) */
       readyState?: number
     },
-    private opts: { intervalMs?: number; maxMissed?: number } = {}
+    private opts: { intervalMs?: number; maxMissed?: number; connectionId?: string; leg?: string } = {}
   ) {
-    this.ws.on('pong', () => (this.missed = 0))
+    this.ws.on('pong', () => { this.missed = 0; this.lastPongAt = Date.now() })
     this.ws.on('close', () => this.stop())
     this.timer = setInterval(() => this.tick(), this.opts.intervalMs ?? 30_000)
   }
@@ -31,6 +34,7 @@ export class Heartbeat {
     if (this.ws.readyState !== undefined && this.ws.readyState !== 1) return
     const maxMissed = this.opts.maxMissed ?? 2
     if (this.missed >= maxMissed) {
+      connectionEvent('heartbeat.timeout', { connectionId: this.opts.connectionId, leg: this.opts.leg, missed: this.missed, maxMissed, intervalMs: this.opts.intervalMs ?? 30_000, lastPongAt: this.lastPongAt || null, readyState: this.ws.readyState }, true)
       console.log('[ce] 心跳超时,重连')
       this.stop()
       this.ws.terminate()
@@ -39,7 +43,8 @@ export class Heartbeat {
     try {
       this.ws.ping()
       this.missed++
-    } catch {
+    } catch (error) {
+      connectionEvent('heartbeat.error', { connectionId: this.opts.connectionId, leg: this.opts.leg, ...connectionError(error) }, true)
       // 发送抛错 = 连接已坏,同判死
       console.log('[ce] 心跳 ping 异常,重连')
       this.stop()

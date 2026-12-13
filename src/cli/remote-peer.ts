@@ -7,6 +7,8 @@
  * 只做通道:发请求、收响应、收终端输出。凭证和「在哪台机器上干活」由 remote-shell.ts 管。
  */
 import WebSocket from 'ws'
+import { randomUUID } from 'node:crypto'
+import { connectionEvent, connectionError, relayAddress } from '../shared/connection-diagnostics'
 import { generateKeyPair, open, seal, sharedSecret, type KeyPair } from '../shared/crypto'
 import { decodeFrame, encodeFrame, FrameType, type Frame } from '../shared/frame'
 import { Heartbeat } from './heartbeat'
@@ -95,13 +97,12 @@ export class RemotePeer {
   /** 连接状态:对端离线(中继通知)、连接断开。 */
   onState: (state: Exclude<RemotePeerState, 'connected'>) => void = () => {}
 
-  private constructor(private readonly ws: WebSocket, kp: KeyPair, cliPub: Uint8Array) {
+  private constructor(private readonly ws: WebSocket, kp: KeyPair, cliPub: Uint8Array, readonly connectionId: string) {
     this.kp = kp
     this.sharedKey = sharedSecret(kp.privateKey, cliPub)
     ws.on('message', (raw) => this.onMessage(raw))
-    ws.on('close', () => this.shutdown('连接已断开'))
     ws.on('error', () => this.shutdown('连接出错'))
-    this.heartbeat = new Heartbeat(ws)
+    this.heartbeat = new Heartbeat(ws, { connectionId, leg: 'remote-relay' })
   }
 
   /** 本次连接的临时公钥(base64)。 */
@@ -115,14 +116,22 @@ export class RemotePeer {
   /** 连上、握手,并等第一个请求的响应确认握手成功。 */
   static async connect(ticket: RemoteTicket, opts: { timeoutMs?: number } = {}): Promise<RemotePeer> {
     const timeoutMs = opts.timeoutMs ?? 15_000
+    const connectionId = randomUUID()
+    const startedAt = Date.now()
+    const context = { connectionId, targetSid: ticket.sid, peerId: ticket.peerId, relay: relayAddress(ticket.relayUrl) }
+    connectionEvent('remote.connecting', { ...context, timeoutMs }, true)
     const url = `${ticket.relayUrl}/${ticket.sid}?token=${encodeURIComponent(ticket.token)}&phoneId=${encodeURIComponent(ticket.peerId)}`
     const ws = new WebSocket(url)
+    ws.on('close', (code, reason) => connectionEvent('remote.closed', { ...context, code, reason: reason.toString(), durationMs: Date.now() - startedAt }, true))
+    ws.on('error', error => connectionEvent('remote.error', { ...context, ...connectionError(error) }, true))
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
+        connectionEvent('remote.connect_timeout', { ...context, readyState: ws.readyState, timeoutMs }, true)
         ws.terminate()
         reject(new RemotePeerError('连接中继超时', 'connect'))
       }, timeoutMs)
       ws.once('open', () => {
+        connectionEvent('remote.opened', { ...context, elapsedMs: Date.now() - startedAt })
         clearTimeout(timer)
         resolve()
       })
@@ -131,7 +140,8 @@ export class RemotePeer {
         reject(new RemotePeerError('连不上中继', 'connect'))
       })
     })
-    const peer = new RemotePeer(ws, generateKeyPair(), unb64(ticket.cliPub))
+    const peer = new RemotePeer(ws, generateKeyPair(), unb64(ticket.cliPub), connectionId)
+    ws.on('close', () => peer.shutdown('连接已断开'))
     // 握手:明文,只带临时公钥和证明
     ws.send(dec.decode(encodeFrame({
       type: FrameType.Control,
@@ -141,7 +151,9 @@ export class RemotePeer {
       const response = await peer.rpc<{ ok: boolean; data?: unknown; error?: string }>({ op: ticket.collaboration ? 'remoteGrantStatus' : 'listTerminals' }, timeoutMs)
       if (!response.ok) throw new RemotePeerError(response.error ?? '提供端拒绝授权确认', 'rejected')
       if (ticket.collaboration) peer.confirmedStatus = confirmedGrantStatus(ticket, response.data)
+      connectionEvent('remote.authenticated', { ...context, elapsedMs: Date.now() - startedAt }, true)
     } catch (error) {
+      connectionEvent('remote.handshake_failed', { ...context, ...connectionError(error) }, true)
       peer.close()
       throw error
     }
@@ -155,6 +167,7 @@ export class RemotePeer {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(reqId)
+        connectionEvent('remote.rpc_timeout', { connectionId: this.connectionId, reqId, op: String(req.op), timeoutMs }, true)
         reject(new RemotePeerError(`请求超时:${String(req.op)}`, 'timeout'))
       }, timeoutMs)
       this.pending.set(reqId, { resolve: (v) => resolve(v as T), reject, timer })
@@ -181,6 +194,7 @@ export class RemotePeer {
   close(): void {
     if (this.closed) return
     this.closed = true
+    connectionEvent('remote.closing', { connectionId: this.connectionId, initiatedBy: 'local', pendingRequests: this.pending.size }, true)
     this.heartbeat?.stop()
     try {
       this.ws.close()
@@ -218,7 +232,10 @@ export class RemotePeer {
       // 中继的明文通知:cliLeft = 对端离线
       try {
         const notice = JSON.parse(dec.decode(bytes)) as { type?: string }
-        if (notice.type === 'cliLeft' && !this.closed) this.onState('offline')
+        if (notice.type === 'cliLeft' && !this.closed) {
+          connectionEvent('remote.peer_offline', { connectionId: this.connectionId }, true)
+          this.onState('offline')
+        }
       } catch {
         /* 非法帧 → 忽略 */
       }
@@ -232,6 +249,7 @@ export class RemotePeer {
           return ''
         }
       })()
+      connectionEvent('remote.authorization_rejected', { connectionId: this.connectionId, reason }, true)
       this.rejectAll(new RemotePeerError(`远程授权被拒绝(${reason})`, 'rejected'))
       return
     }

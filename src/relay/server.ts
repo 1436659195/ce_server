@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs'
 import type { Socket } from 'node:net'
 import { WebSocketServer, WebSocket } from 'ws'
 import { Hub, type RelayWS } from './hub'
+import { randomUUID } from 'node:crypto'
+import { connectionEvent, connectionError } from '../shared/connection-diagnostics'
 
 /** 把 install.ps1 模板里的 __RELAY_URL__ 替换成实际中继 ws 地址(按请求 Host 注入)。纯函数,可单测。 */
 export function renderInstallScript(template: string, relayWs: string): string {
@@ -374,8 +376,14 @@ export function createRelayServer(
 
   // 心跳默认值(生产 30s/2;测试经 opts.heartbeat 注入小值)
   const hb = opts?.heartbeat ?? { intervalMs: 30_000, maxMissed: 2 }
+  const contexts = new WeakMap<WebSocket, Record<string, unknown>>()
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+    const openedAt = Date.now()
+    const context: Record<string, unknown> = { connectionId: randomUUID(), remoteAddress: req.socket.remoteAddress }
+    contexts.set(ws, context)
+    ws.on('close', (code, reason) => connectionEvent('relay.client_closed', { ...context, code, reason: reason.toString(), durationMs: Date.now() - openedAt }, true))
+    ws.on('error', error => connectionEvent('relay.client_error', { ...context, ...connectionError(error) }, true))
     // 畸形 upgrade 路径(如 "//")同样会让 new URL 抛 ERR_INVALID_URL → 崩进程,拒掉并记来源。
     let u: URL
     try {
@@ -388,11 +396,14 @@ export function createRelayServer(
     startHeartbeat(ws)
     const path = u.pathname.replace(/\/+$/, '') // 去尾斜杠:'/' → ''
     const token = u.searchParams.get('token') ?? ''
+    context.role = path === '' || path === '/register' ? 'cli' : path === '/guest' ? 'guest' : 'phone'
+    connectionEvent('relay.client_accepted', context)
 
     if (path === '' || path === '/register') {
       // 注册限流:防匿名 cid 刷。正常 ce 重连复用 cid,远低于上限。
       const ip = req.socket.remoteAddress ?? '?'
       if (!allowRegister(ip)) {
+        connectionEvent('relay.registration_rejected', { ...context, reason: 'rate_limited' }, true)
         ws.send(JSON.stringify({ type: 'error', reason: '注册过于频繁,稍后再试' }), () => ws.close())
         return
       }
@@ -400,6 +411,8 @@ export function createRelayServer(
       // 旧 ce 无 cid → 临时匿名(每次新 sid,退化为旧行为)。
       const cid = u.searchParams.get('cid') ?? 'anon-' + Math.random().toString(36).slice(2, 12)
       const { sid, token: tok } = hub.register(cid, ws as RelayWS)
+      Object.assign(context, { cid, sid })
+      connectionEvent('relay.client_registered', context, true)
       ws.send(JSON.stringify({ type: 'registered', sid, token: tok }))
       wire(ws)
     } else if (path === '/guest') {
@@ -422,6 +435,7 @@ export function createRelayServer(
         }
         const r = hub.guestJoin(ws as RelayWS, code)
         if (!r.ok) {
+          connectionEvent('relay.guest_rejected', { ...context, reason: r.error }, true)
           noteGuestFail(ip)
           ws.send(JSON.stringify({ type: 'error', reason: r.error }), () => ws.close())
           return
@@ -435,7 +449,9 @@ export function createRelayServer(
       // phoneId 为手机持久身份(多 phone 共连路由用);老 phone 无 phoneId → 匿名(退化可用)
       const sid = path.startsWith('/') ? path.slice(1) : path
       const phoneId = u.searchParams.get('phoneId') ?? 'anon-' + Math.random().toString(36).slice(2, 12)
+      Object.assign(context, { sid, peerId: phoneId })
       const ok = hub.joinPhone(sid, token, ws as RelayWS, phoneId)
+      connectionEvent(ok ? 'relay.peer_joined' : 'relay.peer_rejected', { ...context, ...(ok ? {} : { reason: 'bad_token_or_unknown_session' }) }, !ok)
       if (ok) {
         console.log(`[relay] phone 加入 sid=${sid.slice(0, 8)}… phoneId=${phoneId}`)
         ws.send(JSON.stringify({ type: 'joined' }))
@@ -460,6 +476,7 @@ export function createRelayServer(
       try {
         hub.onMessage(ws as RelayWS, data.toString())
       } catch (e) {
+        connectionEvent('relay.message_error', { ...contexts.get(ws), ...connectionError(e) }, true)
         console.error('[relay] onMessage 异常(已兜底,不断连接):', e)
       }
     })
@@ -467,6 +484,7 @@ export function createRelayServer(
       try {
         hub.onClose(ws as RelayWS)
       } catch (e) {
+        connectionEvent('relay.cleanup_error', { ...contexts.get(ws), ...connectionError(e) }, true)
         console.error('[relay] onClose 异常(已兜底):', e)
       }
     })
@@ -477,9 +495,11 @@ export function createRelayServer(
    *  pong 归零;ping 发送抛错同判死(连接已坏)。close 时清定时器,防泄漏/防对死对象继续 ping。 */
   function startHeartbeat(ws: WebSocket): void {
     let missed = 0
-    ws.on('pong', () => { missed = 0;hub.onPong(ws as RelayWS) })
+    let lastPongAt = 0
+    ws.on('pong', () => { missed = 0;lastPongAt = Date.now();hub.onPong(ws as RelayWS) })
     const t = setInterval(() => {
       if (missed >= hb.maxMissed) {
+        connectionEvent('heartbeat.timeout', { ...contexts.get(ws), leg: 'relay-client', missed, intervalMs: hb.intervalMs, maxMissed: hb.maxMissed, lastPongAt: lastPongAt || null }, true)
         console.log('[relay] 心跳判死(terminate)')
         clearInterval(t)
         ws.terminate()
@@ -488,7 +508,8 @@ export function createRelayServer(
       try {
         ws.ping()
         missed++
-      } catch {
+      } catch (error) {
+        connectionEvent('heartbeat.error', { ...contexts.get(ws), leg: 'relay-client', ...connectionError(error) }, true)
         console.log('[relay] 心跳 ping 异常,判死(terminate)')
         clearInterval(t)
         ws.terminate()

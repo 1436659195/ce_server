@@ -5,12 +5,14 @@
  */
 import { stripAnsi } from '../ansi'
 import { RemotePeer, type RemoteTicket } from '../remote-peer'
+import { connectionEvent } from '../../shared/connection-diagnostics'
 export type { RemoteTicket } from '../remote-peer'
 
 const terminalText = (text: string) => stripAnsi(text.replace(/\x1b\[\d+;1[Hf]/g, '\n')).replace(/\r/g, '')
 
 /** 通道的最小形状:真实实现是 RemotePeer,测试用假对象。 */
 export interface RemoteChannel {
+  readonly connectionId?: string
   readonly isOpen: boolean
   rpc<T = unknown>(req: Record<string, unknown>, timeoutMs?: number): Promise<T>
   attach(name: string, finger: string | undefined, rows: number, cols: number): void
@@ -334,6 +336,7 @@ export class RemoteShellSession {
 
   /** 连接断了、授权撤销、终端没了:进行中的命令结果未知,会话不再可用。 */
   private breakOff(reason: string): void {
+    if (!this.broken) connectionEvent('remote.session_ended', { connectionId: this.peer.connectionId, terminal: this.name, opId: this.current?.opId, commandRunning: !!this.current && !this.current.done, reason }, true)
     this.broken ??= `${reason},远程会话已结束`
     const op = this.current
     if (op && !op.done) {

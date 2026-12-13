@@ -3,6 +3,9 @@ import { fileURLToPath } from 'node:url'
 import { createRelayServer } from './server'
 import { Hub, deriveStateKey } from './hub'
 import { configuredMessagingControl } from './messaging/control'
+import { connectionEvent, connectionError, startConnectionDiagnostics } from '../shared/connection-diagnostics'
+
+startConnectionDiagnostics({ component: 'relay' })
 
 // 日志统一带本地时间戳:relay.log 原先无时间戳,故障窗口只能靠文件 mtime 猜(9-19 事故排查痛点)。
 const ts = (): string => {
@@ -80,6 +83,7 @@ const { server, close } = createRelayServer(hub, {
   guestInstallPath: join(here, '..', '..', 'scripts', 'guest-install.md'),
   publicUrl,
 })
+server.on('listening', () => connectionEvent('relay.listening', { port, tls: !!tlsCert, heartbeatIntervalMs: 30_000, maxMissed: 2 }, true))
 if (bindHost) {
   server.listen(port, bindHost, () => {
     console.log(`[relay] listening on ${bindHost}:${port}${tlsCert ? ' (wss/TLS)' : ' (ws)'}`)
@@ -93,18 +97,21 @@ if (bindHost) {
 // 优雅退出(SIGINT 手动 Ctrl+C;SIGTERM 是 systemd/docker 停服务发的信号,原先没接会变强杀)
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
+    connectionEvent('run.stopping', { signal: sig }, true)
     close().then(() => process.exit(0))
   })
 }
 
 // 兜底①:Promise 漏接(最常见的「小意外带崩全场」源)→ 记日志,不退出,保住在用连接。
 process.on('unhandledRejection', (reason) => {
+  connectionEvent('run.unhandled_rejection', connectionError(reason), true)
   console.error('[relay] ⚠ unhandledRejection(已兜底,不退出):', reason)
 })
 
 // 兜底②:未捕获异常 → 进程状态可能已损坏,记日志后优雅退出,交 systemd 拉起(hub 源头已 try/catch,
 // 能到这里属罕见漏网;继续跑有数据错乱风险,故退出而非硬扛)。
 process.on('uncaughtException', (err) => {
+  connectionEvent('run.uncaught_exception', connectionError(err), true)
   console.error('[relay] ✗ uncaughtException(将退出,由 systemd 拉起):', err)
   close().finally(() => process.exit(1))
 })
