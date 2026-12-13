@@ -559,6 +559,12 @@ export function createRelayServer(
     }
   })
 
+  hub.groups?.onKeyRotated(groupId => {
+    for (const w of waiters.get(groupId) ?? []) {
+      if (hub.groups?.getGuestSyncExtras(groupId, w.memberId)?.keySlot) w.wake()
+    }
+  })
+
   const handleGuestApi = (req: IncomingMessage, res: ServerResponse, kind: string): void => {
     const ip = req.socket.remoteAddress ?? '?'
     const json = (r: unknown): void => {
@@ -592,7 +598,7 @@ export function createRelayServer(
           return
         }
         const shim = { send: () => {} }
-        const r = registry.guestHelloAgent(str(body.code), str(body.name), body.platform ? str(body.platform) : undefined, shim)
+        const r = registry.guestHelloAgent(str(body.code), str(body.name), body.platform ? str(body.platform) : undefined, shim, body.pubKey === undefined ? undefined : str(body.pubKey))
         registry.onClose(shim)
         if (!r.ok) {
           noteGuestFail(ip)
@@ -602,7 +608,7 @@ export function createRelayServer(
         guestFails.delete(ip)
         const sync = await registry.callAsGuest({ op: 'group-sync', groupId: r.groupId, reqId, payload: { groupId: r.groupId, memberId: r.memberId, afterSeq: 0, markRead: false, limit: 1 } })
         const seq = (sync.data as { seq?: number } | undefined)?.seq ?? 0
-        json({ ok: true, groupId: r.groupId, memberId: r.memberId, groupName: r.groupName, seq })
+        json({ ok: true, groupId: r.groupId, memberId: r.memberId, groupName: r.groupName, seq, ...registry.getGuestSyncExtras(r.groupId, r.memberId) })
         return
       }
       const seat = registry.resolveAgentSeat(str(body.code), str(body.memberId))
@@ -611,11 +617,12 @@ export function createRelayServer(
         return
       }
       if (kind === 'sync') {
-        json(await registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId, payload: { groupId: seat.groupId, memberId: seat.memberId, afterSeq: num(body.afterSeq) ?? 0, markRead: body.markRead !== false, limit: num(body.limit) ?? 200 } }))
+        const r = await registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId, payload: { storageVersion: 1, groupId: seat.groupId, memberId: seat.memberId, afterSeq: num(body.afterSeq) ?? 0, markRead: body.markRead !== false, limit: num(body.limit) ?? 200 } })
+        json({ ...r, ...(r.ok ? { data: { ...(r.data as object), ...registry.getGuestSyncExtras(seat.groupId, seat.memberId) } } : {}) })
         return
       }
       if (kind === 'post') {
-        json(await registry.callAsGuest({ op: 'group-post', groupId: seat.groupId, reqId, payload: { ct: str(body.ct), opKey: str(body.opKey) || undefined, readUpTo: num(body.readUpTo) ?? 0, replyTo: num(body.replyTo), mentions: Array.isArray(body.mentions) ? (body.mentions as unknown[]).map(String) : undefined, memberId: seat.memberId } }))
+        json(await registry.callAsGuest({ op: 'group-post', groupId: seat.groupId, reqId, payload: { storageVersion: 1, protocol: num(body.protocol), membershipEpoch: num(body.membershipEpoch), keyEpoch: num(body.keyEpoch), ct: str(body.ct), opKey: str(body.opKey) || undefined, readUpTo: num(body.readUpTo) ?? 0, replyTo: num(body.replyTo), mentions: Array.isArray(body.mentions) ? (body.mentions as unknown[]).map(String) : undefined, memberId: seat.memberId } }))
         return
       }
       if (kind === 'ack') {
@@ -629,12 +636,13 @@ export function createRelayServer(
       if (kind === 'inbox') {
         const afterSeq = num(body.afterSeq) ?? 0
         const waitSec = Math.min(Math.max(num(body.waitSec) ?? 0, 0), 25)
-        const check = async (): Promise<{ idle: boolean; msgs?: unknown; seq?: number }> => {
-          const r = await registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId: 'h_' + Math.random().toString(36).slice(2, 10), payload: { groupId: seat.groupId, memberId: seat.memberId, afterSeq, markRead: false, limit: 200 } })
+        const check = async (): Promise<{ idle: boolean; msgs?: unknown; seq?: number; meta?: { keyEpoch?: number }; keySlot?: string }> => {
+          const r = await registry.callAsGuest({ op: 'group-sync', groupId: seat.groupId, reqId: 'h_' + Math.random().toString(36).slice(2, 10), payload: { storageVersion: 1, groupId: seat.groupId, memberId: seat.memberId, afterSeq, markRead: false, limit: 200 } })
           if (!r.ok) return { idle: true }
           const all = (r.data as { msgs?: Array<{ from: { memberId: string } }>; seq: number }).msgs ?? []
           const fresh = all.filter((m) => m.from.memberId !== seat.memberId)
-          return fresh.length ? { idle: false, msgs: all, seq: (r.data as { seq: number }).seq } : { idle: true }
+          const extras = registry.getGuestSyncExtras(seat.groupId, seat.memberId)
+          return { ...extras, idle: !fresh.length && !(extras?.keySlot && extras.meta.keyEpoch !== num(body.keyEpoch)), msgs: all, seq: (r.data as { seq: number }).seq }
         }
         const first = await check()
         if(!registry.resolveAgentSeat(str(body.code),str(body.memberId)).ok){
@@ -646,23 +654,26 @@ export function createRelayServer(
           return
         }
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
+          let settled = false
+          const finish = () => {
+            if (settled) return false
+            settled = true
+            clearTimeout(timer)
             waiters.get(seat.groupId)?.delete(waiter)
-            json({ ok: true, data: { idle: true } })
-            resolve()
-          }, waitSec * 1000)
+            return true
+          }
+          const timer = setTimeout(() => waiter.wake(), waitSec * 1000)
           const waiter = {
             afterSeq,
             memberId: seat.memberId,
             wake: () => { void (async()=>{
-              clearTimeout(timer)
-              waiters.get(seat.groupId)?.delete(waiter)
-              json({ ok: true, data: await check() })
+              if (!finish()) return
+              const data = await check()
+              json(registry.resolveAgentSeat(str(body.code), str(body.memberId)).ok ? { ok: true, data } : { ok: false, error: { code: 'not_member', message: '外部 agent 接入已被撤销' } })
               resolve()
             })().catch(()=>resolve()) },
             revoke: () => {
-              clearTimeout(timer)
-              waiters.get(seat.groupId)?.delete(waiter)
+              if (!finish()) return
               json({ ok: false, error: { code: 'not_member', message: '外部 agent 接入已被撤销' } })
               resolve()
             },
@@ -673,6 +684,9 @@ export function createRelayServer(
             waiters.set(seat.groupId, set)
           }
           set.add(waiter)
+          res.on('close', () => { if (finish()) resolve() })
+          if (!registry.resolveAgentSeat(str(body.code), str(body.memberId)).ok) waiter.revoke()
+          else void check().then(data => { if (!data.idle) waiter.wake() })
         })
         return
       }
