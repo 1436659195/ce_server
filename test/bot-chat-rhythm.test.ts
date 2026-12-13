@@ -163,10 +163,10 @@ test('模型判断期间旧气泡已被Worker淘汰，重复取消仍可提交�
   expect(f.store.inbox(next.id)?.state).toBe('routed'); expect(f.sent[0].text).toBe('你说。')
 })
 
-test('默认安静期是 3 秒，最长等 12 秒', async () => {
-  expect(ROUTER_QUIET_MS).toBe(3_000); expect(ROUTER_MAX_WAIT_MS).toBe(12_000)
+test('默认安静期是 1 秒，最长等 12 秒', async () => {
+  expect(ROUTER_QUIET_MS).toBe(1_000); expect(ROUTER_MAX_WAIT_MS).toBe(12_000)
   const f = fixture('defaults'); f.send('在吗')
-  await Bun.sleep(2_300); expect(f.turns).toHaveLength(0)
+  await Bun.sleep(300); expect(f.turns).toHaveLength(0)
   await until(() => f.turns.length === 1)
   await f.turns[0].decide({ action: 'reply', replies: ['在。'] }); f.turns[0].finish()
 })
