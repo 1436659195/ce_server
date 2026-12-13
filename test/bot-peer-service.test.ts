@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { BotRuntimeService, type RuntimeClientOptions } from '../src/cli/bot-runtime/service'
@@ -11,7 +11,7 @@ import { silentMemoryClient } from './helpers/model-client'
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })
 async function until(check: () => boolean) { for (let i = 0; i < 300 && !check(); i++) await Bun.sleep(5); expect(check()).toBe(true) }
-function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>(r => { resolve = r }); return { promise, resolve } }
+function deferred<T>() { let resolve!: (value: T) => void, reject!: (reason: unknown) => void; const promise = new Promise<T>((r,j) => { resolve = r; reject = j }); return { promise, resolve, reject } }
 interface Worker {
   options: RuntimeClientOptions; tools: CodexToolSpec[]; payload: any; threadId: string; turnId: string
   done: ReturnType<typeof deferred<CodexTurn>>; closed: boolean; closing: boolean; closeGate?: ReturnType<typeof deferred<void>>
@@ -79,6 +79,96 @@ async function requestAndWait(f: ReturnType<typeof setup>, delayExit = false) {
   await until(() => f.helper.workers.length === 1)
   return worker
 }
+
+for (const terminal of ['expired', 'cancelled'] as const) test(`queued peer wait reconciles an already ${terminal} request and resumes its original task exactly once`, async () => {
+  let now=Date.now()
+  const clock=spyOn(Date,'now').mockImplementation(()=>now)
+  const f=setup();cleanups.push(async()=>{clock.mockRestore()})
+  const worker=await requestAndWait(f)
+  await until(()=>worker.closed&&f.root.store.runs().some(run=>run.id===f.root.store.task(f.task.id)?.peerWait?.runId&&run.state==='exited'))
+  const request=f.root.store.peers.get('request')!
+  if(terminal==='expired'){now=request.expiresAt+1;f.root.store.peers.recover()}
+  else f.root.store.peers.cancelRoot(request.rootId,'a')
+  expect(f.root.store.peers.get(request.id)?.state).toBe(terminal)
+  expect(f.root.store.task(f.task.id)?.peerWait?.requestId).toBe(request.id)
+  expect(f.root.store.inputs(f.task.id)).toEqual([])
+
+  await (f.root.service as any).pump('a')
+  await until(()=>f.root.workers.length===2)
+  const resumed=f.root.workers[1],fact=f.root.store.inputs(f.task.id)[0]!
+  expect(f.root.store.task(f.task.id)).toMatchObject({id:f.task.id,state:'running',revision:f.task.revision})
+  expect(f.root.store.task(f.task.id)?.peerWait).toBeUndefined()
+  expect(fact).toMatchObject({taskId:f.task.id,author:'bot',kind:'append',peerRequestId:request.id,revision:f.task.revision})
+  expect(fact.text).toMatch(/协作/)
+  expect(fact.text).toMatch(/过期|到期|取消|失效|失败/)
+  expect(resumed.payload.pendingInputs).toEqual(expect.arrayContaining([expect.objectContaining({id:fact.id,text:fact.text})]))
+  expect(resumed.payload.task.id).toBe(f.task.id)
+  for(let i=0;i<3;i++)await (f.root.service as any).pump('a')
+  expect(f.root.store.inputs(f.task.id)).toHaveLength(1)
+  expect(f.root.store.tasks('a')).toHaveLength(1)
+  expect(f.root.workers).toHaveLength(2)
+})
+
+for (const terminal of ['expired', 'cancelled'] as const) test(`a ${terminal} peer wait cannot resume before the old runtime actually exits`, async () => {
+  let now=Date.now()
+  const clock=spyOn(Date,'now').mockImplementation(()=>now)
+  const f=setup();cleanups.push(async()=>{clock.mockRestore()})
+  const worker=await requestAndWait(f,true),waiting=f.root.store.task(f.task.id)!.peerWait!
+  const request=f.root.store.peers.get('request')!
+  if(terminal==='expired'){now=request.expiresAt+1;f.root.store.peers.recover()}
+  else f.root.store.peers.cancelRoot(request.rootId,'a')
+  for(let i=0;i<3;i++)await (f.root.service as any).pump('a')
+  expect(f.root.store.task(f.task.id)?.peerWait).toEqual(waiting)
+  expect(f.root.store.inputs(f.task.id)).toEqual([])
+  expect(f.root.store.runs().find(run=>run.id===waiting.runId)?.state).toBe('draining')
+  expect(f.root.workers).toHaveLength(1)
+
+  worker.closeGate!.resolve()
+  await until(()=>worker.closed&&f.root.store.runs().some(run=>run.id===waiting.runId&&run.state==='exited'))
+  await (f.root.service as any).pump('a')
+  await until(()=>f.root.workers.length===2)
+  expect(f.root.store.task(f.task.id)?.peerWait).toBeUndefined()
+  expect(f.root.store.inputs(f.task.id)).toHaveLength(1)
+})
+
+test('an active peer request keeps its ordinary wait after the old runtime exits',async()=>{
+  const f=setup(),worker=await requestAndWait(f)
+  await until(()=>worker.closed&&f.root.store.runs().some(run=>run.taskId===f.task.id&&run.state==='exited'))
+  const waiting=f.root.store.task(f.task.id)!.peerWait!
+  expect(f.root.store.peers.get('request')?.state).toBe('accepted')
+  for(let i=0;i<3;i++)await (f.root.service as any).pump('a')
+  expect(f.root.store.task(f.task.id)).toMatchObject({state:'queued',peerWait:waiting})
+  expect(f.root.store.inputs(f.task.id)).toEqual([])
+  expect(f.root.workers).toHaveLength(1)
+})
+
+for(const state of ['queued','stopped','completed','unknown'] as const)test(`a persisted peer result reconciles its stale wait only for eligible queued work: ${state}`,async()=>{
+  const f=setup(),worker=await requestAndWait(f)
+  await until(()=>worker.closed&&f.root.store.runs().every(run=>run.state==='exited'))
+  const waiting=f.root.store.task(f.task.id)!.peerWait!,request=f.root.store.peers.get('request')!
+  f.root.store.peers.acceptExternalResult({botId:'b',targetBotId:'a',machineId:'machine-b',groupId:'g',epoch:1},
+    {requestId:request.id,helperTaskId:request.helperTaskId!,resultId:'persisted-result',text:'已经保存的公开核对结果。',digest:request.digest},
+    result=>{f.root.store.acceptExternalPeerResult(result)})
+  const fact=f.root.store.inputs(f.task.id)[0]!
+  expect(fact.text).toBe('已经保存的公开核对结果。')
+  f.root.store.updateTask(f.task.id,{state:state==='unknown'?'queued':state,peerWait:waiting})
+  if(state==='unknown'){
+    const run=f.root.store.runs().find(run=>run.id===waiting.runId)!
+    const {clientExited,...unconfirmed}=run
+    f.root.store.saveRun({...unconfirmed,state:'unknown'})
+  }
+  for(let i=0;i<3;i++)await (f.root.service as any).pump('a')
+  if(state==='queued'){
+    await until(()=>f.root.workers.length===2)
+    expect(f.root.store.task(f.task.id)?.peerWait).toBeUndefined()
+    expect(f.root.workers[1].payload.pendingInputs).toEqual(expect.arrayContaining([expect.objectContaining({id:fact.id,text:fact.text})]))
+  }else{
+    expect(f.root.workers).toHaveLength(1)
+    expect(f.root.store.task(f.task.id)).toMatchObject({state:state==='unknown'?'queued':state,peerWait:waiting})
+  }
+  expect(f.root.store.inputs(f.task.id)).toHaveLength(1)
+  expect(f.root.store.tasks('a')).toHaveLength(1)
+})
 
 for (const invalidation of ['revoked', 'unverified']) test(`remote helper cannot continue when its real human source is ${invalidation} despite a valid lease`, async () => {
   const f = setup(); await requestAndWait(f)
@@ -276,6 +366,61 @@ test('remote second-level requests share the six-request root cap and rejection 
  expect(f.helper.store.task(bTask.id)?.peerWait).toBeUndefined()
  expect(f.root.store.peers.root(parent.rootId)?.used).toBe(6)
  expect(f.helper.store.peers.list()).toEqual([])
+})
+
+test('a rejected external delegation retains the wait until B exits, then resumes with one failure fact',async()=>{
+ const f=setup(['a','b','c']);await requestAndWait(f)
+ const b=f.helper.workers[0]!,bTask=b.payload.task as RuntimeTask,parent=f.root.store.peers.get('request')!
+ const auth={botId:'b',targetBotId:'a',machineId:'machine-b',groupId:'g',epoch:1}
+ for(let i=0;i<5;i++)f.root.store.peers.reserveExternalChild(auth,{id:`rejection-reserved-${i}`,parentRequestId:parent.id,helperTaskId:bTask.id,parentDigest:parent.digest,helperBotId:'c',text:`公开检查${i}`})
+ b.closeGate=deferred<void>()
+ const child=await b.call('work_peer_request',{requestId:'reject-before-exit',helperBotId:'c',text:'根预算用完后的公开检查'}) as {id:string}
+ await b.call('work_await_peer',{requestId:child.id});b.done.resolve({id:b.turnId,status:'completed'})
+ await until(()=>b.closing)
+ const waiting=f.helper.store.task(bTask.id)!.peerWait!
+ await f.deliver()
+ for(let i=0;i<3;i++)await (f.helper.service as any).pump('b')
+ expect(f.helper.store.task(bTask.id)?.peerWait).toEqual(waiting)
+ expect(f.helper.workers).toHaveLength(1)
+ expect(f.helper.store.runs().find(run=>run.id===waiting.runId)?.state).toBe('draining')
+ b.closeGate.resolve();await until(()=>b.closed&&f.helper.store.runs().some(run=>run.id===waiting.runId&&run.state==='exited'))
+ await (f.helper.service as any).pump('b');await until(()=>f.helper.workers.length===2)
+ const facts=f.helper.store.inputs(bTask.id)
+ expect(facts).toHaveLength(1);expect(facts[0].text).toContain('拒绝')
+ expect(f.helper.workers[1].payload.pendingInputs).toEqual(expect.arrayContaining([expect.objectContaining({id:facts[0].id})]))
+ expect(f.helper.store.task(bTask.id)?.peerWait).toBeUndefined()
+ for(let i=0;i<3;i++)await (f.helper.service as any).pump('b')
+ expect(f.helper.store.inputs(bTask.id)).toHaveLength(1)
+ expect(f.helper.workers).toHaveLength(2)
+})
+
+test('an external rejection during unknown exit is preserved without reopening until the owner reconciles',async()=>{
+ const f=setup(['a','b','c']);await requestAndWait(f)
+ const b=f.helper.workers[0]!,bTask=b.payload.task as RuntimeTask,parent=f.root.store.peers.get('request')!
+ const auth={botId:'b',targetBotId:'a',machineId:'machine-b',groupId:'g',epoch:1}
+ for(let i=0;i<5;i++)f.root.store.peers.reserveExternalChild(auth,{id:`unknown-reserved-${i}`,parentRequestId:parent.id,helperTaskId:bTask.id,parentDigest:parent.digest,helperBotId:'c',text:`公开检查${i}`})
+ b.closeGate=deferred<void>()
+ const child=await b.call('work_peer_request',{requestId:'reject-during-recovery',helperBotId:'c',text:'根预算用完后的公开检查'}) as {id:string}
+ await b.call('work_await_peer',{requestId:child.id});b.done.resolve({id:b.turnId,status:'completed'})
+ await until(()=>b.closing)
+ const waiting=f.helper.store.task(bTask.id)!.peerWait!
+ b.closeGate.reject(new Error('client close failed before exit confirmation'))
+ await until(()=>f.helper.store.task(bTask.id)?.state==='recovering'&&f.helper.store.runs().some(run=>run.id===waiting.runId&&run.state==='unknown'))
+ await f.deliver()
+ const facts=f.helper.store.inputs(bTask.id)
+ expect(facts).toHaveLength(1);expect(facts[0].text).toContain('拒绝')
+ expect(f.helper.store.task(bTask.id)).toMatchObject({state:'recovering',peerWait:waiting})
+ for(let i=0;i<3;i++)await (f.helper.service as any).pump('b')
+ expect(f.helper.workers).toHaveLength(1)
+ expect(f.helper.store.runs().find(run=>run.id===waiting.runId)?.state).toBe('unknown')
+ await f.helper.service.control('b','owner',{action:'reconcile',taskId:bTask.id,expectedRevision:bTask.revision,requestId:'confirm-unknown-peer-exit',confirmedStopped:true,text:'已核对旧Worker确实停止，继续原来的公开评审。'})
+ await until(()=>f.helper.workers.length===2)
+ expect(f.helper.store.runs().find(run=>run.id===waiting.runId)?.state).toBe('exited')
+ expect(f.helper.store.task(bTask.id)?.peerWait).toBeUndefined()
+ expect(f.helper.workers[1].payload.pendingInputs).toEqual(expect.arrayContaining([expect.objectContaining({id:facts[0].id,peerRequestId:child.id})]))
+ for(let i=0;i<3;i++)await (f.helper.service as any).pump('b')
+ expect(f.helper.store.inputs(bTask.id)).toHaveLength(1)
+ expect(f.helper.workers).toHaveLength(2)
 })
 
 test('stopping B abandons its branch at the root and stops C without a new root or a fabricated owner message',async()=>{

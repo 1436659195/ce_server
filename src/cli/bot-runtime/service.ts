@@ -270,7 +270,7 @@ export class BotRuntimeService {
       },
       delegationRejected: (taskId, requestId, reason) => {
         const task = this.store.task(taskId)
-        if (!task || !['queued', 'running', 'waiting_user'].includes(task.state)) return
+        if (!task || !['queued', 'running', 'waiting_user', 'recovering'].includes(task.state)) return
         const addition = this.store.acceptPeerDelegationFailure(taskId, requestId, reason)
         queueMicrotask(() => { void this.deliver(addition); void this.pump(task.botId) })
       },
@@ -2448,9 +2448,9 @@ export class BotRuntimeService {
       const queue = this.queuedTasks(botId)
       for (const task of queue) {
         if (this.occupied(botId) >= WORKER_SLOTS_PER_BOT) break
-        if (task.peerWait) continue
         if (this.active.has(task.id)) continue
         if (!this.taskExecutionCurrent(task)) { this.store.updateTask(task.id,{state:'stopped',error:'会话来源或成员版本已改变，未启动旧任务'}); continue }
+        if (task.peerWait && !this.store.reconcilePeerWait(task.id)) continue
         if (task.automationOccurrenceId) {
           const r = this.store.automations.occurrence(task.automationOccurrenceId)
           if (!r || !this.store.automations.current(r) || !this.automationAuthorized(this.store.automations.get(botId, r.jobId))) { this.store.updateTask(task.id, { state: 'stopped', error: '事件委托已取消或失效' }); continue }
