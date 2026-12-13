@@ -11,10 +11,12 @@ import { createMemoryEmbedding } from './bot-runtime/memory-retrieval'
  */
 import WebSocket, { type RawData } from 'ws'
 import { Heartbeat } from './heartbeat'
+import { watchRelayRegistration } from './relay-registration'
+import { connectionEvent, connectionError, relayAddress, startConnectionDiagnostics } from '../shared/connection-diagnostics'
 import { hostname, homedir } from 'node:os'
 import { writeFileSync, mkdirSync, unlinkSync, readFileSync, readdirSync, chmodSync, renameSync, appendFileSync } from 'node:fs'
 import { join, parse as parsePath } from 'node:path'
-import { randomBytes, createHash } from 'node:crypto'
+import { randomBytes, createHash, randomUUID } from 'node:crypto'
 import { sharedSecret, seal, open } from '../shared/crypto'
 import { encodeFrame, decodeFrame, FrameType, type Frame } from '../shared/frame'
 import { handleRpc, listTerminalsRetry, toRemoteTerminals, type HostBackend, type RpcRequest, type RpcResponse } from './bridge'
@@ -218,6 +220,10 @@ async function main(): Promise<void> {
     console.error('（Windows: irm http://<relay>/install.ps1 | iex）')
     process.exit(1)
   }
+  const identity = loadOrCreateIdentity()
+  const relayEndpoint = relayAddress(relayUrl)
+  startConnectionDiagnostics({ component: 'ce', machineId: identity.cid, version: VERSION })
+  connectionEvent('relay.configured', { relay: relayEndpoint, heartbeatIntervalMs: 30_000, maxMissed: 2, registrationTimeoutMs: 15_000, reconnectMinMs: 2000, reconnectMaxMs: 30_000 }, true)
 
   // 期望工作目录(Jupyter root_dir):--workdir > config.json 的 workdir > config.root(install.ps1
   // 选盘,默认有 D: 用 D:;盘没了 resolveOsRoot 回退 cwd 盘根并 warn)> cwd 盘根。
@@ -285,7 +291,6 @@ async function main(): Promise<void> {
 
   // 持久身份:cid(机器标识)+ E2E 密钥对(存 ~/.ce/identity.json)。重启复用 →
   // 中继按 cid 复用 sid/token、手机存的 cliPub 长期有效,不必重扫。
-  const identity = loadOrCreateIdentity()
   const cliPriv = identity.privateKey
   const cliPubB64 = b64(identity.publicKey)
   const cid = identity.cid
@@ -523,6 +528,7 @@ async function main(): Promise<void> {
   const stopRuntime = () => {
     if (shuttingDownRuntime) return
     shuttingDownRuntime = true
+    connectionEvent('run.stopping', { restartRequested, keepPtyOnExit }, true)
     const finalize = async () => {
       try { hookServerRef?.stop() } catch { /* 已停 */ }
       try { unlinkSync(join(homedir(), '.ce', 'daemon.json')) } catch { /* 已不在 */ }
@@ -1049,7 +1055,7 @@ async function main(): Promise<void> {
   // pending:'registered' 之前到达的帧(中继 register 时立刻补发的 cliBuffer —— 旧版中继会先于
   // 'registered' 发出,曾被 connect() 的临时处理器静默丢弃 = 掉线后探活全失败的根因)。
   // 现临时处理器把它们缓冲到此处,挂好正式处理器后按序补处理(双端容错:无论中继补发早晚都不丢)。
-  function wireBridge(curWs: WebSocket, pending: RawData[] = []): void {
+  function wireBridge(curWs: WebSocket, pending: RawData[] = [], connectionId?: string): void {
     const onMessage = async (raw: RawData): Promise<void> => {
       let frame: Frame
       try {
@@ -1060,6 +1066,7 @@ async function main(): Promise<void> {
         try {
           const notice = JSON.parse(dec.decode(raw as Uint8Array)) as { type?: string; phoneId?: string }
           if (notice.type === 'phoneLeft' && notice.phoneId) {
+            connectionEvent('peer.left', { connectionId, peerId: notice.phoneId, remote: !!peerGrant(notice.phoneId) }, true)
             // 【保留 phoneKeys(sharedKey)】:让 ce 在手机离线期间仍能加密推 AgentEvent 帧 → 中继 per-phone
             //   缓冲 → 手机重连补发(治「锁屏丢回复」)。sharedKey 配对时建立、持久,重连复用同一把,保留无安全风险
             //   (中继零信任只转密文、不解密)。重连握手时 phoneKeys 被同 key 覆盖,无残留。
@@ -1163,11 +1170,13 @@ async function main(): Promise<void> {
           if (verdict.kind === 'admit') {
             // 名字只取凭证里的标签,不采信对端自报的 n;不进白名单,不是「手机」。
             phoneKeys.set(phoneId, { sharedKey: sharedSecret(cliPriv, unb64(phonePubB64)), name: verdict.grant.label, grant: { id: verdict.grant.id, directory: verdict.grant.directory } })
+            connectionEvent('peer.authenticated', { connectionId, peerId: phoneId, remote: true })
             remoteGrants.touch(verdict.grant.id, Date.now())
             console.log(`[ce] 远程授权接入 peer=${phoneId} label=${verdict.grant.label}`)
             return
           }
           if (verdict.kind === 'reject') {
+            connectionEvent('peer.rejected', { connectionId, peerId: phoneId, reason: 'grant_invalid' }, true)
             phoneKeys.delete(phoneId) // 不留旧通道
             if (srcPhone) sendFrame({ type: FrameType.PairReject, targetPhoneId: srcPhone, payload: enc.encode(JSON.stringify({ reason: 'grant_invalid' })) })
             console.log(`[ce] 拒绝远程授权握手 phoneId=${phoneId}`)
@@ -1176,6 +1185,7 @@ async function main(): Promise<void> {
           // 认证门禁:open 模式直放;pin 模式下白名单内 phoneId 放行,否则需正确 PIN 首次配对。
           const auth = authorize({ mode: pairingMode, phoneId, authorized, pin: framePin, currentPin })
           if (!auth.allow) {
+            connectionEvent('peer.rejected', { connectionId, peerId: phoneId, reason: auth.denyReason }, true)
             // 拒绝必回因(2026-09-21:此前静默丢帧,手机只能 15s 超时、无从分辨)。
             // 明文:握手未成无共享密钥;载荷只有粗粒度原因,不含任何秘密。旧手机端不识
             // PairReject 编号 → 安全降级为原超时行为。
@@ -1199,6 +1209,7 @@ async function main(): Promise<void> {
           }
           const sharedKey = sharedSecret(cliPriv, unb64(phonePubB64))
           phoneKeys.set(phoneId, { sharedKey, name })
+          connectionEvent('peer.authenticated', { connectionId, peerId: phoneId, remote: false })
           chatHub.vaultApi.authorizeOwner(phoneId)
           chatHub.custody.authorizeOwner(phoneId)
           butlers.markPhoneBack(phoneId) // 手机(重)连 → 取消其孤儿回收计时(管家续用、保留上下文)
@@ -1262,6 +1273,7 @@ async function main(): Promise<void> {
               mine = await listTerminalsRetry({ listTerminals: () => ptyClient.listTerminals(wsId) })
               listOk = true
             } catch (e) {
+              connectionEvent('pty.list_unavailable', { connectionId, peerId: srcPhone, ...connectionError(e) }, true)
               console.error('[ce] 列终端失败(重试后仍失败),退化为空列表:', (e as Error).message)
             }
             const liveKeys = new Set(mine.map((t) => termKey(wsId, t.name)))
@@ -1704,30 +1716,48 @@ async function main(): Promise<void> {
 
   // 连中继(带 cid)→ 注册 → 打 qr(首次)→ 接桥接;断开则指数退避重连。
   function connect(): void {
-    ws = new WebSocket(`${relayUrl}/?cid=${cid}`)
+    if (shuttingDownRuntime) return
+    const connectionId = randomUUID()
+    const connectingAt = Date.now()
+    let registered = false
+    let localCause: string | undefined
+    connectionEvent('relay.connecting', { connectionId, relay: relayEndpoint }, true)
+    const curWs = new WebSocket(`${relayUrl}/?cid=${cid}`, { handshakeTimeout: 15_000 })
+    ws = curWs
+    const registrationDone = watchRelayRegistration(curWs, () => {
+      localCause = 'registration_timeout'
+      connectionEvent('relay.registration_timeout', { connectionId, readyState: curWs.readyState, elapsedMs: Date.now() - connectingAt }, true)
+      curWs.terminate()
+    })
+    curWs.on('open', () => connectionEvent('relay.opened', { connectionId, elapsedMs: Date.now() - connectingAt }))
     // 'registered' 之前到达的帧(旧版中继 register 即刻补发 cliBuffer)不丢:缓冲给 wireBridge
     // 按序补处理 —— 手机掉线期间的重握手/探活帧就靠它,丢了则 phoneKeys 空 → 探活必超时。
     const preRegistered: RawData[] = []
     // 协议层心跳:30s ping × 2 次无 pong → terminate → 下方 close 处理器接管重连。
     // 治 half-open(热点断换/NAT 超时:TCP 死但 close 不来,永不重连)。
-    let hb: Heartbeat | null = new Heartbeat(ws)
-    ws.on('message', function h(raw) {
+    let hb: Heartbeat | null = new Heartbeat(curWs, { connectionId, leg: 'ce-relay' })
+    curWs.on('message', function h(raw) {
+      if (ws !== curWs) return
       try {
         const m = JSON.parse(dec.decode(raw as Uint8Array))
         if (m.type === 'registered') {
-          ws?.off('message', h)
+          registrationDone()
+          registered = true
+          curWs.off('message', h)
           reconnectDelay = 2000 // 连上即重置退避
           const sid: string = m.sid
           const relayToken: string = m.token
           relaySid = sid
           relayJoinToken = relayToken
+          connectionEvent('relay.registered', { connectionId, sid, elapsedMs: Date.now() - connectingAt }, true)
           console.log(`[ce] 已连中继,sid=${sid}`)
           if (!qrPrinted) {
             qrPrinted = true
             printQr(sid, relayToken) // sid/cliPub 持久 → 二维码不变,只首次打
           }
-          wireBridge(ws as WebSocket, preRegistered)
+          wireBridge(curWs, preRegistered, connectionId)
         } else if (m.type === 'error') {
+          connectionEvent('relay.registration_rejected', { connectionId, reason: m.reason }, true)
           console.error('[ce] 中继注册失败:', m.reason)
         } else if (typeof m.type === 'number') {
           // 隧道帧先于 'registered' 到达(中继补发 cliBuffer):缓冲,wireBridge 按序补处理。
@@ -1737,9 +1767,11 @@ async function main(): Promise<void> {
         /* 非 JSON 帧(理论上 registered 前不会有)→ 丢弃 */
       }
     })
-    ws.on('close', () => {
+    curWs.on('close', (code, reason) => {
       hb?.stop() // 心跳随连接结束;hb 置 null 防重连前旧定时器误触发 terminate
       hb = null
+      connectionEvent('relay.closed', { connectionId, code, reason: reason.toString(), localCause, registered, durationMs: Date.now() - connectingAt, pendingApprovals: approvals.size }, true)
+      if (ws !== curWs || shuttingDownRuntime) return
       console.log(`[ce] 中继断开,${reconnectDelay}ms 后重连`)
       phoneKeys.clear() // 中继断了:所有设备通道失效,重连后重新握手派生
       workspaceViewers.clear() // 在线查看关系随连接重置(重连后自动恢复并回放历史)
@@ -1749,9 +1781,13 @@ async function main(): Promise<void> {
       // 【不杀管家】(同 phoneLeft 理由:管家是 ce 侧长驻进程)。中继重连后手机也重连,管家按 owner 续接;
       //   ce 若整体重启则进程死、管家自然没了,手机端会超时→重开 respawn(useButler.open 见 dead 即重建)。
       setTimeout(connect, reconnectDelay)
+      connectionEvent('relay.reconnect_scheduled', { connectionId, delayMs: reconnectDelay }, true)
       reconnectDelay = Math.min(reconnectDelay * 2, 30000)
     })
-    ws.on('error', (e) => console.error('[ce] 中继错误:', (e as Error).message))
+    curWs.on('error', (e) => {
+      connectionEvent('relay.error', { connectionId, readyState: curWs.readyState, ...connectionError(e) }, true)
+      console.error('[ce] 中继错误:', (e as Error).message)
+    })
   }
 
   connect()
@@ -1764,6 +1800,7 @@ async function main(): Promise<void> {
 const wsFlag = process.argv.find((a) => a === '--workshop' || a.startsWith('--workshop='))
 if (process.argv.includes('--pty-host')) {
   runPtyHostCli().catch((e) => {
+    connectionEvent('pty_host.start_failed', connectionError(e), true)
     console.error('[ce:pty-host] 启动失败:', (e as Error).message)
     process.exit(1)
   })
@@ -1811,13 +1848,18 @@ if (process.argv.includes('--pty-host')) {
   //   - pid 死 / 无 daemon.json = 48731 被别的程序占(假阳性)→ 警告并继续(放弃端口锁,单例降级),
   //     别让被控机用户面对「ce 起不来且无提示」的死锁(编译版端口号改不了)。
   const startMain = () => {
-    process.on('unhandledRejection', (r) => console.error('[ce] ⚠ unhandledRejection(已兜底,不退出):', r))
+    process.on('unhandledRejection', (r) => {
+      connectionEvent('run.unhandled_rejection', connectionError(r), true)
+      console.error('[ce] ⚠ unhandledRejection(已兜底,不退出):', r)
+    })
     process.on('uncaughtException', (e) => {
+      connectionEvent('run.uncaught_exception', connectionError(e), true)
       console.error('[ce] ✗ uncaughtException(将退出,由控制台/系统拉起):', e)
       try { unlinkSync(join(homedir(), '.ce', 'daemon.json')) } catch { /* */ }
       process.exit(1)
     })
     main().catch((e) => {
+      connectionEvent('run.start_failed', connectionError(e), true)
       console.error('[ce] 启动失败:', (e as Error).message)
       process.exit(1)
     })

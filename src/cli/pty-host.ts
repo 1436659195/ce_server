@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { createDefaultPtyDriver, type PtyDriver, type PtyProcess } from './pty-driver'
 import { DEFAULT_PTY_RING_BYTES, PtyRingBuffer } from './pty-ring-buffer'
+import { connectionEvent, startConnectionDiagnostics } from '../shared/connection-diagnostics'
 
 export const PTY_HOST_PROTOCOL_VERSION = 2
 export const DEFAULT_WORKSPACE_ID = 'default'
@@ -524,12 +525,15 @@ export async function startPtyHost(opts: PtyHostOptions = {}): Promise<PtyHostSe
 
 /** CLI 入口(`ce --pty-host`)。 */
 export async function runPtyHostCli(): Promise<void> {
+  startConnectionDiagnostics({ component: 'pty-host' })
   const host = await startPtyHost({
     onShutdown: () => process.exit(0),
   })
   const endpoint = host.transport === 'tcp' ? `127.0.0.1:${host.port}` : host.socketPath
+  connectionEvent('pty_host.ready', { transport: host.transport, protocolVersion: PTY_HOST_PROTOCOL_VERSION }, true)
   console.log(`[ce:pty-host] 就绪 pid=${process.pid} transport=${host.transport} endpoint=${endpoint}`)
   const onSignal = () => {
+    connectionEvent('pty_host.stopping', {}, true)
     void host.close().finally(() => process.exit(0))
   }
   process.on('SIGTERM', onSignal)

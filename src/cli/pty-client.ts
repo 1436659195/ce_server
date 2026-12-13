@@ -13,6 +13,8 @@ import { openSync, mkdirSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { connectionEvent, connectionError } from '../shared/connection-diagnostics'
 import {
   DEFAULT_WORKSPACE_ID,
   defaultPtyHostPaths,
@@ -81,6 +83,7 @@ export class PtyHostClient {
   private readonly requestTimeoutMs: number
 
   private sock: Socket | null = null
+  private connectionId?: string
   private connecting: Promise<void> | null = null
   private nextId = 1
   private readonly pending = new Map<number, PendingReq>()
@@ -118,6 +121,7 @@ export class PtyHostClient {
     if (this.connecting) return this.connecting
 
     this.connecting = (async () => {
+      connectionEvent('pty.connecting', { connectTimeoutMs: this.connectTimeoutMs, requestTimeoutMs: this.requestTimeoutMs, autoSpawn: this.autoSpawn })
       try {
         await this.tryConnectOnce()
         return
@@ -126,6 +130,7 @@ export class PtyHostClient {
       }
 
       if (!readPtyHostState(this.statePath)) {
+        connectionEvent('pty.spawn_requested', {}, true)
         this.spawnHost()
       }
 
@@ -141,7 +146,10 @@ export class PtyHostClient {
         }
       }
       throw new Error(`无法连接 pty-host (${this.statePath}): ${(lastErr as Error)?.message ?? '超时'}`)
-    })().finally(() => {
+    })().catch(error => {
+      connectionEvent('pty.connect_failed', connectionError(error), true)
+      throw error
+    }).finally(() => {
       this.connecting = null
     })
 
@@ -197,6 +205,8 @@ export class PtyHostClient {
 
   private attachSocket(sock: Socket): void {
     this.sock = sock
+    const connectionId = this.connectionId = randomUUID()
+    connectionEvent('pty.connected', { connectionId }, true)
     let buf = ''
     sock.setEncoding('utf8')
     sock.on('data', (chunk: string) => {
@@ -209,7 +219,8 @@ export class PtyHostClient {
         idx = buf.indexOf('\n')
       }
     })
-    const onClose = () => {
+    const onClose = (hadError: boolean) => {
+      connectionEvent('pty.closed', { connectionId, hadError, pendingRequests: this.pending.size, current: this.sock === sock }, true)
       if (this.sock === sock) this.sock = null
       for (const [id, req] of this.pending) {
         clearTimeout(req.timer)
@@ -219,7 +230,8 @@ export class PtyHostClient {
       for (const cb of this.disconnectListeners) cb()
     }
     sock.on('close', onClose)
-    sock.on('error', () => {
+    sock.on('error', (error) => {
+      connectionEvent('pty.error', { connectionId, ...connectionError(error) }, true)
       /* close 会紧随触发 */
     })
   }
@@ -255,9 +267,11 @@ export class PtyHostClient {
     const sock = this.sock
     if (!sock || sock.destroyed) return Promise.reject(new Error('pty-host 未连接'))
     const id = this.nextId++
+    const connectionId = this.connectionId
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
+        connectionEvent('pty.request_timeout', { connectionId, requestId: id, op: payload.op, timeoutMs: this.requestTimeoutMs }, true)
         reject(new Error(`pty-host 请求超时: ${payload.op}`))
       }, this.requestTimeoutMs)
       this.pending.set(id, {
@@ -268,6 +282,7 @@ export class PtyHostClient {
       try {
         sock.write(JSON.stringify({ id, ...payload }) + '\n')
       } catch (e) {
+        connectionEvent('pty.write_failed', { connectionId, requestId: id, op: payload.op, ...connectionError(e) }, true)
         this.pending.delete(id)
         clearTimeout(timer)
         reject(e as Error)
