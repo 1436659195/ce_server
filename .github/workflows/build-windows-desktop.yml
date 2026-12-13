@@ -61,7 +61,7 @@ jobs:
         run: |
           if (!(Test-Path src-tauri/Cargo.lock)) { cargo generate-lockfile --manifest-path src-tauri/Cargo.toml }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npm run tauri:build -- --locked
+          npm run tauri:build -- -- --locked
 
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
