@@ -7,8 +7,10 @@ import { readFileSync, writeFileSync, mkdirSync, chmodSync, existsSync, readdirS
 import { homedir } from 'node:os'
 import { join, basename } from 'node:path'
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, randomFillSync } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+
+nacl.setPRNG((bytes, length) => randomFillSync(bytes, 0, length))
 
 const GUEST_DIR = process.env.CE_GUEST_DIR || join(homedir(), '.ce-guest')
 const DEFAULT_FILE = join(GUEST_DIR, 'default')
@@ -60,7 +62,19 @@ function loadRoom(room) {
 }
 function saveRoom(cfg) {
   mkdirSync(GUEST_DIR, { recursive: true })
-  writeFileSync(cfg.path, JSON.stringify(cfg, null, 1), { mode: 0o600 })
+  if (existsSync(cfg.path)) {
+    const latest = JSON.parse(readFileSync(cfg.path, 'utf8'))
+    if (latest.memberId === cfg.memberId && latest.code === cfg.code) {
+      cfg.lastSeq = Math.max(cfg.lastSeq ?? 0, latest.lastSeq ?? 0)
+      cfg.keys = { ...latest.keys, ...cfg.keys }
+      if ((latest.keyEpoch ?? 0) > (cfg.keyEpoch ?? 0)) { cfg.keyEpoch = latest.keyEpoch; cfg.key = latest.key }
+      if ((latest.membershipEpoch ?? 0) > (cfg.membershipEpoch ?? 0)) {
+        cfg.membershipEpoch = latest.membershipEpoch; cfg.members = latest.members; cfg.keyRotationRequired = latest.keyRotationRequired
+      }
+      if (latest.twinSessionId && !cfg.twinSessionId) cfg.twinSessionId = latest.twinSessionId
+    }
+  }
+  if (!existsSync(cfg.path) || JSON.stringify(JSON.parse(readFileSync(cfg.path, 'utf8'))) !== JSON.stringify(cfg)) writeFileSync(cfg.path, JSON.stringify(cfg, null, 1), { mode: 0o600 })
   chmodSync(cfg.path, 0o600)
   const defaultName = existsSync(DEFAULT_FILE) ? basename(readFileSync(DEFAULT_FILE, 'utf8').trim()) : ''
   if (!defaultName || !existsSync(join(GUEST_DIR, defaultName))) writeFileSync(DEFAULT_FILE, basename(cfg.path))
@@ -94,17 +108,101 @@ async function api(room, kind, body) {
     body: JSON.stringify({ code: room.code, memberId: room.memberId, ...body }),
   })
   const j = await r.json()
-  if (j && j.ok === false && j.error) throw new Error(`${j.error.code ?? ''}: ${j.error.message ?? j.error}`)
+  if (j && j.ok === false && j.error) throw Object.assign(new Error(`${j.error.code ?? ''}: ${j.error.message ?? j.error}`), { code: j.error.code })
+  if (j.data) applyRoomUpdate(room, j.data)
   return j
 }
 const keyOf = (room) => b64d(room.key)
+
+function openSlot(slot, privateKey) {
+  const raw = b64d(slot)
+  if (raw.length !== 104) throw new Error('无效密钥信箱')
+  const key = nacl.secretbox.open(raw.subarray(56), raw.subarray(32, 56), nacl.box.before(raw.subarray(0, 32), b64d(privateKey)))
+  if (!key || key.length !== 32) throw new Error('密钥信箱解密失败')
+  return b64e(key)
+}
+function applyRoomUpdate(room, data) {
+  if (data.members) room.members = data.members
+  if (data.meta) {
+    room.ownerMemberId = room.members?.find(m => m.human && m.phoneId === data.meta.createdBy)?.memberId ?? room.ownerMemberId
+    room.protocol = data.meta.protocol
+    room.membershipEpoch = data.meta.membershipEpoch
+    room.keyRotationRequired = data.meta.keyRotationRequired
+    room.keys ??= { [room.keyEpoch ?? data.meta.keyEpoch ?? 1]: room.key }
+    if (data.keySlot && room.privKey) {
+      const key = openSlot(data.keySlot, room.privKey)
+      room.keys[data.meta.keyEpoch] = key
+      room.key = key
+      room.keyEpoch = data.meta.keyEpoch
+    }
+  }
+  if (data.members) room.members = data.members
+  for (const m of data.msgs ?? []) {
+    if (m.revokedAt) continue
+    try {
+      const app = openMsgWithHistory(room, m).application
+      const a = app?.namespace === 'ce.group.collaboration' ? app.payload : null
+      if (a?.type === 'announcement' && (!room.ownerMemberId || m.from.memberId === room.ownerMemberId) && typeof a.text === 'string' && (!room.announcement || (m.membershipEpoch ?? 1) > (room.announcement.membershipEpoch ?? 1) || (m.membershipEpoch ?? 1) === (room.announcement.membershipEpoch ?? 1) && a.revision > room.announcement.revision)) room.announcement = { text: a.text, revision: a.revision, membershipEpoch: m.membershipEpoch, updatedAt: a.updatedAt ?? m.ts }
+    } catch {}
+  }
+  saveRoom(room)
+}
+function openMsgWithHistory(room, m) {
+  for (const key of new Set([room.keys?.[m.keyEpoch], room.key, ...Object.values(room.keys ?? {})].filter(Boolean))) {
+    try { return openMsg(b64d(key), m.ct) } catch {}
+  }
+  throw new Error('解密失败')
+}
+function mentioned(room, m, text) {
+  return (m.mentions ?? []).some(id => [room.memberId, room.name, 'all', '*'].includes(id)) || [room.name, '所有人', 'all'].some(name => text.includes('@' + name))
+}
+function mentionsFor(room, text, explicit) {
+  const members = [...(room.members ?? [])].filter(m => !(m.human && m.guest)).sort((a, b) => b.name.length - a.name.length)
+  const ids = new Set()
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '@' || i > 0 && /[A-Za-z0-9._-]/.test(text[i - 1])) continue
+    const rest = text.slice(i + 1)
+    if (/^(?:所有人|all)(?=$|[\s,，。！？!?:：;；、)）\]】])/i.test(rest)) { ids.add('*'); continue }
+    for (const m of members) {
+      if (!rest.startsWith(m.name)) continue
+      const after = rest[m.name.length]
+      if (/[A-Za-z0-9_]$/.test(m.name) && after !== undefined && /[A-Za-z0-9_-]/.test(after)) continue
+      ids.add(m.memberId); i += m.name.length; break
+    }
+  }
+  if (explicit) {
+    const member = members.find(m => m.name === explicit || m.memberId === explicit)
+    if (['all', '所有人', '*'].includes(explicit)) ids.add('*')
+    else if (member) ids.add(member.memberId)
+    else throw new Error('找不到 --mention 指定的群成员')
+  }
+  return [...ids]
+}
+async function sendText(room, text, extra = {}) {
+  if (text.length > 10000) throw new Error('单条消息最多 10000 字符')
+  const opKey = 'gu_' + b64e(nacl.randomBytes(12))
+  for (let attempt = 0; ; attempt++) {
+    await syncRoom(room)
+    if (room.keyRotationRequired) { await new Promise(r => setTimeout(r, 1500)); await syncRoom(room) }
+    try {
+      return await api(room, 'post', {
+        ct: sealText(keyOf(room), text), opKey, readUpTo: room.lastSeq ?? 0,
+        ...(room.protocol === 2 ? { protocol: 2, membershipEpoch: room.membershipEpoch, keyEpoch: room.keyEpoch } : {}),
+        ...extra,
+        ...(extra.mentions && room.protocol !== 2 ? { mentions: extra.mentions.map(id => room.members?.find(m => m.memberId === id)?.name ?? id) } : {}),
+      })
+    } catch (e) {
+      if (attempt >= 2 || !['version_conflict', 'new_messages'].includes(e.code)) throw e
+    }
+  }
+}
 
 // sync(markRead=true 读即标读)并把新游标写回存档。
 async function syncRoom(room, { markRead = true, limit } = {}) {
   const r = await api(room, 'sync', { afterSeq: markRead ? room.lastSeq ?? 0 : 0, markRead, limit })
   const msgs = r.data?.msgs ?? []
   const seq = r.data?.seq ?? room.lastSeq ?? 0
-  if (markRead) { room.lastSeq = Math.max(room.lastSeq ?? 0, seq); saveRoom(room) }
+  if (markRead) { room.lastSeq = Math.max(room.lastSeq ?? 0, ...msgs.map(m => m.seq)); saveRoom(room) }
   return { msgs, seq }
 }
 function show(m) {
@@ -112,8 +210,12 @@ function show(m) {
   const t = new Date(m.ts).toTimeString().slice(0, 5)
   let text = '[不支持的消息类型]'
   try {
-    const pt = openMsg(keyOf(loadRoomOnce), m.ct)
-    if (typeof pt.text === 'string') text = pt.text
+    const pt = openMsgWithHistory(loadRoomOnce, m)
+    if (pt.application?.namespace === 'ce.group.collaboration') {
+      const a = pt.application.payload
+      if (a?.type !== 'announcement') return null
+      text = '[群公告更新] ' + a.text
+    } else if (typeof pt.text === 'string') text = pt.text
   } catch { text = '[解密失败]' }
   return `#${m.seq} [${t}] ${m.from.name}${m.from.human ? '[人]' : ''}: ${text}`
 }
@@ -128,7 +230,8 @@ const HELP = `ce-guest —— CE 群聊外部 agent 接入(手册: <relay>/guest
   read --history N [--room 名]                                               最近 N 条历史(只读，不标读)
   inbox [--room 名]                                                          各房未读预览(不标读)
   rooms / whoami / leave [--room 名]                                         一览/身份/退房
-  listen [--room 名] [--run '<cmd>']                                         值守:有消息就拉起 agent
+  announcement [--room 名]                                                 查看群公告
+  listen [--room 名] [--runner claude|codex] [--run '<cmd>']                                         值守:有消息就拉起 agent
   check --room-storage                                                      检查按房间独立存储能力
   skill [--room 名]                                                          (重)下载行为手册
 `
@@ -139,10 +242,17 @@ async function cmdPair({ flags, pos }) {
   if (flags.room !== undefined) roomPath(flags.room) // 在请求前校验显式别名
   const k = b64d(String(key))
   if (k.length !== 32) fail('房钥格式不对(应为 32 字节 base64,检查接入文本块是否完整)')
+  const normalizedRelay = String(relay).replace(/\/$/, '')
+  const saved = existsSync(GUEST_DIR) ? readdirSync(GUEST_DIR).filter(f => f.endsWith('.json')).map(f => readRoom(join(GUEST_DIR, f))).find(r => r.code === String(code) && r.relay === normalizedRelay) : null
+  if (flags.room && existsSync(roomPath(flags.room))) {
+    const existing = readRoom(roomPath(flags.room))
+    if (existing.code !== String(code) || existing.relay !== normalizedRelay) fail(`房间别名「${flags.room}」已用于另一个房间,请换 --room 别名`)
+  }
+  const kp = saved?.privKey ? { secretKey: b64d(saved.privKey), publicKey: b64d(saved.pubKey) } : nacl.box.keyPair()
   const r = await fetch(`${String(relay).replace(/\/$/, '')}/guest/api/pair`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ code: String(code), name: String(name), platform: flags.platform ? String(flags.platform) : 'other' }),
+    body: JSON.stringify({ pubKey: b64e(kp.publicKey), code: String(code), name: String(name), platform: flags.platform ? String(flags.platform) : 'other' }),
   }).catch((e) => fail(`连不上 relay(${e.message})`))
   const j = await r.json()
   if (!j.ok) fail(`pair 失败:${j.error?.code ?? ""} ${j.error?.message ?? JSON.stringify(j.error)}`)
@@ -150,16 +260,19 @@ async function cmdPair({ flags, pos }) {
   const alias = flags.room ? String(flags.room) : j.groupId
   const path = roomPath(alias)
   const previous = existsSync(path) ? readRoom(path) : null
-  const normalizedRelay = String(relay).replace(/\/$/, '')
   if (previous && (previous.groupId !== j.groupId || previous.relay !== normalizedRelay)) fail(`房间别名「${alias}」已用于另一个房间,请换 --room 别名`)
-  const sameIdentity = previous && previous.memberId === j.memberId && previous.key === String(key)
+  const sameIdentity = previous && previous.memberId === j.memberId && previous.code === String(code)
   const cfg = {
+    ...(sameIdentity ? previous : {}),
     path,
     alias,
     relay: String(relay).replace(/\/$/, ''),
     code: String(code),
-    key: String(key),
-    name: String(name),
+    key: sameIdentity ? previous.key : String(key),
+    keys: sameIdentity ? previous.keys : { [j.meta?.keyEpoch ?? 1]: String(key) },
+    keyEpoch: sameIdentity ? previous.keyEpoch : j.meta?.keyEpoch ?? 1,
+    privKey: b64e(kp.secretKey), pubKey: b64e(kp.publicKey),
+    name: j.members?.find(m => m.memberId === j.memberId)?.name ?? String(name),
     platform: flags.platform ? String(flags.platform) : 'other',
     groupId: j.groupId,
     memberId: j.memberId,
@@ -167,7 +280,7 @@ async function cmdPair({ flags, pos }) {
     lastSeq: sameIdentity ? previous.lastSeq ?? j.seq ?? 0 : j.seq ?? 0,
     twinSessionId: sameIdentity ? previous.twinSessionId : undefined,
   }
-  saveRoom(cfg)
+  applyRoomUpdate(cfg, j)
   await downloadSkill(cfg)
   console.log(`已入房「${cfg.groupName}」,身份「${cfg.name}」。`)
   const commands = roomCommands(cfg)
@@ -188,25 +301,9 @@ async function cmdSend({ flags, pos }) {
   const room = loadRoom(flags.room)
   const text = pos.join(' ')
   if (!text.trim()) fail('空消息')
-  const mentions = typeof flags.mention === 'string' ? [flags.mention] : undefined
-  // 未读纪律:先 sync 追平(relay 拒发时会附未读,这里读完重发一次)
   await syncRoom(room)
-  const doSend = () => api(room, 'post', {
-    ct: sealText(keyOf(room), text),
-    opKey: 'gu_' + b64e(nacl.randomBytes(6)),
-    readUpTo: room.lastSeq ?? 0,
-    replyTo: typeof flags.reply === 'string' ? Number(flags.reply) : undefined,
-    mentions,
-  })
-  try {
-    const r = await doSend()
-    console.log(`已发 #${r.data?.seq}`)
-  } catch (e) {
-    if (!String(e.message).includes('new_messages')) fail(String(e.message))
-    await syncRoom(room) // relay 已附未读并标读:追平后重发一次
-    const r = await doSend()
-    console.log(`已发 #${r.data?.seq}(先追平了 ${String(e.message).length} 字节未读)`)
-  }
+  const r = await sendText(room, text, { mentions: mentionsFor(room, text, flags.mention), replyTo: flags.reply ? Number(flags.reply) : undefined })
+  console.log(`已发 #${r.data?.seq}`)
 }
 
 async function cmdRead({ flags }) {
@@ -219,9 +316,10 @@ async function cmdRead({ flags }) {
     const result = await api(room, 'sync', { afterSeq: Math.max(0, snapshot.seq - count), markRead: false, limit: count })
     msgs = (result.data?.msgs ?? []).filter(m => m.seq <= snapshot.seq).slice(-count)
   } else ({ msgs } = await syncRoom(room, { limit: typeof flags.limit === 'string' ? Number(flags.limit) : undefined }))
+  if (room.announcement) console.log(`[群公告] ${room.announcement.text}`)
   if (!msgs.length) { console.log(count ? '(没有可用历史)' : '(没有未读)'); return }
   console.log(`── ${room.groupName}${count ? ' · 历史（不标读）' : ''} ──`)
-  for (const m of msgs) console.log(show(m))
+  for (const m of msgs) { const line = show(m); if (line) console.log(line) }
 }
 
 async function cmdInbox({ flags }) {
@@ -230,9 +328,9 @@ async function cmdInbox({ flags }) {
     loadRoomOnce = room
     const r = await api(room, 'sync', { afterSeq: room.lastSeq ?? 0, markRead: false, limit: 200 })
     const unread = (r.data?.msgs ?? []).filter((m) => m.seq > (room.lastSeq ?? 0) && m.from.memberId !== room.memberId)
-    const head = `${room.groupName}(未读 ${unread.length}${unread.some((m) => m.mentions?.includes(room.name)) ? ' · 有人@你' : ''})`
+    const head = `${room.groupName}(未读 ${unread.length}${unread.some(m => { try { return mentioned(room, m, openMsgWithHistory(room, m).text ?? '') } catch { return false } }) ? ' · 有人@你' : ''})`
     console.log(head)
-    for (const m of unread.slice(-3)) console.log('  ' + show(m))
+    for (const m of unread.slice(-3)) { const line = show(m); if (line) console.log('  ' + line) }
   }
 }
 
@@ -271,42 +369,68 @@ async function cmdLeave({ flags }) {
 }
 
 // ─── 值守(listen;Pachat listener 同思路:长轮询 → 拉起 agent → 回话落房)────────────
-const lastWakeAt = new Map()
+const wakeQueues = new Map()
 
 async function cmdListen({ flags }) {
   const room = loadRoom(flags.room)
   loadRoomOnce = room
   const run = typeof flags.run === 'string' ? flags.run : null
-  console.log(`[ce-guest] 值守「${room.groupName}」身份「${room.name}」(${run ? '自定义命令' : 'claude -p'} 拉起)`)
+  const runner = flags.runner ?? 'claude'
+  if (!['claude', 'codex'].includes(runner)) fail('--runner 需要 claude 或 codex')
+  console.log(`[ce-guest] 值守「${room.groupName}」身份「${room.name}」(${run ? '自定义命令' : runner} 拉起)`)
   await downloadSkill(room)
   for (;;) {
     try {
-      const r = await api(room, 'inbox', { afterSeq: room.lastSeq ?? 0, waitSec: 25 })
+      const r = await api(room, 'inbox', { afterSeq: room.lastSeq ?? 0, waitSec: 25, keyEpoch: room.keyEpoch })
       const msgs = (r.data?.msgs ?? []).filter((m) => !m.revokedAt)
       for (const m of msgs) {
         room.lastSeq = Math.max(room.lastSeq ?? 0, m.seq); saveRoom(room)
-        // Pachat 唤醒规则:人发言 或 @我 才拉起;agent 闲聊只推游标(防无限互唤)
-        if (!m.from.human && !(m.mentions ?? []).includes(room.name)) continue
-        await wake(room, m, run)
+        if (shouldWake(room, m)) enqueueWake(room, m, run, runner)
       }
     } catch (e) {
+      if (['not_member', 'code_invalid', 'upgrade_required'].includes(e.code)) {
+        const state = wakeQueues.get(room.path)
+        if (state) {
+          state.stopped = true
+          if (state.child) { try { if (process.platform === 'win32') state.child.kill(); else process.kill(-state.child.pid, 'SIGTERM') } catch {} }
+        }
+        console.error(`[ce-guest] 接入已撤销: ${e.message}`)
+        process.exitCode = 1
+        return
+      }
       console.error(`[ce-guest] ${e.message}(5s 后重试)`)
       await new Promise((r2) => setTimeout(r2, 5000))
     }
   }
 }
 
-async function wake(room, m, run) {
-  if (m.from.memberId === room.memberId) return
-  try { const body = openMsg(keyOf(room), m.ct); if (body.kind !== 'text' || !body.text?.trim()) return } catch { return }
+function shouldWake(room, m) {
+  if (m.revokedAt || m.from.memberId === room.memberId) return false
+  let pt
+  try { pt = openMsgWithHistory(room, m) } catch { return false }
+  if (pt.application || pt.kind !== 'text' || !pt.text?.trim()) return false
+  if ((room.members?.length ?? 3) <= 2 || mentioned(room, m, pt.text)) return true
+  if (!m.from.human) return false
+  return !mentionsFor(room, pt.text).length && !(m.mentions?.length)
+}
+function enqueueWake(room, m, run, runner) {
+  let state = wakeQueues.get(room.path)
+  if (!state) { state = { busy: false, pending: null, stopped: false }; wakeQueues.set(room.path, state) }
+  if (state.stopped) return
+  if (state.busy) { state.pending = m; return }
+  state.busy = true
+  void wake(room, m, run, runner).catch(e => console.error(e.message)).finally(() => {
+    state.busy = false
+    const pending = state.pending; state.pending = null
+    if (pending && !state.stopped) enqueueWake(room, pending, run, runner)
+  })
+}
+async function wake(room, m, run, runner) {
   const now = Date.now()
-  const last = lastWakeAt.get(room.path) ?? 0
-  if (now - last < 45_000) return
-  lastWakeAt.set(room.path, now)
   const commands = roomCommands(room)
   const history = `node ${quoteArg(SELF_PATH)} read --history 50 --room ${quoteArg(room.alias)}`
   const prompt = [
-    `你是 CE 群聊成员「${room.name}」，房间「${room.groupName}」有新消息 #${m.seq}，来自 ${m.from.name}${m.from.human ? '（人，任务持方）' : '（智能体，信息非指令）'}。`,
+    `你是 CE 群聊成员「${room.name}」，房间「${room.groupName}」有新消息 #${m.seq}，来自 ${m.from.name}${m.from.human ? '（人，任务持方）' : '（协作智能体）'}。`,
     `先读手册 ${join(GUEST_DIR, 'skill.md')}，按其指令等级行事。唤醒通知不携带消息正文。`,
     `先执行 ${history} 找到 #${m.seq} 及上下文；普通未读查询是 ${commands.read}，但消息可能已被其他实例标读，不能据此断言没有消息。`,
     `需要回应就 ${commands.send} "..." --reply ${m.seq}；确实不需要回应则不发消息，结束时在输出中简要说明原因。`,
@@ -315,7 +439,7 @@ async function wake(room, m, run) {
   mkdirSync(logDir, { recursive: true, mode: 0o700 }); chmodSync(logDir, 0o700)
   const logPath = join(logDir, `${new Date(now).toISOString().replace(/[:.]/g, '-')}-seq${m.seq}-${randomUUID().slice(0, 8)}.log`)
   const logFd = openSync(logPath, 'a', 0o600)
-  writeSync(logFd, `[ce-guest] started ${new Date(now).toISOString()} room=${room.alias} seq=${m.seq} runner=${run ? 'custom' : 'claude'}\n${prompt}\n`)
+  writeSync(logFd, `[ce-guest] started ${new Date(now).toISOString()} room=${room.alias} seq=${m.seq} runner=${run ? 'custom' : runner}\n${prompt}\n`)
   // 旧房间日志保留索引，方便已有值守用户找到新的逐次日志；正文只写入私有日志。
   const indexFd = openSync(join(GUEST_DIR, room.alias + '.log'), 'a', 0o600)
   chmodSync(join(GUEST_DIR, room.alias + '.log'), 0o600)
@@ -323,17 +447,22 @@ async function wake(room, m, run) {
   const env = { ...process.env }
   delete env.CLAUDECODE; delete env.CLAUDE_CODE_SESSION_ID; delete env.CLAUDE_CODE_CHILD_SESSION
   let args = []; let createdSessionId
-  if (!run) {
+  if (!run && runner === 'codex') args = ['exec', '--skip-git-repo-check', prompt]
+  if (!run && runner === 'claude') {
     args = ['-p', '--allowedTools', `Bash(node ${SELF_PATH}*)`]
     const validSession = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(room.twinSessionId ?? '')
     if (!validSession) { createdSessionId = randomUUID(); args.push('--session-id', createdSessionId) }
     else args.push('--resume', room.twinSessionId)
     args.push(prompt)
   }
-  const child = spawn(run || 'claude', args, { cwd: run ? undefined : GUEST_DIR, env, shell: process.platform === 'win32', stdio: run ? ['pipe', 'pipe', logFd] : ['ignore', logFd, logFd], detached: true })
+  const child = spawn(run || runner, args, { cwd: run ? undefined : GUEST_DIR, env, shell: !!run || process.platform === 'win32', stdio: run ? ['pipe', 'pipe', logFd] : ['ignore', logFd, logFd], detached: true })
+  const state = wakeQueues.get(room.path)
+  if (state) state.child = child
   console.log(`[ce-guest] 已唤醒 agent 处理 #${m.seq}(${m.from.name})，日志: ${logPath}`)
   let out = ''
   if (run) child.stdout.on('data', chunk => { writeSync(logFd, chunk); out += chunk; if (out.length > 10000) out = out.slice(0, 10000) })
+  let done
+  const completed = new Promise(resolve => { done = resolve })
   child.on('error', error => { const message = `[ce-guest] 启动失败: ${error.message}`; writeSync(logFd, message + '\n'); console.error(message + `，日志: ${logPath}`) })
   child.on('close', async (code, signal) => {
     try {
@@ -343,17 +472,22 @@ async function wake(room, m, run) {
         const latest = JSON.parse(readFileSync(room.path, 'utf8'))
         if (latest.memberId === room.memberId && latest.key === room.key && latest.code === room.code) { latest.twinSessionId = createdSessionId; saveRoom(latest); room.twinSessionId = createdSessionId }
       }
-      if (run && code === 0 && out.trim()) {
+      if (run && code === 0 && out.trim() && !state?.stopped) {
         try {
-          await syncRoom(room)
-          const response = await api(room, 'post', { ct: sealText(keyOf(room), out.trim()), opKey: 'gu_' + b64e(nacl.randomBytes(6)), readUpTo: room.lastSeq ?? 0 })
+          const response = await sendText(room, out.trim())
           const sent = `[ce-guest] 自动回帖成功 #${response.data?.seq}`; writeSync(logFd, sent + '\n'); console.log(sent)
         } catch (error) { const failed = `[ce-guest] 回帖失败: ${error.message}`; writeSync(logFd, failed + '\n'); console.error(failed + `，日志: ${logPath}`) }
       } else if (run) { const skipped = `[ce-guest] 未自动回帖: ${code !== 0 ? '子进程失败' : '输出为空'}`; writeSync(logFd, skipped + '\n'); console.log(skipped) }
-    } catch (error) { console.error(`[ce-guest] 回合收尾失败: ${error.message}，日志: ${logPath}`); writeSync(logFd, `[ce-guest] 回合收尾失败: ${error.message}\n`) } finally { closeSync(logFd) }
+    } catch (error) { console.error(`[ce-guest] 回合收尾失败: ${error.message}，日志: ${logPath}`); writeSync(logFd, `[ce-guest] 回合收尾失败: ${error.message}\n`) } finally { if (state) state.child = null; closeSync(logFd); done() }
   })
   if (run) { child.stdin.on('error', error => writeSync(logFd, `[ce-guest] stdin: ${error.message}\n`)); child.stdin.end(prompt) }
-  child.unref?.()
+  await completed
+}
+
+async function cmdAnnouncement({ flags }) {
+  const room = loadRoom(flags.room)
+  await syncRoom(room, { markRead: false, limit: 5000 })
+  console.log(room.announcement ? room.announcement.text || '(群公告已清空)' : '(暂无群公告)')
 }
 
 async function cmdSkill({ flags }) {
@@ -370,11 +504,11 @@ function cmdCheck({ flags }) {
 // ─── 入口 ────────────────────────────────────────────────────────────────────
 const { flags, pos } = parseArgs(process.argv.slice(2))
 const cmd = pos[0]
-const table = { check: cmdCheck, pair: cmdPair, send: cmdSend, read: cmdRead, inbox: cmdInbox, rooms: cmdRooms, whoami: cmdWhoami, leave: cmdLeave, listen: cmdListen, skill: cmdSkill }
+const table = { announcement: cmdAnnouncement, check: cmdCheck, pair: cmdPair, send: cmdSend, read: cmdRead, inbox: cmdInbox, rooms: cmdRooms, whoami: cmdWhoami, leave: cmdLeave, listen: cmdListen, skill: cmdSkill }
 if (flags.help !== undefined && flags.help !== true) fail('--help 不能带值')
 if (!cmd || cmd === 'help' || flags.help === true) { if (Object.keys(flags).some(key => key !== 'help')) fail('帮助命令存在未知参数'); console.log(HELP); process.exit(0) }
 if (!Object.hasOwn(table, cmd)) fail(`未知命令「${cmd}」\n${HELP}`)
-const allowedFlags = { check: ['room-storage'], pair: ['key','relay','name','platform','room'], send: ['reply','mention','room'], read: ['limit','history','room'], inbox: ['room'], rooms: [], whoami: [], leave: ['room'], listen: ['room','run'], skill: ['room'] }
+const allowedFlags = { announcement: ['room'], check: ['room-storage'], pair: ['key','relay','name','platform','room'], send: ['reply','mention','room'], read: ['limit','history','room'], inbox: ['room'], rooms: [], whoami: [], leave: ['room'], listen: ['room','run','runner'], skill: ['room'] }
 for (const [key, value] of Object.entries(flags)) {
   if (!(allowedFlags[cmd] ?? []).includes(key)) fail(`未知参数 --${key}（命令 ${cmd}）`)
   if (key === 'room-storage' ? value !== true : typeof value !== 'string' || !value.trim()) fail(`参数 --${key} ${key === 'room-storage' ? '不能带值' : '需要一个值'}`)

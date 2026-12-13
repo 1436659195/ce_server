@@ -125,7 +125,7 @@ export function extractGroupTextMentions(
   let all = false
 
   const candidates = members
-    .filter(m => !m.guest && typeof m.name === 'string' && m.name.trim().length > 0)
+    .filter(m => !(m.human && m.guest) && typeof m.name === 'string' && m.name.trim().length > 0)
     .map(m => ({ ...m, cleanName: m.name!.trim() }))
     .sort((a, b) => b.cleanName.length - a.cleanName.length)
 

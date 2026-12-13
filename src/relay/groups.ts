@@ -547,6 +547,7 @@ export class GroupRegistry {
         if (windows?.length) windows[windows.length - 1].toSeq = g.seq
         ;(g.archivedMembers ??= new Map()).set(target.memberId, structuredClone(target))
         g.members.delete(target.memberId)
+        if (target.guest) g.agentCodes = g.agentCodes.filter(c => c.memberId !== target.memberId)
         if (target.human && target.phoneId && g.meta.commanderIds?.length) {
           g.meta.commanderIds = g.meta.commanderIds.filter(cid => cid !== target.phoneId)
         }
@@ -570,6 +571,7 @@ export class GroupRegistry {
         }
       }
       this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'member-left', groupId: env.groupId!, member: target, meta: this.currentMeta(g) } satisfies GroupMetaEvent })
+      if (atomicRotate) for (const cb of this.keyRotatedListeners) { try { cb(env.groupId!) } catch {} }
       if (atomicRotate) this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'key-rotated', groupId: env.groupId!, meta: this.currentMeta(g) } satisfies GroupMetaEvent })
       this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { member: target, meta: this.currentMeta(g) } })
     },
@@ -609,7 +611,7 @@ export class GroupRegistry {
         for (const role of roles) { const member = g.members.get(role.memberId)!; member.roleCt = role.roleCt; member.roleRevision = (member.roleRevision ?? 0) + 1 }
         if (roles.length) g.meta.roleRevision = (g.meta.roleRevision ?? 0) + 1
       })) { this.reply(src, err('storage_error', '群钥状态保存失败'), env.reqId); return }
-      // Persist all slots before delivery. Reconnect can safely re-deliver the same version.
+      for (const cb of this.keyRotatedListeners) { try { cb(env.groupId!) } catch {} }
       for (const [ws, bindings] of this.connMembers) for (const [gid, mid] of bindings) {
         if (gid === env.groupId && g.slots.has(mid)) this.send(ws, { op: 'group-keyslot', groupId: gid, payload: { groupId: gid, slot: g.slots.get(mid), membershipEpoch: g.meta.membershipEpoch, keyEpoch: g.meta.keyEpoch } })
       }
@@ -979,14 +981,14 @@ export class GroupRegistry {
         this.reply(src, err('not_member', '只有群主能签发外部 agent 接入码'), env.reqId)
         return
       }
-      if (this.unified(g)) { this.reply(src, err('not_member', '新版群不开放外部成员'), env.reqId); return }
+      if (g.signedMode) { this.reply(src, err('upgrade_required', '该房间已启用签名通信协议，暂不支持轻脚本外部接入'), env.reqId); return }
       if (g.agentCodes.length >= 20) {
         this.reply(src, err('too_large', '接入码已达上限(20),请先关闭不用的'), env.reqId)
         return
       }
       const entry = { code: inviteCode(), createdAt: now() }
       g.agentCodes.push(entry)
-      this.save()
+      if (!this.save()) { g.agentCodes = g.agentCodes.filter(c => c !== entry); this.reply(src, err('storage_error', '接入码保存失败'), env.reqId); return }
       const info: GroupAgentCodeInfo = { code: entry.code, groupId: env.groupId!, createdAt: entry.createdAt }
       this.reply(src, { reqId: env.reqId ?? '', ok: true, data: info })
     },
@@ -1009,6 +1011,12 @@ export class GroupRegistry {
       const entry = g.agentCodes.find(c => c.code === p.code)
       g.agentCodes = g.agentCodes.filter(c => c.code !== p.code)
       const member = entry?.memberId ? g.members.get(entry.memberId) : undefined
+      if (member && this.unified(g)) {
+        const windows = member.membershipWindows
+        if (windows?.length) windows[windows.length - 1].toSeq = g.seq
+        ;(g.archivedMembers ??= new Map()).set(member.memberId, structuredClone(member))
+        this.changeMembership(g)
+      }
       if (entry?.memberId) {
         g.members.delete(entry.memberId)
         g.slots.delete(entry.memberId)
@@ -1019,7 +1027,7 @@ export class GroupRegistry {
         for (const cb of this.memberRemovedListeners) {
           try { cb(env.groupId!, member.memberId) } catch { /* 观察者失败不回滚撤销 */ }
         }
-        this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'member-left', groupId: env.groupId!, member } satisfies GroupMetaEvent })
+        this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'member-left', groupId: env.groupId!, member, ...(this.unified(g) ? { meta: this.currentMeta(g) } : {}) } satisfies GroupMetaEvent })
       }
       this.reply(src, persisted ? { reqId: env.reqId ?? '', ok: true, data: { revoked: true } } : err('storage_error', '接入已暂时停止，但撤销状态保存失败，请保持连接并重试'), env.reqId)
     },
@@ -1091,19 +1099,25 @@ export class GroupRegistry {
     name: string,
     platform: string | undefined,
     ws: GroupWS,
-  ): { ok: true; groupId: string; memberId: string; groupName: string } | { ok: false; error: string } {
+    pubKey?: string,
+  ): { ok: true; groupId: string; memberId: string; groupName: string; meta?: GroupMeta } | { ok: false; error: string } {
     const hit = Array.from(this.groups.entries()).find(([, g]) => g.agentCodes.some((c) => c.code === code))
     if (!hit) return { ok: false, error: '接入码不存在(检查接入文本块是否完整)' }
     const groupId = hit[0]
     const g = hit[1]
+    if (g.signedMode) return { ok: false, error: '该房间已启用签名通信协议' }
+    if ((pubKey !== undefined || this.unified(g)) && (typeof pubKey !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(pubKey) || Buffer.from(pubKey, 'base64').length !== 32)) return { ok: false, error: '公钥格式无效(需为 32 字节 base64)' }
     if (!name?.trim()) return { ok: false, error: '缺名字(--name,群里怎么称呼你)' }
     const clean = name.trim().slice(0, 40)
     const entry = g.agentCodes.find((c) => c.code === code)!
     const t = now()
+    const before = structuredClone(g)
+    let changed = false
     let m = entry.memberId ? g.members.get(entry.memberId) : undefined
     if (m && (m.guest === true && !m.human)) {
       // 同码重连:刷新在场,身份不变
       m.lastSeenAt = t
+      if (pubKey && pubKey !== m.pubKey) { m.pubKey = pubKey; changed = true; if (this.unified(g)) this.changeMembership(g) }
       if (platform) m.platform = platform
     } else {
       // 新座(或旧座已退群):名字占用检查 → member_exists
@@ -1111,7 +1125,10 @@ export class GroupRegistry {
         return { ok: false, error: `名字「${clean}」已被占用,换一个(--name)` }
       }
       if (g.members.size >= GROUP_LIMITS.membersPerGroup) return { ok: false, error: '房间已满' }
+      if (this.unified(g) && [...g.members.values()].filter(m => !m.human).length >= GROUP_LIMITS.maxBotsPerGroup) return { ok: false, error: '房间智能体已满' }
       m = {
+        ...(pubKey ? { pubKey } : {}),
+        ...(this.unified(g) ? { protocol: 2 as const, historyFromSeq: g.seq + 1, membershipWindows: [{ fromSeq: g.seq + 1, epoch: (g.meta.membershipEpoch ?? 1) + 1 }] } : {}),
         memberId: 'm_' + randId(4),
         name: clean,
         platform,
@@ -1123,12 +1140,14 @@ export class GroupRegistry {
       }
       g.members.set(m.memberId, m)
       entry.memberId = m.memberId
-      this.broadcast(groupId, { op: 'group-meta', groupId, payload: { event: 'member-joined', groupId, member: m } satisfies GroupMetaEvent })
+      if (this.unified(g)) this.changeMembership(g)
+      changed = true
     }
+    if (!this.save()) { Object.assign(g, before); return { ok: false, error: '接入状态保存失败，请重试' } }
+    if (changed) this.broadcast(groupId, { op: 'group-meta', groupId, payload: { event: 'member-joined', groupId, member: m, ...(this.unified(g) ? { meta: this.currentMeta(g) } : {}) } satisfies GroupMetaEvent })
     this.fanoutAdd(groupId, ws)
     this.bindMember(groupId, m.memberId, ws)
-    this.save()
-    return { ok: true, groupId, memberId: m.memberId, groupName: g.meta.name }
+    return { ok: true, groupId, memberId: m.memberId, groupName: g.meta.name, ...(this.unified(g) ? { meta: this.currentMeta(g) } : {}) }
   }
 
   /**
@@ -1170,6 +1189,7 @@ export class GroupRegistry {
     const hit = Array.from(this.groups.entries()).find(([, g]) => g.agentCodes.some((c) => c.code === code))
     if (!hit) return { ok: false, error: '接入码不存在(检查接入文本块是否完整)' }
     const g = hit[1]
+    if (g.signedMode) return { ok: false, error: '该房间已启用签名通信协议' }
     const entry = g.agentCodes.find((c) => c.code === code)!
     if (!entry.memberId) return { ok: false, error: '该码还没有 pair 过(先走 pair)' }
     if (memberId && memberId !== entry.memberId) return { ok: false, error: 'memberId 与该码绑定的身份不符(凭据拿错了?)' }
@@ -1179,6 +1199,18 @@ export class GroupRegistry {
   }
 
   // ─── post 钩子(HTTP 长轮询用;server.ts 注册)──────────────────────────────────
+
+  getGuestSyncExtras(groupId: string, memberId: string) {
+    const g = this.groups.get(groupId)
+    if (!g || !g.members.has(memberId)) return undefined
+    return { meta: this.currentMeta(g), members: [...g.members.values()].map(m => ({ memberId: m.memberId, name: m.name, human: m.human, phoneId: m.phoneId, guest: m.guest || undefined })), keySlot: g.slots.get(memberId) }
+  }
+
+  private keyRotatedListeners = new Set<(groupId: string) => void>()
+  onKeyRotated(cb: (groupId: string) => void): () => void {
+    this.keyRotatedListeners.add(cb)
+    return () => this.keyRotatedListeners.delete(cb)
+  }
 
   private postListeners = new Set<(groupId: string, msg: GroupStoredMsg) => void>()
   private memberRemovedListeners = new Set<(groupId: string, memberId: string) => void>()
@@ -1411,7 +1443,7 @@ export class GroupRegistry {
       })
       return
     }
-    if (p.ct.length > (this.unified(g) ? GROUP_LIMITS.encryptedRecordMaxBase64Chars : GROUP_LIMITS.plaintextMaxChars * 2)) {
+    if (p.ct.length > (this.unified(g) && !m.guest ? GROUP_LIMITS.encryptedRecordMaxBase64Chars : GROUP_LIMITS.plaintextMaxChars * 2)) {
       this.reply(src, err('too_large', '正文超限'), env.reqId)
       return
     }

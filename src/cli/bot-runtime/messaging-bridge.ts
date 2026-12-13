@@ -239,7 +239,7 @@ export class DigitalPersonMessagingBridge {
     }
     const attachments = this.runtimeAttachments(accountId, message)
     this.observe(bot, binding, message, wire, member, attachments)
-    if (wire.from.memberId === binding.memberId || member.guest) return
+    if (wire.from.memberId === binding.memberId || (member.human && member.guest)) return
     if (message.roomId === bot.groupId && (!member.human || member.phoneId !== bot.ownerPhoneId)) return
     if (incoming.roomId !== bot.groupId && (binding.meta?.keyRotationRequired || binding.meta?.membershipEpoch !== wire.membershipEpoch && wire.membershipEpoch !== undefined)) throw new Error('群成员或群钥版本变化，消息待核对')
     const existing = runtime.store.inboxByMessageRef(accountId, message.roomId, message.ref) ?? runtime.store.inboxBySeq(accountId, message.roomId, wire.seq)
@@ -290,7 +290,7 @@ export class DigitalPersonMessagingBridge {
     if(!context||!message||message.revokedAt||message.roomId!==roomId)return
     const epoch=(message.transport as {membershipEpoch?:number}|undefined)?.membershipEpoch
     const actor=this.messageActor(message,context)
-    if((epoch!==undefined&&epoch>context.membershipEpoch)||!actor||actor.guest)return
+    if((epoch!==undefined&&epoch>context.membershipEpoch)||!actor||(actor.human&&actor.guest))return
     return {message,actor,context}
   }
   private canonicalQuote(accountId:string,message:MessagingMessage):MessagingMessage|undefined {

@@ -489,3 +489,20 @@ test('mixed Router presentation only auto-quotes the bubble bound to the Worker 
     expect(decoded[1].quote).toBeUndefined(); expect(decoded[1].replyTo).toBeUndefined()
   } finally { await f.close() }
 })
+
+
+test('external non-human guest enters inbox as peer bot, human hire remains excluded', async () => {
+  const f = await fixture()
+  try {
+    const external: GroupMember = { ...f.mine, memberId: 'external', name: 'External', botId: undefined, machineId: undefined, guest: true }
+    const hire: GroupMember = { ...f.owner, memberId: 'hire', guest: true }
+    const identity = f.engine.identity('person')
+    f.engine.importIdentity({ account: identity.account, groups: { project: { ...identity.groups.project!, members: [f.owner, f.mine, external, hire] } } })
+    f.add(1, external, 1, undefined, { text: '@Person 请核对', mentions: ['person-seat'] }); f.add(2, hire)
+    await f.bridge.drain()
+    expect(f.store.messages('person')).toHaveLength(1)
+    expect(f.store.inboxBySeq('person', 'project', 1)).toMatchObject({ author: 'bot', memberId: 'external', senderId: 'external', mentioned: true })
+    await f.bridge.drain()
+    expect(f.store.messages('person')).toHaveLength(1)
+  } finally { await f.close() }
+})
