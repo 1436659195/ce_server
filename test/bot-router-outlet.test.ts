@@ -156,6 +156,58 @@ test('Worker结果到达时废弃尚未提交的旧前台表达，合并用户�
   await until(()=>f.sent.length===1);expect(f.sent[0].text).not.toContain('等待')
 })
 
+function groupConversation(f: ReturnType<typeof fixture>) {
+  f.service.configureGroupChat({verifyGroupObservation:()=>true,publishActivity:async()=>{}})
+  f.service.registerConversation('b',{id:'group',botId:'b',kind:'group',name:'产品群',ownerPhoneId:'owner',epoch:1,revision:1,active:true,fromSeq:0,roles:[],recipientIds:['om']})
+  let seq=0
+  return (text:string)=>f.service.receive('b',{groupId:'group',seq:++seq,text,senderId:'owner',memberId:'om',author:'human',sourceMessageRef:`group:${seq}`,groupAddressing:{botIds:['b'],all:false},createdAt:Date.now()})
+}
+
+test('私聊Worker结果反复刷新不会废弃无关群聊，群消息和私聊结果都能送达',async()=>{
+  const f=fixture();const sendGroup=groupConversation(f)
+  const input=sendGroup('群里的问题请先答复');await until(()=>f.turns.length===1)
+  const source=f.output('私聊调查已经完成',{purpose:'result'})
+  for(let i=0;i<3;i++)await f.service.flush('b')
+  expect(f.turns[0].context.workerMessage).toBeNull()
+  expect(await f.turns[0].decide({replies:['群里的问题收到。']})).toMatchObject({accepted:true})
+  f.turns[0].finish()
+  await until(()=>f.turns.length===2)
+  expect(f.turns[1].context.currentMessages).toEqual([])
+  expect(f.turns[1].context.workerMessage.id).toBe(source.id)
+  await f.turns[1].decide({workerReplyId:source.id,replies:['私聊调查结果已经完成。']});f.turns[1].finish()
+  await until(()=>f.sent.length===2)
+  expect(f.sent.map(r=>({groupId:r.groupId,text:r.text}))).toEqual([
+    {groupId:'group',text:'群里的问题收到。'},
+    {groupId:'dm',text:'私聊调查结果已经完成。'},
+  ])
+  expect(f.store.inbox(input.id)?.state).toBe('routed')
+  expect(f.store.replies('b').find(r=>r.id===source.id)?.state).toBe('routed')
+  expect(f.turns).toHaveLength(2)
+})
+
+test('另一会话的高优先Worker问题不会遮住当前会话的结果合流',async()=>{
+  const f=fixture();const sendGroup=groupConversation(f)
+  const origin=f.store.receive({botId:'b',groupId:'group',seq:100,text:'调查群内事项',senderId:'owner',memberId:'om',author:'human',sourceMessageRef:'group:100',conversationEpoch:1,createdAt:Date.now()})
+  const task=f.store.acceptWork({inputId:origin.id,newCase:{title:'群内事项',object:'产品',goal:'调查'},goal:origin.text,acceptance:[],replies:[],mandate:f.task.mandate})
+  f.store.updateTask(task.id,{state:'completed',review:{state:'pending',rounds:0}})
+  const source=f.store.reply({botId:'b',groupId:'group',conversationEpoch:1,author:'worker',purpose:'result',text:'群内调查完成',policyRevision:1,inputId:origin.id,taskId:task.id,taskRevision:task.revision,key:'group-result'})
+  f.store.updateTask(f.task.id,{state:'waiting_user',question:{id:'dm-question',text:'私聊报告给谁看？',options:[],createdAt:Date.now()}})
+  const question=f.output('私聊报告给谁看？',{purpose:'question',questionId:'dm-question'})
+  const input=sendGroup('群内调查有结果了吗');await until(()=>f.turns.length===1)
+  expect(f.turns[0].context.workerMessage?.id).toBe(source.id)
+  for(let i=0;i<3;i++)await f.service.flush('b')
+  expect(await f.turns[0].decide({workerReplyId:source.id,workerReplyIndexes:[0],replies:['群内调查已经完成。']})).toMatchObject({accepted:true})
+  f.turns[0].finish();await until(()=>f.turns.length===2)
+  expect(f.turns[1].context.workerMessage.id).toBe(question.id)
+  await f.turns[1].decide({workerReplyId:question.id,replies:['私聊报告是给谁看的？']});f.turns[1].finish()
+  await until(()=>f.sent.length===2)
+  expect(f.sent.map(r=>r.groupId)).toEqual(['group','dm'])
+  expect(f.store.inbox(input.id)?.state).toBe('routed')
+  expect(f.store.replies('b').find(r=>r.id===source.id)?.state).toBe('routed')
+  expect(f.store.replies('b').find(r=>r.id===question.id)?.state).toBe('routed')
+  expect(f.turns).toHaveLength(2)
+})
+
 test('用户回答必要问题后，整理中的旧问题失效并按新消息重新判断',async()=>{
   const f=fixture();f.store.updateTask(f.task.id,{state:'waiting_user',question:{id:'q1',text:'给谁看',options:[],createdAt:Date.now()}})
   const source=f.output('给谁看？',{purpose:'question',questionId:'q1'})

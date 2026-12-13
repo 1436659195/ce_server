@@ -1565,9 +1565,9 @@ export class BotRuntimeService {
         const firstInput = allPending[0]
         const firstGroup = firstInput?.groupId
         const pending = allPending.filter(m => m.groupId === firstGroup && m.senderId === firstInput?.senderId && m.memberId === firstInput?.memberId && m.author === firstInput?.author)
-        const rawNextResult = this.nextWorkerReply(botId)
+        const rawNextResult = this.nextWorkerReply(botId, firstGroup)
         const nextResult = rawNextResult && !this.isRoomCoolingDown(botId, rawNextResult.groupId) && !this.roomGrantBlocked(botId, rawNextResult.groupId) ? rawNextResult : undefined
-        const workerMessage = nextResult && (!firstGroup || nextResult.groupId === firstGroup) ? nextResult : undefined
+        const workerMessage = nextResult
         const automationEvent = !pending.length && !workerMessage ? this.automations.claim(botId) : undefined
         const proactiveTrigger = !pending.length && !workerMessage && !automationEvent ? this.claimProactive(botId) : undefined
         if (!pending.length && !workerMessage && !automationEvent && !proactiveTrigger) break
@@ -2109,8 +2109,9 @@ export class BotRuntimeService {
     if (input) return input.text.slice(0, 1600)
     return task?.goal.slice(0, 1600) ?? (reply.inputId ? this.store.inbox(reply.inputId)?.text.slice(0, 1600) : '') ?? ''
   }
-  private nextWorkerReply(botId: string): RuntimeReply | undefined {
+  private nextWorkerReply(botId: string, groupId?: string): RuntimeReply | undefined {
     const pending = this.store.pendingReplies(botId).filter(r => {
+      if (groupId !== undefined && r.groupId !== groupId) return false
       if (r.author !== 'worker' || r.legacyDeliveryRecovery) return false
       if (!this.replyCurrent(r)) { this.store.cancelReply(r.id, '内部结果所关联的权限、任务或问题已失效'); return false }
       return (r.nextRoutingAt ?? 0) <= Date.now()
@@ -3499,9 +3500,9 @@ export class BotRuntimeService {
   }
   flush(botId: string): Promise<void> {
     if (!this.stopped && !this.quiescing.has(botId) && this.enabled(botId)) {
-      const source = this.nextWorkerReply(botId)
+      const active = this.activeRouterTurn(botId)
+      const source = this.nextWorkerReply(botId, active?.groupId)
       if (source) {
-        const active = this.activeRouterTurn(botId)
         if (active && !active.committed && active.workerReplyId !== source.id) active.superseded = true
         void this.route(botId)
       }
