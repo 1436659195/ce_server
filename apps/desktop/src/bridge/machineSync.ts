@@ -3,6 +3,8 @@ import type { GroupEnvelope } from './relay/groupProtocol';
 import { DesktopMessagingService } from './messaging/desktopMessagingService';
 import { terminalStreams } from './relay/terminalStreams';
 import type { RelayServerConfig } from './relay/qrParse';
+import type { RawAutomationItem } from '@/state/botAutomations';
+import type { BotPermissionsInfo, BotPolicyInfo } from '@/types/mori';
 
 export interface LiveTerminalMeta {
   name: string;
@@ -62,12 +64,7 @@ export interface LiveBotRuntime {
   memory?: {
     active?: Array<{ id: string; text?: string; prompt?: string }>;
   };
-  automations?: Array<{
-    id: string;
-    name: string;
-    schedule?: { expr?: string; at?: string; everyMs?: number };
-    status?: string;
-  }>;
+  automations?: RawAutomationItem[];
 }
 
 export interface LiveBotApproval {
@@ -262,6 +259,63 @@ export class MachineTunnelHub {
     const r = await t.rpc<{ canManage?: boolean; approvals?: LiveBotApproval[] }>({ op: 'chat.botPolicy', name }, 6000);
     if (!r.ok || r.data?.canManage === false || !Array.isArray(r.data?.approvals)) return [];
     return r.data.approvals;
+  }
+
+  /** 读取数字人完整权限策略（BotPolicyInfo）：canManage/permissions/workerAccessMode/commandSandbox */
+  async fetchBotPolicy(machineId: string, name: string): Promise<BotPolicyInfo | null> {
+    const t = this.get(machineId);
+    if (!t) return null;
+    const r = await t.rpc<BotPolicyInfo>({ op: 'chat.botPolicy', name }, 8000);
+    if (!r.ok || !r.data?.permissions) return null;
+    return r.data;
+  }
+
+  /** 写入完整权限结构（不含目录；目录走 setBotDirectory）。返回服务端规范化后的最新策略。 */
+  async saveBotPolicy(
+    machineId: string,
+    name: string,
+    permissions: BotPermissionsInfo,
+  ): Promise<{ ok: boolean; error?: string; policy?: BotPolicyInfo }> {
+    const t = this.get(machineId);
+    if (!t) return { ok: false, error: '目标电脑未连接' };
+    const r = await t.rpc<BotPolicyInfo>({ op: 'chat.botPolicy', name, permissions }, 10000);
+    if (!r.ok || !r.data?.permissions) return { ok: false, error: r.error || '权限保存失败' };
+    return { ok: true, policy: r.data };
+  }
+
+  /** 修改独立数字人的工作目录（chat.botDirectory，带 expectedRevision；与权限写入分开） */
+  async setBotDirectory(
+    machineId: string,
+    name: string,
+    expectedRevision: number,
+    directory: string,
+  ): Promise<{ ok: boolean; error?: string; policy?: BotPolicyInfo }> {
+    const t = this.get(machineId);
+    if (!t) return { ok: false, error: '目标电脑未连接' };
+    const r = await t.rpc<BotPolicyInfo>({ op: 'chat.botDirectory', name, expectedRevision, directory }, 10000);
+    if (!r.ok || !r.data?.permissions) return { ok: false, error: r.error || '工作目录修改失败' };
+    return { ok: true, policy: r.data };
+  }
+
+  /**
+   * 定时开关（chat.botAutomationControl toggle）：必须带 id + expectedRevision；
+   * 服务端以 requestId 幂等。冲突（事件版本已变化）由上层重取 revision 后重试。
+   */
+  async toggleBotAutomation(
+    machineId: string,
+    botId: string,
+    item: { id: string; revision: number; enabled: boolean },
+    requestId: string,
+  ): Promise<{ ok: boolean; error?: string; automations?: RawAutomationItem[] }> {
+    const t = this.get(machineId);
+    if (!t) return { ok: false, error: '目标电脑未连接' };
+    const r = await t.rpc<{ automations?: RawAutomationItem[] }>({
+      op: 'chat.botAutomationControl',
+      botId,
+      control: { requestId, action: 'toggle', id: item.id, expectedRevision: item.revision, enabled: item.enabled },
+    }, 8000);
+    if (!r.ok) return { ok: false, error: r.error || '操作失败' };
+    return { ok: true, automations: r.data?.automations };
   }
 
   async approveBotTool(machineId: string, name: string, approvalId: string, allow: boolean): Promise<boolean> {

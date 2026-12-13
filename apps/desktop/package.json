@@ -1,6 +1,6 @@
 {
   "name": "mori-desktop",
-  "version": "0.1.0",
+  "version": "0.3.1",
   "private": true,
   "type": "module",
   "description": "Mori Windows Desktop Client (Tauri v2 + React 18 + Vite + bundled ce service)",

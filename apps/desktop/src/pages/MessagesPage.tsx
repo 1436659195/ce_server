@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ALL_FELT_SRCS, TODO_INBOX_AVATAR } from '@/data/avatars';
 import { useDesktop } from '@/state/DesktopContext';
+import type { GroupAttachmentV2 } from '@/bridge/attachments/blobProtocol';
+import { ATTACHMENT_MAX_BYTES, IMAGE_MAX_BYTES } from '@/bridge/attachments/vaultTransport';
 import type { EngineKind, ThreadFilter } from '@/types/mori';
 import {
   ArrowUpIcon,
@@ -41,12 +43,41 @@ function renderMentionText(text: string): React.ReactNode {
   );
 }
 
+function formatAttachmentSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+/** \u6d88\u606f\u6c14\u6ce1\u91cc\u7684\u52a0\u5bc6\u9644\u4ef6\uff1a\u70b9\u51fb\u7ecf vault \u8bfb\u53d6\u3001\u6821\u9a8c hash \u5e76\u89e3\u5bc6\u540e\u4e0b\u8f7d */
+function renderAttachments(
+  m: { attachments?: Array<{ name: string; mime: string; size: number; manifest: GroupAttachmentV2 }> },
+  onDownload?: (manifest: GroupAttachmentV2) => void,
+  downloading?: boolean,
+): React.ReactNode {
+  if (!m.attachments?.length) return null;
+  return m.attachments.map((att, idx) => (
+    <button
+      key={`${att.manifest.cipherHash}:${idx}`}
+      className="attach-download"
+      type="button"
+      disabled={downloading}
+      onClick={() => onDownload?.(att.manifest)}
+    >
+      <DocIcon size={14} />
+      <span className="attach-name">{att.name}</span>
+      <small>{formatAttachmentSize(att.size)}{downloading ? ' \u00b7 \u4e0b\u8f7d\u4e2d\u2026' : ' \u00b7 \u70b9\u51fb\u4e0b\u8f7d'}</small>
+    </button>
+  ));
+}
+
 export const MessagesPage: React.FC = () => {
   const {
     threads,
     activeThreadId,
     setActiveThreadId,
     sendMessage,
+    sendFileMessage,
+    downloadMessageAttachment,
     revokeMessage,
     inviteBotToGroup,
     upgradeRoomStorage,
@@ -68,6 +99,13 @@ export const MessagesPage: React.FC = () => {
   const [mentionOpen, setMentionOpen] = useState(false);
   const [groupDrawerOpen, setGroupDrawerOpen] = useState(false);
   const [draft, setDraft] = useState('');
+  const [pendingFile, setPendingFile] = useState<{ file: File; progress: number; opKey: string } | null>(null);
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [downloadingAttach, setDownloadingAttach] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelUploadRef = useRef(false);
 
   const streamRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -110,17 +148,68 @@ export const MessagesPage: React.FC = () => {
   }, []);
 
   const handleSend = () => {
-    if (!activeChat || !draft.trim()) return;
+    if (!activeChat || sending) return;
+    if (!draft.trim() && !pendingFile) return;
     const text = draft;
-    setDraft('');
+    const file = pendingFile?.file;
+    const opKey = pendingFile?.opKey;
     setMentionOpen(false);
-    void sendMessage(activeChat.id, text);
+    if (!file) {
+      setDraft('');
+      void sendMessage(activeChat.id, text);
+      return;
+    }
+    // 附件：盲传密文 → 随加密消息发 manifest → 成功后才清空输入；失败保留原 opKey 重试
+    setSending(true);
+    setSendError(null);
+    cancelUploadRef.current = false;
+    void sendFileMessage(activeChat.id, text, file, {
+      opKey,
+      onProgress: (ratio) => setPendingFile((prev) => (prev ? { ...prev, progress: ratio } : prev)),
+      cancelled: () => cancelUploadRef.current,
+    })
+      .then(() => {
+        setDraft('');
+        setPendingFile(null);
+      })
+      .catch((e) => setSendError((e as Error).message || '发送失败，可点击重试'))
+      .finally(() => setSending(false));
+  };
+
+  const handleDownload = (manifest: GroupAttachmentV2) => {
+    if (!activeChat || downloadingAttach) return;
+    setDownloadingAttach(true);
+    void downloadMessageAttachment(activeChat.id, manifest)
+      .then(() => showToast('附件已下载'))
+      .catch((e) => showToast((e as Error).message || '附件下载失败'))
+      .finally(() => setDownloadingAttach(false));
+  };
+
+  const pickPendingFile = (kind: 'file' | 'image') => {
+    if (!activeChat || sending) return;
+    (kind === 'image' ? imageInputRef : fileInputRef).current?.click();
+  };
+
+  const onPickFile = (kind: 'file' | 'image') => (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > ATTACHMENT_MAX_BYTES) {
+      showToast('每个附件最多 10 MiB');
+      return;
+    }
+    if (kind === 'image' && (file.type || '').startsWith('image/') && file.size > IMAGE_MAX_BYTES) {
+      showToast('用于识图的图片最多 4 MiB');
+      return;
+    }
+    setSendError(null);
+    setPendingFile({ file, progress: 0, opKey: crypto.randomUUID() });
   };
 
   return (
     <div className="page-host">
       {/* Left Conversation Sidebar */}
-      <section className="sidebar" aria-label="会话列表">
+      <section className="sidebar" id="pane-list" aria-label="会话列表">
         <div className="sidebar-head">
           <h1 className="sidebar-title">消息</h1>
           <div className="top-actions">
@@ -536,6 +625,7 @@ export const MessagesPage: React.FC = () => {
                               style={m.revoked ? { opacity: 0.65, fontStyle: 'italic' } : undefined}
                             >
                               {renderMentionText(m.text ?? '')}
+                              {renderAttachments(m, handleDownload, downloadingAttach)}
                             </div>
                             {m.read && !m.revoked && (
                               <span className="receipt-ring" title="已读">
@@ -573,9 +663,12 @@ export const MessagesPage: React.FC = () => {
                             <span className="p-time">{m.time}</span>
                           </div>
                         )}
-                        {m.text && (
+                        {(m.text || m.attachments?.length) && (
                           <div className="p-bubble-row">
-                            <div className="p-bubble">{renderMentionText(m.text)}</div>
+                            <div className="p-bubble">
+                              {renderMentionText(m.text ?? '')}
+                              {renderAttachments(m, handleDownload, downloadingAttach)}
+                            </div>
                           </div>
                         )}
                         {m.doc && (
@@ -668,12 +761,72 @@ export const MessagesPage: React.FC = () => {
                         : `发消息给 ${activeDmBot?.name ?? activeChat.name ?? '数字人'}...`
                     }
                   />
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    style={{ display: 'none' }}
+                    onChange={onPickFile('file')}
+                  />
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={onPickFile('image')}
+                  />
+                  {pendingFile && (
+                    <div className={`attach-chip ${sendError ? 'error' : ''}`} data-role="pending-attachment">
+                      <DocIcon size={14} />
+                      <div className="attach-chip-text">
+                        <strong>{pendingFile.file.name}</strong>
+                        <small>
+                          {sendError ??
+                            (sending
+                              ? `加密上传中 ${Math.round(pendingFile.progress * 100)}%…`
+                              : `待发送 · ${formatAttachmentSize(pendingFile.file.size)}`)}
+                        </small>
+                      </div>
+                      {sendError ? (
+                        <>
+                          <button className="btn-outline attach-chip-retry" type="button" onClick={handleSend}>
+                            重试
+                          </button>
+                          <button
+                            className="circle-icon-btn"
+                            type="button"
+                            title="移除附件"
+                            aria-label="移除附件"
+                            onClick={() => {
+                              setPendingFile(null);
+                              setSendError(null);
+                            }}
+                          >
+                            <CloseIcon size={13} />
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          className="circle-icon-btn"
+                          type="button"
+                          title={sending ? '取消发送' : '移除附件'}
+                          aria-label={sending ? '取消发送' : '移除附件'}
+                          onClick={() => {
+                            cancelUploadRef.current = true;
+                            setPendingFile(null);
+                            setSendError(null);
+                          }}
+                        >
+                          <CloseIcon size={13} />
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <div className="composer-bar">
                     <div className="composer-tools">
-                      <button className="tool-icon" type="button" title="附件" onClick={() => showToast('已就绪')}>
+                      <button className="tool-icon" type="button" title="附件" onClick={() => pickPendingFile('file')}>
                         <PaperclipIcon />
                       </button>
-                      <button className="tool-icon" type="button" title="图片" onClick={() => showToast('已就绪')}>
+                      <button className="tool-icon" type="button" title="图片" onClick={() => pickPendingFile('image')}>
                         <ImageIcon />
                       </button>
                       <button
@@ -688,7 +841,13 @@ export const MessagesPage: React.FC = () => {
                         <AtIcon />
                       </button>
                     </div>
-                    <button className="send-circle" type="button" aria-label="发送" onClick={handleSend}>
+                    <button
+                      className="send-circle"
+                      type="button"
+                      aria-label="发送"
+                      disabled={sending}
+                      onClick={handleSend}
+                    >
                       <ArrowUpIcon />
                     </button>
                   </div>

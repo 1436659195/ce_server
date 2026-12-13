@@ -1,5 +1,5 @@
 import { GroupEngine, type DecryptedGroupMsg, type StoredGroupEntry } from '../groups/groupEngine';
-import type { GroupEnvelope, GroupMetaEvent } from '../relay/groupProtocol';
+import type { GroupEnvelope, GroupMetaEvent, GroupWireAttachment } from '../relay/groupProtocol';
 import { GroupMessagingClient } from './client';
 import type { KeyPackageLite } from './keyPackages';
 import { MemorySigningStorage, MessagingSigningVault } from './signingVault';
@@ -446,12 +446,18 @@ export class DesktopMessagingService {
     this.metaListeners.forEach((cb) => cb());
   }
 
-  async postMessage(roomId: string, text: string, mentions?: string[]): Promise<DecryptedGroupMsg> {
+  async postMessage(
+    roomId: string,
+    text: string,
+    mentions?: string[],
+    opts?: { attachments?: GroupWireAttachment[]; opKey?: string },
+  ): Promise<DecryptedGroupMsg> {
     const posted = await this.groupEngine.postMessage({
       groupId: roomId,
       text,
       mentions,
-      opKey: crypto.randomUUID(),
+      ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
+      opKey: opts?.opKey ?? crypto.randomUUID(),
       readMode: 'explicit',
     });
     await this.client.ingest(roomId, posted).catch(() => undefined);

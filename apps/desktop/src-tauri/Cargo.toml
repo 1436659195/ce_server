@@ -1,6 +1,6 @@
 [package]
 name = "mori-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "Mori Windows Desktop Client"
 authors = ["Mori"]
 edition = "2021"

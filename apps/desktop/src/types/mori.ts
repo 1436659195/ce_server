@@ -1,3 +1,4 @@
+import type { GroupAttachmentV2 } from '@/bridge/attachments/blobProtocol';
 import type { RelayServerConfig } from '@/bridge/relay/qrParse';
 
 export type PageId = 'messages' | 'contacts' | 'workbench' | 'devices';
@@ -27,6 +28,8 @@ export interface ChatMessage {
   read?: boolean;
   doc?: DeliverableDoc;
   todoId?: string;
+  /** 加密附件（vault 盲传 manifest；下载时校验 hash 并解密） */
+  attachments?: Array<{ name: string; mime: string; size: number; manifest: GroupAttachmentV2 }>;
 }
 
 export interface ProgressTask {
@@ -69,6 +72,44 @@ export interface TodoItem {
   status: 'pending' | 'approved' | 'rejected';
 }
 
+/** 数字人定时任务（chat.botRuntime → automations，保留 id/revision/status 供开关回传） */
+export interface BotAutomationItem {
+  id: string;
+  name: string;
+  schedule: string;
+  status: 'enabled' | 'paused' | 'completed';
+  on: boolean;
+  revision: number;
+  error?: string;
+}
+
+export type BotPermissionMode = 'deny' | 'ask' | 'allow';
+
+/** 与后端 BotPermissions 对齐（bot-permissions.ts）；directory 为项目相对子目录 */
+export interface BotPermissionsInfo {
+  version: 1;
+  directory: string;
+  read: BotPermissionMode;
+  create: BotPermissionMode;
+  edit: BotPermissionMode;
+  delete: BotPermissionMode;
+  execute: BotPermissionMode;
+  commanders: 'owner' | 'members' | 'selected';
+  allowedPhoneIds: string[];
+}
+
+/** 与后端 BotPolicyInfo 对齐：workerAccessMode=full-access 时操作权限已被规范化为全权限 */
+export interface BotPolicyInfo {
+  workerAccessMode?: 'full-access';
+  workDirectory?: { path: string; cwd: string };
+  permissions: BotPermissionsInfo;
+  ownerPhoneId?: string;
+  revision: number;
+  canManage: boolean;
+  people: Array<{ phoneId: string; name: string }>;
+  commandSandbox: boolean;
+}
+
 export interface DigitalPerson {
   id: string;
   accountId?: string;
@@ -83,7 +124,7 @@ export interface DigitalPerson {
   kpis: { tokens: string; tasks: string; cost: string };
   deliverables: Array<{ title: string; meta: string; status: string; cls: 'pine' | 'indigo' | 'neutral' }>;
   memories: string[];
-  crons: Array<{ title: string; schedule: string; on: boolean }>;
+  crons: BotAutomationItem[];
   perms: {
     cwd: string;
     access: string;
@@ -188,4 +229,14 @@ export interface CeDaemonState {
     unlockedAt?: number;
   } | null;
   error?: string;
+}
+
+/** Rust 侧随包后台服务的启动跟踪状态（ce_service_status / mori://service-status） */
+export type CeServiceStatusPhase = 'ready' | 'starting' | 'start-failed' | 'timeout' | 'unknown';
+export interface CeServiceStatus {
+  phase: CeServiceStatusPhase;
+  wsConnected?: boolean | null;
+  /** start-failed 的细分：missing=找不到内嵌服务 / spawn=进程创建失败 / exited=进程提前退出 */
+  reason?: string;
+  detail?: string | null;
 }

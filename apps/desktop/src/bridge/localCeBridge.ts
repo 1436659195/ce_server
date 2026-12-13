@@ -1,4 +1,4 @@
-import type { CeDaemonState } from '@/types/mori';
+import type { CeDaemonState, CeServiceStatus } from '@/types/mori';
 
 declare global {
   interface Window {
@@ -33,8 +33,9 @@ export const localCeBridge = {
         return await tauriInvoke<CeDaemonState>('ce_get_state');
       }
       return await devProxyFetch<CeDaemonState>('/state');
-    } catch {
-      return { running: false };
+    } catch (e) {
+      // 不再静默吞掉：把失败原因带给上层（界面据此给出可见提示）
+      return { running: false, error: (e as Error)?.message || '连接本机服务失败' };
     }
   },
 
@@ -43,10 +44,28 @@ export const localCeBridge = {
       if (isTauriRuntime()) {
         return await tauriInvoke<{ ok?: boolean; error?: string }>('ce_start');
       }
-      return { ok: true };
+      // 浏览器 dev 模式没有内嵌服务可启动：如实告知，不再假装成功
+      return { ok: false, error: '浏览器开发模式没有内嵌后台服务，请在终端手动启动 ce' };
     } catch (e) {
       return { ok: false, error: (e as Error).message };
     }
+  },
+
+  /** 最近一次后台服务启动跟踪状态（拉取） */
+  async fetchServiceStatus(): Promise<CeServiceStatus | null> {
+    if (!isTauriRuntime()) return null;
+    try {
+      return await tauriInvoke<CeServiceStatus>('ce_service_status');
+    } catch {
+      return null;
+    }
+  },
+
+  /** 订阅后台服务启动状态推送（mori://service-status） */
+  async subscribeServiceStatus(onStatus: (status: CeServiceStatus) => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    const { listen } = await import('@tauri-apps/api/event');
+    return listen<CeServiceStatus>('mori://service-status', (event) => onStatus(event.payload));
   },
 
   async restart(): Promise<{ ok?: boolean; error?: string }> {

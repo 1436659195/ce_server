@@ -7,7 +7,10 @@ import { parseConnectionCode } from '@/bridge/relay/qrParse';
 import { terminalStreams } from '@/bridge/relay/terminalStreams';
 import { ALL_FELT_SRCS, FELT_AVATARS } from '@/data/avatars';
 import type {
+  BotPermissionsInfo,
+  BotPolicyInfo,
   CeDaemonState,
+  CeServiceStatus,
   ChatMessage,
   ChatThread,
   DeliverableDoc,
@@ -23,6 +26,20 @@ import type {
   WorkbenchActiveTab,
   WorkspaceFile,
 } from '@/types/mori';
+import { deriveServiceNotice, type ServiceNotice } from '@/state/serviceNotice';
+import { mapAutomations, toggleAutomationWithRetry } from '@/state/botAutomations';
+import {
+  ATTACHMENT_MAX_BYTES,
+  AttachmentDraftCache,
+  IMAGE_MAX_BYTES,
+  claimUploadedBlob,
+  readManifestBytes,
+  unwrapVaultResponse,
+  uploadBlindBlob,
+  type VaultHost,
+} from '@/bridge/attachments/vaultTransport';
+import type { GroupAttachmentV2 } from '@/bridge/attachments/blobProtocol';
+import { groupMessageReference } from '@/bridge/messaging/messageReference';
 
 const SAVED_REMOTES_KEY = 'mori_desktop_saved_remotes';
 const UNLOCKED_SESSION_KEY = 'mori_desktop_unlocked_session';
@@ -199,6 +216,9 @@ function mapDecryptedToChatMessage(groupId: string, msg: DecryptedGroupMsg): Cha
   const ownerId = machineTunnelHub.messaging.getOwnerId();
   const isMe = msg.from.memberId === ownerId;
   const id = msg.eventId ?? `seq_${groupId}_${msg.seq}`;
+  const blobAttachments = (msg.attachments ?? []).filter(
+    (a): a is import('@/bridge/attachments/blobProtocol').GroupAttachmentV2 => a.kind === 'blob',
+  );
   return {
     id,
     eventId: msg.eventId,
@@ -210,6 +230,16 @@ function mapDecryptedToChatMessage(groupId: string, msg: DecryptedGroupMsg): Cha
     time: nowHHMM(msg.ts),
     text: msg.revoked ? (isMe ? '你撤回了一条消息' : `${msg.from.name} 撤回了一条消息`) : msg.text,
     read: isMe,
+    ...(blobAttachments.length
+      ? {
+          attachments: blobAttachments.map((m) => ({
+            name: m.name,
+            mime: m.mime,
+            size: m.plainSize,
+            manifest: m,
+          })),
+        }
+      : {}),
   };
 }
 
@@ -238,6 +268,15 @@ interface DesktopContextValue {
   activeThreadId: string;
   setActiveThreadId: (id: string) => void;
   sendMessage: (threadId: string, text: string) => Promise<void>;
+  /** 发送附件/图片（vault 盲传密文 + 加密消息带 manifest + 成功后 claim）。失败会抛出可读错误，opKey 可复用实现幂等重试 */
+  sendFileMessage: (
+    threadId: string,
+    text: string,
+    file: File,
+    opts?: { onProgress?: (ratio: number) => void; cancelled?: () => boolean; opKey?: string },
+  ) => Promise<void>;
+  /** 下载并解密消息附件（校验通过后落盘），返回 objectURL */
+  downloadMessageAttachment: (threadId: string, manifest: GroupAttachmentV2) => Promise<string>;
   revokeMessage: (threadId: string, msgId: string) => Promise<void>;
   inviteBotToGroup: (threadId: string, botId: string) => Promise<void>;
   upgradeRoomStorage: (threadId: string) => Promise<void>;
@@ -253,8 +292,15 @@ interface DesktopContextValue {
   getBot: (id: string) => DigitalPerson | undefined;
   swapBotAvatar: (botId: string, avatarSrc: string) => Promise<void>;
   addMemoryRule: (botId: string, rule: string) => Promise<void>;
-  toggleBotCron: (botId: string, idx: number) => void;
+  toggleBotCron: (botId: string, idx: number) => Promise<void>;
   unbindBotExecutor: (botId: string) => Promise<void>;
+  /** 数字人权限策略（按 botId 缓存；null=尚未加载） */
+  botPolicyMap: Record<string, BotPolicyInfo>;
+  loadBotPolicy: (botId: string) => Promise<BotPolicyInfo | null>;
+  /** 写入完整权限结构（不含目录），返回服务端规范化后的策略 */
+  saveBotPolicy: (botId: string, permissions: BotPermissionsInfo) => Promise<{ ok: boolean; error?: string }>;
+  /** 修改独立数字人工作目录（chat.botDirectory + expectedRevision） */
+  changeBotDirectory: (botId: string, directory: string) => Promise<{ ok: boolean; error?: string }>;
   createDigitalPerson: (input: { name: string; role: string; engine: EngineKind; machineId: string; avatar: string }) => Promise<void>;
   createGroupChat: (input: { name: string; memberIds: string[] }) => Promise<void>;
   openDmWithBot: (botId: string) => Promise<void>;
@@ -287,11 +333,17 @@ interface DesktopContextValue {
 
   toast: string | null;
   showToast: (msg: string) => void;
+
+  /** 本机后台服务启动状态提示（null=一切正常，不打扰） */
+  serviceNotice: ServiceNotice | null;
+  /** 手动重试启动本机后台服务（界面上「重试启动」入口） */
+  retryServiceStart: () => Promise<void>;
 }
 
 const DesktopContext = createContext<DesktopContextValue | null>(null);
 
 export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const attachmentDraftsRef = useRef(new AttachmentDraftCache());
   // First launch starts LOCKED so the user scans QR with Mori mobile app to unlock.
   const [locked, setLocked] = useState<boolean>(() => !hasUnlockedSession());
   const [page, setPageState] = useState<PageId>('messages');
@@ -358,6 +410,11 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const hydratedMachinesRef = useRef<Set<string>>(new Set());
   const initialPhoneIdsRef = useRef<Set<string> | null>(null);
   const autoCreatedTermRef = useRef<Set<string>>(new Set());
+
+  // 本机后台服务启动跟踪：Rust 侧探测/拉起/等待就绪的状态推送 + 界面提示派生
+  const [serviceStatus, setServiceStatus] = useState<CeServiceStatus | null>(null);
+  const relayFailPollsRef = useRef(0);
+  const userStoppedRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -567,11 +624,7 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
             cls: t.state === 'completed' ? 'pine' : t.state === 'running' ? 'indigo' : 'neutral',
           })),
           memories: (rt?.memory?.active ?? []).map((m) => m.text || m.prompt || '').filter(Boolean),
-          crons: (rt?.automations ?? []).map((a) => ({
-            title: a.name,
-            schedule: a.schedule?.expr || a.schedule?.at || '周期运行',
-            on: a.status === 'enabled',
-          })),
+          crons: mapAutomations(rt?.automations),
           perms: {
             cwd: ag.cwd || '/',
             access: detached ? '仅通信（执行器已解绑）' : '读写 + 终端',
@@ -692,9 +745,13 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!active) return;
       setDaemon(state);
       if (!state?.running) {
+        relayFailPollsRef.current = 0;
         setServiceRunning(false);
         return;
       }
+
+      // 中继连通性：连续多次都未连上才提示（慢启动/慢连不误报）
+      relayFailPollsRef.current = state.wsConnected === false ? relayFailPollsRef.current + 1 : 0;
 
       setServiceRunning(true);
       if (state.pin && /^\d{6}$/.test(state.pin)) {
@@ -756,6 +813,22 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
       window.clearInterval(timer);
     };
   }, [attachMachineTunnel, locked, showToast]);
+
+  // 订阅 Rust 侧后台服务启动跟踪状态（启动失败/超时/就绪），挂载时补拉一次最近状态
+  useEffect(() => {
+    let unlisten = () => {};
+    let active = true;
+    void localCeBridge.fetchServiceStatus().then((status) => {
+      if (active && status) setServiceStatus(status);
+    });
+    void localCeBridge.subscribeServiceStatus((payload) => setServiceStatus(payload)).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten();
+    };
+  }, []);
 
   // Connect saved remote machines on startup (once unlocked)
   useEffect(() => {
@@ -871,12 +944,37 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
       hydratedMachinesRef.current.delete('local-pc');
       setServiceRunning(false);
       setMachines((prev) => prev.map((m) => (m.id === 'local-pc' ? { ...m, liveConnected: false, terminals: [] } : m)));
+      userStoppedRef.current = true;
+      setServiceStatus(null);
       showToast('本机服务已停止');
     } else {
-      await localCeBridge.start();
-      showToast('正在启动本机服务...');
+      userStoppedRef.current = false;
+      const res = await localCeBridge.start();
+      if (res.ok === false) {
+        setServiceStatus({ phase: 'start-failed', detail: res.error });
+        showToast('本机后台服务启动失败');
+      } else {
+        setServiceStatus({ phase: 'starting' });
+        showToast('正在启动本机后台服务…');
+      }
     }
   }, [daemon?.running, serviceRunning, showToast]);
+
+  // 「重试启动」入口：与开机自动启动共用同一条 Rust 跟踪路径（探测→按需拉起→等就绪→状态回报）
+  const retryServiceStart = useCallback(async () => {
+    userStoppedRef.current = false;
+    setServiceStatus({ phase: 'starting' });
+    const res = await localCeBridge.start();
+    if (res.ok === false) {
+      setServiceStatus({ phase: 'start-failed', detail: res.error });
+      showToast('本机后台服务启动失败');
+    }
+  }, [showToast]);
+
+  const serviceNotice = useMemo(
+    () => deriveServiceNotice(daemon, serviceStatus, relayFailPollsRef.current, userStoppedRef.current),
+    [daemon, serviceStatus],
+  );
 
   const logoutAll = useCallback(() => {
     machineTunnelHub.closeAll();
@@ -932,6 +1030,106 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     },
     [mergeIncomingMessage, showToast],
+  );
+
+  /** 在线的授权存储机 = 所有已连上的电脑隧道（只有密文跨这些通道） */
+  const openVaultHosts = useCallback((): VaultHost[] => {
+    const hosts: VaultHost[] = [];
+    for (const m of machines) {
+      const t = machineTunnelHub.get(m.id);
+      if (!t?.isOpen) continue;
+      hosts.push({
+        call: async <T,>(body: Record<string, unknown>, timeoutMs?: number) => {
+          const res = await t.rpc<T>(body, timeoutMs ?? 30000);
+          return unwrapVaultResponse<T>(res, '附件托管操作失败');
+        },
+      });
+    }
+    return hosts;
+  }, [machines]);
+
+  /**
+   * 发送附件/图片：先盲传密文到在线授权存储机（vault.begin/chunk/finish），再随加密消息
+   * 发送 manifest（postMessage 与 signedEvent 两条路径都带 attachments），发送成功后
+   * vault.claim。上传完成 ≠ 已发出；失败保留 opKey 供原样重试（服务端按 opKey 幂等）。
+   */
+  const sendFileMessage = useCallback(
+    async (
+      threadId: string,
+      rawText: string,
+      file: File,
+      opts?: { onProgress?: (ratio: number) => void; cancelled?: () => boolean; opKey?: string },
+    ): Promise<void> => {
+      const text = rawText.trim();
+      if (!machineTunnelHub.messaging.getRoom(threadId)) {
+        throw new Error('该会话尚未绑定加密通信房间');
+      }
+      if (file.size > ATTACHMENT_MAX_BYTES) throw new Error('每个附件最多 10 MiB');
+      const mime = file.type || 'application/octet-stream';
+      if (mime.startsWith('image/') && file.size > IMAGE_MAX_BYTES) throw new Error('用于识图的图片最多 4 MiB');
+      const hosts = openVaultHosts();
+      if (!hosts.length) throw new Error('没有在线的授权存储机：请确认本机后台服务已连接后再发附件');
+      const opKey = opts?.opKey ?? crypto.randomUUID();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const signature = JSON.stringify([threadId, text, file.name, file.size, file.lastModified, mime]);
+      const { manifest, drafts } = await attachmentDraftsRef.current.prepare(opKey, signature, () => uploadBlindBlob({
+        bytes,
+        name: file.name,
+        mime,
+        roomId: threadId,
+        hosts,
+        requestId: opKey,
+        cancelled: opts?.cancelled,
+        onProgress: opts?.onProgress,
+      }));
+      if (opts?.cancelled?.()) {
+        await Promise.allSettled(drafts.map((d) => d.host.call({ op: 'vault.cancel', token: d.token, uploadId: d.uploadId })));
+        attachmentDraftsRef.current.remove(opKey);
+        throw new Error('已取消发送');
+      }
+      const mentions = Array.from(text.matchAll(/@([一-龥A-Za-z0-9_]+)/g)).map((m) => m[1]);
+      const sent = await machineTunnelHub.messaging.postMessage(threadId, text || file.name, mentions, {
+        attachments: [manifest],
+        opKey,
+      });
+      mergeIncomingMessage(threadId, sent);
+      attachmentDraftsRef.current.remove(opKey);
+      const messageRef = groupMessageReference(threadId, sent);
+      // 认领失败不影响「已发出」：尽力重试几次，最终失败仅提示
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await Promise.all(drafts.map((d) => claimUploadedBlob(d, messageRef)));
+          return;
+        } catch {
+          if (attempt === 2) showToast('消息已发出，但附件保存确认失败，附件可能过期');
+          else await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+    },
+    [mergeIncomingMessage, openVaultHosts, showToast],
+  );
+
+  /** 下载并解密附件：校验长度/密文 hash/明文 hash，全部通过才落盘 */
+  const downloadMessageAttachment = useCallback(
+    async (threadId: string, manifest: GroupAttachmentV2): Promise<string> => {
+      const bytes = await readManifestBytes({
+        manifest, roomId: threadId, hosts: openVaultHosts(),
+        readRange: (capability, offset, length) => machineTunnelHub.messaging.groupEngine.readVaultRange(threadId, {
+          deviceId: capability.deviceId, token: capability.token, offset, length,
+        }),
+      });
+      const blob = new Blob([bytes.slice().buffer as ArrayBuffer], { type: manifest.mime || 'application/octet-stream' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = manifest.name || 'attachment';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+      return url;
+    },
+    [openVaultHosts],
   );
 
   const revokeMessage = useCallback(
@@ -1060,13 +1258,103 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [getBot, showToast],
   );
 
-  const toggleBotCron = useCallback((botId: string, idx: number) => {
-    setBots((prev) =>
-      prev.map((b) =>
-        b.id !== botId ? b : { ...b, crons: b.crons.map((c, i) => (i === idx ? { ...c, on: !c.on } : c)) },
-      ),
-    );
-  }, []);
+  // 定时开关：走 chat.botAutomationControl（requestId 幂等 + expectedRevision 冲突重取），
+  // 成功后以服务端返回的 automations 刷新该数字人列表；失败提示原因，不本地假翻转。
+  const toggleBotCron = useCallback(
+    async (botId: string, idx: number) => {
+      const bot = getBot(botId);
+      const item = bot?.crons?.[idx];
+      if (!bot?.machineId || !item?.id) {
+        showToast('该电脑未连接或定时任务信息缺失，无法修改');
+        return;
+      }
+      if (bot.detached) {
+        showToast('独立通信账号没有可管理的定时任务');
+        return;
+      }
+      const requestId = crypto.randomUUID();
+      const result = await toggleAutomationWithRetry(
+        {
+          toggle: (target, req) =>
+            machineTunnelHub.toggleBotAutomation(bot.machineId!, bot.accountId ?? bot.id, target, req),
+          fetchLatest: async () => {
+            const rt = await machineTunnelHub
+              .fetchBotRuntime(bot.machineId!, bot.name)
+              .catch(() => null);
+            return (rt?.automations ?? []).map((a) => ({
+              id: a.id,
+              revision: a.revision,
+              enabled: a.status === 'enabled',
+            }));
+          },
+        },
+        { id: item.id, revision: item.revision, enabled: !item.on },
+        requestId,
+      );
+      if (!result.ok) {
+        showToast(result.error || '操作失败，请稍后重试');
+        return;
+      }
+      const nextCrons = mapAutomations(result.automations);
+      setBots((prev) => prev.map((b) => (b.id !== botId ? b : { ...b, crons: nextCrons })));
+      showToast(nextCrons.find((c) => c.id === item.id)?.on ? '定时任务已开启' : '定时任务已暂停');
+    },
+    [getBot, showToast],
+  );
+
+  // —— 数字人权限策略（chat.botPolicy 读/写 + chat.botDirectory 改目录，目录不混入权限写） ——
+  const [botPolicyMap, setBotPolicyMap] = useState<Record<string, BotPolicyInfo>>({});
+  const botPolicyLoadingRef = useRef<Set<string>>(new Set());
+
+  const loadBotPolicy = useCallback(
+    async (botId: string): Promise<BotPolicyInfo | null> => {
+      const bot = getBot(botId);
+      if (!bot?.machineId) return null;
+      if (botPolicyLoadingRef.current.has(botId)) return botPolicyMap[botId] ?? null;
+      botPolicyLoadingRef.current.add(botId);
+      try {
+        const policy = await machineTunnelHub.fetchBotPolicy(bot.machineId, bot.name).catch(() => null);
+        if (policy) setBotPolicyMap((prev) => ({ ...prev, [botId]: policy }));
+        return policy;
+      } finally {
+        botPolicyLoadingRef.current.delete(botId);
+      }
+    },
+    [getBot, botPolicyMap],
+  );
+
+  const saveBotPolicy = useCallback(
+    async (botId: string, permissions: BotPermissionsInfo): Promise<{ ok: boolean; error?: string }> => {
+      const bot = getBot(botId);
+      if (!bot?.machineId) return { ok: false, error: '目标电脑未连接' };
+      const res = await machineTunnelHub.saveBotPolicy(bot.machineId, bot.name, permissions);
+      if (res.ok && res.policy) {
+        setBotPolicyMap((prev) => ({ ...prev, [botId]: res.policy! }));
+        showToast('权限已保存（以服务端返回为准）');
+      } else if (!res.ok) {
+        showToast(res.error || '权限保存失败');
+      }
+      return res;
+    },
+    [getBot, showToast],
+  );
+
+  const changeBotDirectory = useCallback(
+    async (botId: string, directory: string): Promise<{ ok: boolean; error?: string }> => {
+      const bot = getBot(botId);
+      const policy = botPolicyMap[botId];
+      if (!bot?.machineId || !policy) return { ok: false, error: '请先等待权限信息加载' };
+      const res = await machineTunnelHub.setBotDirectory(bot.machineId, bot.name, policy.revision, directory);
+      if (res.ok && res.policy) {
+        setBotPolicyMap((prev) => ({ ...prev, [botId]: res.policy! }));
+        showToast('工作目录已更新');
+      } else if (!res.ok) {
+        showToast(res.error || '工作目录修改失败');
+      }
+      return res;
+    },
+    [getBot, botPolicyMap, showToast],
+  );
 
   const unbindBotExecutor = useCallback(
     async (botId: string) => {
@@ -1500,6 +1788,8 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     activeThreadId,
     setActiveThreadId,
     sendMessage,
+    sendFileMessage,
+    downloadMessageAttachment,
     revokeMessage,
     inviteBotToGroup,
     upgradeRoomStorage,
@@ -1514,6 +1804,10 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     swapBotAvatar,
     addMemoryRule,
     toggleBotCron,
+    botPolicyMap,
+    loadBotPolicy,
+    saveBotPolicy,
+    changeBotDirectory,
     unbindBotExecutor,
     createDigitalPerson,
     createGroupChat,
@@ -1543,6 +1837,8 @@ export const DesktopProvider: React.FC<{ children: React.ReactNode }> = ({ child
     openDocPreview,
     toast,
     showToast,
+    serviceNotice,
+    retryServiceStart,
   };
 
   return <DesktopContext.Provider value={value}>{children}</DesktopContext.Provider>;

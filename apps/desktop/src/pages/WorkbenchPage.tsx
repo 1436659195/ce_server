@@ -70,7 +70,7 @@ export const WorkbenchPage: React.FC = () => {
   return (
     <div className="page-host">
       {/* Left Sidebar: VS Code File Explorer + Bottom 2-Row Compact Host Card with Drop-Up */}
-      <section className="sidebar compact" aria-label="文件树">
+      <section className="sidebar compact" id="pane-list" aria-label="文件树">
         <div className="sidebar-head">
           <h1 className="sidebar-title">文件</h1>
           <div className="top-actions">

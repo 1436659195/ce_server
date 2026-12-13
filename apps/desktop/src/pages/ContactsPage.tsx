@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ALL_FELT_SRCS } from '@/data/avatars';
 import { useDesktop } from '@/state/DesktopContext';
 import type { DossierTab, EngineKind } from '@/types/mori';
+import { BotPolicyPanel } from '@/components/BotPolicyPanel';
 import { PlusIcon, SearchIcon } from '@/components/Icons';
 
 function engineTagCls(engine: EngineKind): 'group' | 'indigo' | 'neutral' {
@@ -22,6 +23,8 @@ export const ContactsPage: React.FC = () => {
     unbindBotExecutor,
     openDmWithBot,
     openModal,
+    botPolicyMap,
+    loadBotPolicy,
   } = useDesktop();
 
   const [search, setSearch] = useState('');
@@ -42,6 +45,12 @@ export const ContactsPage: React.FC = () => {
   }, [bots, search]);
 
   const bot = getBot(activeBotId) ?? bots[0];
+  const activePolicy = bot ? botPolicyMap[bot.id] : undefined;
+
+  // 打开「定时」/「权限」子页时拉取数字人权限策略（canManage 决定可否编辑）
+  useEffect(() => {
+    if ((subTab === 'schedule' || subTab === 'perms') && bot) void loadBotPolicy(bot.id);
+  }, [subTab, bot, loadBotPolicy]);
 
   const commitMemory = () => {
     if (!bot || !memoryDraft.trim()) return;
@@ -53,7 +62,7 @@ export const ContactsPage: React.FC = () => {
   return (
     <div className="page-host" onClick={() => avatarPopOpen && setAvatarPopOpen(false)}>
       {/* Left Contacts List */}
-      <section className="sidebar" aria-label="联系人">
+      <section className="sidebar" id="pane-list" aria-label="联系人">
         <div className="sidebar-head">
           <h1 className="sidebar-title">联系人</h1>
           <div className="top-actions">
@@ -279,18 +288,27 @@ export const ContactsPage: React.FC = () => {
                   <h3>定时任务</h3>
                   <span className="tag neutral">{bot.crons.length} 项</span>
                 </div>
+                {activePolicy && !activePolicy.canManage ? (
+                  <div className="rule-row">
+                    <small style={{ color: 'var(--ink-3)' }}>仅数字人创建者可以开关定时任务</small>
+                  </div>
+                ) : null}
                 {bot.crons.length > 0 ? (
                   bot.crons.map((c, i) => (
-                    <div key={c.title} className="rule-row">
+                    <div key={c.id} className="rule-row">
                       <div>
-                        <strong style={{ display: 'block', fontSize: 13.5 }}>{c.title}</strong>
-                        <small style={{ color: 'var(--ink-3)', fontSize: 12 }}>{c.schedule}</small>
+                        <strong style={{ display: 'block', fontSize: 13.5 }}>{c.name}</strong>
+                        <small style={{ color: 'var(--ink-3)', fontSize: 12 }}>
+                          {c.schedule}
+                          {c.error ? ` · 上次异常：${c.error}` : ''}
+                        </small>
                       </div>
                       <button
                         type="button"
                         className={`switch ${c.on ? 'on' : ''}`}
-                        aria-label={c.title}
-                        onClick={() => toggleBotCron(bot.id, i)}
+                        aria-label={c.name}
+                        disabled={Boolean(activePolicy && !activePolicy.canManage) || bot.detached}
+                        onClick={() => void toggleBotCron(bot.id, i)}
                       />
                     </div>
                   ))
@@ -304,36 +322,7 @@ export const ContactsPage: React.FC = () => {
 
             {subTab === 'perms' && (
               <>
-                <div className="mori-card">
-                  <div className="mori-card-head">
-                    <h3>工作目录</h3>
-                  </div>
-                  <div className="perm-row">
-                    <span>主工作目录</span>
-                    <code>{bot.perms.cwd}</code>
-                  </div>
-                </div>
-                <div className="mori-card">
-                  <div className="mori-card-head">
-                    <h3>运行设置与职责边界</h3>
-                  </div>
-                  <div className="perm-row">
-                    <span>文件权限</span>
-                    <span className="tag pine">{bot.perms.access}</span>
-                  </div>
-                  <div className="perm-row">
-                    <span>自动读取上下文</span>
-                    <span className={`tag ${bot.perms.autoRead ? 'pine' : 'neutral'}`}>
-                      {bot.perms.autoRead ? '已开启' : '关闭'}
-                    </span>
-                  </div>
-                  <div className="perm-row">
-                    <span>写入 / 分支变更前审批</span>
-                    <span className={`tag ${bot.perms.confirmWrite ? 'warn' : 'neutral'}`}>
-                      {bot.perms.confirmWrite ? '需待办箱同意' : '自动执行'}
-                    </span>
-                  </div>
-                </div>
+                <BotPolicyPanel botId={bot.id} />
                 <div className="mori-card">
                   <div className="mori-card-head">
                     <h3>跨电脑授权</h3>

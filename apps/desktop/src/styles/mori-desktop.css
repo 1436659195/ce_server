@@ -87,7 +87,29 @@ button, input, textarea, select { font-family: inherit; }
 .win-ctrl-btn:hover { background: rgba(22, 26, 24, 0.06); color: var(--ink-1); }
 .win-ctrl-btn.close:hover { background: #E5484D; color: #fff; }
 
-.desktop-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+/* Left rail + resizable list + workspace (tablet-mode split, mirroring
+   ce-platform-app-v3): PaneDivider enables it via data-pane-split once the
+   client area reaches 600 CSS px and owns --pane-preferred-width. Content
+   keeps at least 320px; the stored width is clamped to 100vw - nav - 320. */
+.desktop-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+  --pane-nav: 64px;
+  --pane-list-width: var(--pane-drag-width, clamp(216px, var(--pane-preferred-width, clamp(216px, 32vw, 248px)), calc(100vw - var(--pane-nav) - 320px)));
+}
+@media (min-width: 760px) {
+  .desktop-body {
+    --pane-list-width: var(--pane-drag-width, clamp(216px, var(--pane-preferred-width, clamp(280px, 28vw, 326px)), calc(100vw - var(--pane-nav) - 320px)));
+  }
+}
+.desktop-body[data-pane-split='true'] .sidebar { width: var(--pane-list-width); min-width: 0; }
+.desktop-body[data-pane-split='true'][data-pane-collapsed='true'] { --pane-list-width: 0px; }
+/* Collapsed keeps the pane mounted (width 0, hidden, inert) so sessions,
+   drafts and open terminals survive; the divider hides, the edge handle shows. */
+.desktop-body[data-pane-split='true'][data-pane-collapsed='true'] .sidebar { visibility: hidden; overflow: hidden; border-right: 0; }
 .page-host { flex: 1; min-width: 0; min-height: 0; display: flex; overflow: hidden; position: relative; }
 
 /* Slim Far-Left Icon Rail */
@@ -1033,3 +1055,203 @@ button, input, textarea, select { font-family: inherit; }
   font-weight: 650;
   color: var(--ink-2);
 }
+
+/* ==================== PANE DIVIDER (list resize / collapse / restore) ==================== */
+.pane-divider, .pane-frost, .pane-restore, .pane-hint, .pane-collapse-cue { display: none; }
+
+.desktop-body[data-pane-split='true'] .pane-divider {
+  display: block;
+  position: absolute;
+  z-index: 65;
+  top: 0;
+  bottom: 0;
+  /* Full-height 12px mouse hit strip centered on the pane border (App uses a
+     44px touch zone; desktop mouse aim needs less, visual pill is the same). */
+  left: calc(var(--pane-nav) + var(--pane-list-width) - 6px);
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  outline: none;
+}
+.desktop-body[data-pane-split='true'] .pane-divider::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 4px;
+  height: 36px;
+  border-radius: 99px;
+  background: var(--ink-4);
+  box-shadow: 0 0 0 3px var(--bg-chrome);
+  opacity: 0.65;
+}
+.desktop-body[data-pane-split='true'] .pane-divider:is(:hover, :focus-visible)::after,
+.desktop-body[data-pane-resizing='true'] .pane-divider::after,
+.desktop-body[data-pane-collapse-ready='true'] .pane-divider::after {
+  background: var(--pine);
+  opacity: 1;
+}
+.desktop-body[data-pane-split='true'][data-pane-collapsed='true'] .pane-divider { display: none; }
+
+.desktop-body[data-pane-split='true'] .pane-restore:not([hidden]) {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  z-index: 65;
+  left: var(--pane-nav);
+  top: 50%;
+  transform: translateY(-50%);
+  width: 44px;
+  height: 64px;
+  padding: 0;
+  border: 0;
+  border-radius: 0 14px 14px 0;
+  color: var(--ink-3);
+  background: transparent;
+  touch-action: none;
+  cursor: e-resize;
+}
+.desktop-body[data-pane-split='true'] .pane-restore span {
+  width: 14px;
+  height: 48px;
+  margin-right: 28px;
+  border: 1px solid var(--line-strong);
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+  background: var(--bg-chrome);
+  display: grid;
+  place-items: center;
+}
+.desktop-body[data-pane-split='true'] .pane-restore span::after {
+  content: '';
+  width: 3px;
+  height: 22px;
+  border-radius: 99px;
+  background: var(--ink-3);
+  opacity: 0.7;
+}
+.desktop-body[data-pane-split='true'] .pane-restore:is(:hover, :focus-visible) span { background: var(--pine-soft); }
+.desktop-body[data-pane-split='true'] .pane-restore:focus-visible { outline: 2px solid var(--pine); outline-offset: -2px; }
+
+.desktop-body[data-pane-split='true'] .pane-hint:not([hidden]),
+.desktop-body[data-pane-collapse-ready='true'] .pane-collapse-cue {
+  display: block;
+  position: absolute;
+  z-index: 66;
+  pointer-events: none;
+  left: calc(var(--pane-nav) + var(--pane-list-width) + 14px);
+  top: calc(50% - 14px);
+  padding: 6px 10px;
+  border-radius: 8px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: var(--bg-chrome);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.08);
+}
+
+.desktop-body[data-pane-settling='true'] .sidebar { transition: width 180ms ease-out; }
+.desktop-body[data-pane-settling='true'] :is(.pane-divider, .pane-restore, .pane-hint, .pane-collapse-cue) { transition: left 180ms ease-out; }
+
+.desktop-body[data-pane-resizing='true'] .pane-frost {
+  display: block;
+  position: absolute;
+  z-index: 64;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--bg-chrome) 50%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  touch-action: none;
+  cursor: col-resize;
+}
+.pane-frost-left { left: var(--pane-nav); width: var(--pane-list-width); }
+.pane-frost-right { left: calc(var(--pane-nav) + var(--pane-list-width)); right: 0; }
+
+@media (prefers-reduced-motion: reduce) {
+  .desktop-body[data-pane-settling='true'] :is(.sidebar, .pane-divider, .pane-restore, .pane-hint, .pane-collapse-cue) { transition: none; }
+}
+
+/* —— 本机后台服务启动状态提示条（悬浮，不挤占三栏布局；正常时不存在该节点） —— */
+.service-notice {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 92; /* 高于解锁层(75)与标题栏(90)，低于弹窗遮罩(95)与 toast(120) */
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  max-width: min(720px, calc(100% - 48px));
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 14px 36px rgba(22, 26, 24, 0.2);
+}
+.service-notice.severe {
+  background: var(--red-soft);
+  border-color: rgba(204, 51, 51, 0.4);
+}
+.service-notice.mild {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+.service-notice-text { display: grid; gap: 3px; min-width: 0; flex: 1; }
+.service-notice-text strong { font-size: 13.5px; color: var(--ink-1); }
+.service-notice-text small { font-size: 12px; color: var(--ink-2); line-height: 1.45; }
+.service-notice-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.service-notice-retry { white-space: nowrap; }
+.service-notice-close { font-size: 14px; }
+
+/* —— 权限面板：三档开关（禁止/每次询问/允许） —— */
+.seg-group { display: inline-flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--surface-sub); border: 1px solid var(--line); }
+.seg-opt {
+  border: none; background: transparent; padding: 5px 12px; border-radius: 8px;
+  font-size: 12.5px; color: var(--ink-2); cursor: pointer; transition: background 140ms ease, color 140ms ease;
+}
+.seg-opt:hover:not(:disabled) { background: var(--surface-hover); }
+.seg-opt.on { background: var(--surface); color: var(--ink-1); box-shadow: 0 1px 4px rgba(22, 26, 24, 0.12); }
+.seg-opt.on.pine { background: var(--pine-soft); color: var(--pine-deep); }
+.seg-opt:disabled { cursor: default; opacity: 0.55; }
+
+/* —— 附件/图片（vault 盲传）：待发送条与气泡内下载片 —— */
+.attach-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.attach-chip.error { background: var(--red-soft); border-color: rgba(204, 51, 51, 0.4); color: var(--ink-1); }
+.attach-chip-text { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.attach-chip-text strong { font-size: 12.5px; color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.attach-chip-text small { color: var(--ink-3); }
+.attach-chip-retry { padding: 4px 10px; font-size: 12px; }
+.attach-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink-1);
+  font-size: 12.5px;
+  cursor: pointer;
+  max-width: 100%;
+}
+.attach-download:hover:not(:disabled) { background: var(--surface-hover); }
+.attach-download:disabled { opacity: 0.6; cursor: default; }
+.attach-download .attach-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
+.attach-download small { color: var(--ink-3); white-space: nowrap; }
