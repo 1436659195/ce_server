@@ -43,7 +43,7 @@ import { type GroupRuntimeHost } from './group-collaboration-runtime'
 import type { GroupCollaborationDelivery, GroupCollaborationPayload, GroupRoomContext, LiveAgentCard } from '../../shared/group-collaboration'
 import type { GroupBlackboardView } from '../../shared/group-blackboard'
 import { authorizeGroupAction, resolveGroupSenderRole, summarizeBotGraphAuthority, type GroupAuthorityContext } from './group-authority'
-import { DEFAULT_MAX_BOT_TO_BOT_TURNS, evaluateGroupWakeSkip, GroupChatterTracker, shouldSupersedeActiveTurn, summarizeForGroupBlackboard } from './group-rhythm'
+import { evaluateGroupWakeSkip, shouldSupersedeActiveTurn, summarizeForGroupBlackboard } from './group-rhythm'
 
 type Authorization = { directory: string; permissions: BotPermissions; revision: number }
 export interface RuntimeClientOptions { cwd: string; accessMode?: WorkerAccessMode; model?: string; effort?: 'low' | 'medium' | 'high'; onToolCall: (call: CodexToolCall) => Promise<unknown> }
@@ -101,7 +101,6 @@ interface Options {
   collaborationPermit?(helperBotId:string,rootTaskId:string,grantId:string):boolean
   sendPeer?(fromBotId:string,groupId:string,targetBotId:string,event:PeerWire):Promise<void>
   remoteTicket?(botId: string, computerId: string): RemoteTicket | undefined
-  maxBotToBotTurns?: number
   createRemoteChannel?(ticket: RemoteTicket): Promise<RemoteChannel>
 }
 interface RouterSession {
@@ -232,7 +231,6 @@ export class BotRuntimeService {
   private initializationClients = new Map<string, RuntimeClient>()
   private quiescing = new Map<string, number>()
   private routerClients = new Map<string, RouterSession>()
-  private readonly groupChatter = new GroupChatterTracker()
   private active = new Map<string, ActiveWorker>()
   private pumping = new Set<string>()
   private workerJobs = new Map<string, Promise<void>>()
@@ -1207,7 +1205,6 @@ export class BotRuntimeService {
       if (message.state === 'pending') this.store.markInput(message.id, 'failed', undefined, 'Bot 正在停止或切换权限，此消息未派工，请稍后重新提出')
       return this.store.inbox(message.id)!
     }
-    if (message.state === 'pending' && message.author !== 'bot' && conversation.kind === 'group') this.groupChatter.observeHuman(bot.botId, input.groupId)
     if (message.state === 'pending' && message.author!=='bot' && message.senderId===bot.ownerPhoneId) this.store.proactive.observe(bot, 'owner', this.opts.automationNow?.())
     this.routerInputChanged(message); return message
   }
@@ -1556,8 +1553,6 @@ export class BotRuntimeService {
             input,
             isControl: isControlUtterance(input.text),
             authorityCtx: this.groupAuthorityContext(currentBot, input.groupId),
-            chatterCount: this.groupChatter.count(botId, input.groupId),
-            maxBotToBotTurns: this.opts.maxBotToBotTurns ?? DEFAULT_MAX_BOT_TO_BOT_TURNS,
           })
           if (wake.skip) {
             this.store.markInput(input.id, 'routed', { action: 'silent', reason: wake.reason })
@@ -2312,9 +2307,6 @@ export class BotRuntimeService {
         clearTimeout(active.turnGrace); active.writable = true; this.store.updateTask(addition.taskId, { state: 'running' })
       }
       if (d.action !== 'revise') void this.deliver(addition)
-    }
-    if (messages.length && messages[0].groupId !== bot.groupId && messages[0].author === 'bot' && d.replies.length > 0) {
-      this.groupChatter.recordBotReply(bot.botId, messages[0].groupId)
     }
     void this.flush(bot.botId); void this.pump(bot.botId)
     return experienceReceipt ? { experienceReceipt } : {}

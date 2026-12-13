@@ -92,7 +92,7 @@ function graphPermitsBotAction(ctx: GroupAuthorityContext, sender: GroupSenderRe
  * - Human command authority belongs to the room owner, owner-delegated human commanders, and `my_owner`.
  * - Peer digital-person collaboration is guided directly by the group announcement (two soft boundaries)
  *   without a hard peer-approval card gate; each bot still strictly enforces its own owner permissions,
- *   workspace/quota room grants, and wake/chatter brakes.
+ *   workspace/quota room grants, and wake gates.
  */
 export function authorizeGroupAction(
   ctx: GroupAuthorityContext,
