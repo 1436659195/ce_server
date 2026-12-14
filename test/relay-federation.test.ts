@@ -5,6 +5,80 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hub } from '../src/relay/hub'
+import { createRelayServer } from '../src/relay/server'
+import { once } from 'node:events'
+import type { AddressInfo } from 'node:net'
+import type { GroupEnvelope } from '../src/shared/group'
+
+async function relay(dir: string, id: string) {
+  const hub = new Hub(join(dir, id + '.json'), 100, null, join(dir, id + '-groups.json'))
+  const { server, close } = createRelayServer(hub)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const url = 'ws://127.0.0.1:' + (server.address() as AddressInfo).port
+  const { sid, token } = hub.register('ce-' + id, {send() {}})
+  const socket = { send(raw: string) {
+    const frame = JSON.parse(raw)
+    if (frame.type !== 9) return
+    const env = JSON.parse(Buffer.from(frame.payload, 'base64').toString())
+    if (env.op === 'group-result') resolve(env.payload)
+  }}
+  let resolve: (result: { ok: boolean; data?: any }) => void
+  expect(hub.joinPhone(sid, token, socket, 'owner-' + id)).toBe(true)
+  const call = (op: GroupEnvelope['op'], payload: object, groupId?: string) => new Promise<{ ok: boolean; data?: any }>((done, fail) => {
+    const timer = setTimeout(() => fail(Error('timeout: ' + op)), 2000)
+    resolve = result => { clearTimeout(timer); done(result) }
+    hub.onMessage(socket, JSON.stringify({type: 9, payload: Buffer.from(JSON.stringify({ op, payload, groupId, reqId: crypto.randomUUID() })).toString('base64')}))
+  })
+  return { id, hub, url, close, call }
+}
+
+test('two relays learn only accepted member invitations and restore both directions after restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-auto-'))
+  const key = randomBytes(32).toString('base64')
+  const start = async () => {
+    const a = await relay(dir, 'A'), b = await relay(dir, 'B')
+    for (const [local, remote] of [[a,b], [b,a]] as const) {
+      local.hub.configureFederation({ domain: local.id, peers: [{ domain: remote.id, key, url: remote.url, autoJoin: true }] })
+    }
+    return { a, b, async close() { await a.close(); await b.close() } }
+  }
+  let pair = await start()
+  try {
+    const ids: string[] = []
+    for (const [host, guest] of [[pair.a, pair.b], [pair.b, pair.a]] as const) {
+      const room = (await host.call('group-create', { meta: { name: '协作', protocol: 2 }, ownerName: '群主' })).data.groupId
+      ids.push(room)
+      const invite = (await host.call('group-invite', { memberInvite: true }, room)).data.code
+      expect(invite).toStartWith(host.id + ':')
+      const member = { name: '受邀者', protocol: 2, pubKey: randomBytes(32).toString('base64') }
+      const enter = (inviteCode: string) => guest.call('group-join', { memberInvite: true, inviteCode, member })
+      expect((await enter(host.id + ':INVALID')).ok).toBe(false)
+      expect((await enter('UNKNOWN:INVALID')).ok).toBe(false)
+      expect((await guest.call('group-sync', {}, room)).ok).toBe(false)
+      expect(host.hub.groups!.hasVisitor(room, guest.id)).toBe(false)
+      expect(guest.hub.groups!.learnedRooms(guest.id, host.id)).toEqual([])
+      expect((await enter(invite)).ok).toBe(true)
+      expect((await enter(invite)).ok).toBe(true)
+      expect(guest.hub.groups!.learnedRooms(guest.id, host.id)).toEqual([room])
+      expect(host.hub.groups!.hasVisitor(room, guest.id)).toBe(true)
+    }
+    await pair.close()
+    pair = await start()
+    for (const [host, guest, room] of [[pair.a, pair.b, ids[0]!], [pair.b, pair.a, ids[1]!]] as const) {
+      expect(guest.hub.groups!.learnedRooms(guest.id, host.id)).toEqual([room])
+      expect(host.hub.groups!.hasVisitor(room, guest.id)).toBe(true)
+      const sync = await guest.call('group-sync', { markRead: false }, room)
+      expect(sync.ok).toBe(true)
+      expect(sync.data.members).toHaveLength(2)
+    }
+    pair.b.hub.configureFederation({domain:'B', peers:[]})
+    expect((await pair.b.call('group-sync', {}, ids[0])).ok).toBe(false)
+  } finally {
+    await pair.close()
+    rmSync(dir, {recursive:true, force:true})
+  }
+}, 15000)
 
 test('federation defaults off, restricts rooms and retains the previous routes after a bad reload', () => {
   const dir = mkdtempSync(join(tmpdir(), 'relay-federation-'))

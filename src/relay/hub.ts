@@ -157,6 +157,7 @@ export class Hub {
             custody:this.custody ?? undefined,
             control:messagingControl,
             invitePrefix: room => this.federation?.invitePrefix(room) ?? '',
+            visitorDomain: socket => this.federation?.actors.get(socket)?.domain,
             authorizeOwner: (ws, ownerId) => {
               const foreign = this.federation?.actors.get(ws)
               if (foreign) return foreign.role === 'cli' && !!foreign.phones?.includes(ownerId)

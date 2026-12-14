@@ -8,11 +8,12 @@ import type { RelayWS as GroupWS } from './hub'
 export interface FederationPeer {
   domain: string
   key: string
-  rooms: string[]
+  rooms?: string[]
+  autoJoin?: boolean
   url?: string
 }
 export interface FederationConfig { domain: string; peers: FederationPeer[] }
-export interface FederationActor { role: 'cli' | 'phone'; id: string; phones?: string[] }
+export interface FederationActor { role: 'cli' | 'phone'; id: string; phones?: string[]; domain?: string }
 
 const operations = new Set(['group-join', 'group-post', 'group-sync', 'group-ack', 'group-revoke', 'group-leave', 'group-control-get'])
 const prefix = /^[A-Z0-9-]{1,32}:/i
@@ -86,7 +87,17 @@ class Outbound {
   private pending: Array<{ id: string; env: GroupEnvelope }> = []
   private ids = new Map<GroupWS, string>()
   private sockets = new Map<string, GroupWS>()
-  constructor(readonly peer: FederationPeer, private local: string, private actor: (s: GroupWS) => FederationActor | undefined) {}
+  private joining = new Set<string>()
+  constructor(readonly peer: FederationPeer, private local: string, private actor: (s: GroupWS) => FederationActor | undefined,
+    private rooms: Map<string, Outbound>, private groups: GroupRegistry) {}
+
+  private admit(room: string) {
+    const current = this.rooms.get(room)
+    if (current) return current === this
+    if (!this.peer.autoJoin || !this.groups.learnRoom(this.local, this.peer.domain, room)) return false
+    this.rooms.set(room, this)
+    return true
+  }
 
   private connect() {
     const url = new URL(this.peer.url!)
@@ -96,13 +107,19 @@ class Outbound {
       const socket = this.sockets.get(id)
       if (!socket || !this.actor(socket)) return
       const result = localWire(wire, this.local, this.peer.domain)
-      if (result.env.groupId && !this.peer.rooms.includes(result.env.groupId)) throw Error()
+      const { op, payload, groupId } = result.env
+      if (op === 'group-result' && this.joining.delete(id + ':' + payload.reqId) && payload.ok) {
+        const room = payload.data?.groupId
+        if (!room || !this.admit(room)) return reject(socket, { ...result.env, reqId: payload.reqId }, '跨域房间路由未能保存')
+      }
+      if (groupId && this.rooms.get(groupId) !== this) return
       socket.send(result.wire)
     }, send => {
       this.send = send
       for (const {id, env} of this.pending.splice(0)) this.forward(id, env)
     })
     ws.once('close', () => {
+      this.joining.clear()
       this.ws = this.send = undefined
       for (const {id, env} of this.pending.splice(0)) {
         const socket = this.sockets.get(id)
@@ -114,7 +131,12 @@ class Outbound {
   private forward(id: string, env: GroupEnvelope) {
     const socket = this.sockets.get(id)
     const actor = socket && this.actor(socket)
-    if (actor) this.send?.({ id, env, actor, rooms: env.op === 'group-join' ? this.peer.rooms : undefined })
+    if (!actor) return
+    if (env.op === 'group-join') {
+      if (!env.reqId || this.joining.size >= 256) return reject(socket, env)
+      this.joining.add(id + ':' + env.reqId)
+      this.send?.({ id, env, actor, rooms: this.peer.rooms, autoJoin: this.peer.autoJoin })
+    } else this.send?.({ id, env, actor })
   }
 
   post(socket: GroupWS, env: GroupEnvelope) {
@@ -134,6 +156,7 @@ class Outbound {
     const id = this.ids.get(socket)
     if (!id) return
     this.send?.({id})
+    for (const key of this.joining) if (key.startsWith(id + ':')) this.joining.delete(key)
     this.ids.delete(socket)
     this.sockets.delete(id)
   }
@@ -155,20 +178,21 @@ export class Federation {
     this.domain = domain(config.domain)
     if (!Array.isArray(config.peers)) throw Error('invalid federation peers')
     for (const entry of config.peers) {
-      const peer = {...entry, domain: domain(entry.domain)}
+      const peer = {...entry, domain: domain(entry.domain), rooms: entry.rooms ?? []}
       if (peer.domain === this.domain || this.inbound.has(peer.domain) || this.outbound.has(peer.domain)
         || typeof peer.key !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(peer.key)
-        || !Array.isArray(peer.rooms) || !peer.rooms.length
+        || peer.autoJoin !== undefined && typeof peer.autoJoin !== 'boolean'
+        || !Array.isArray(peer.rooms) || !peer.rooms.length && !peer.autoJoin
         || peer.rooms.some(room => typeof room !== 'string' || !/^g_[a-z0-9_-]+$/i.test(room))) throw Error('invalid federation peer')
-      if (peer.url === undefined) {
-        this.inbound.set(peer.domain, peer)
-        continue
-      }
+      if (peer.url === undefined || peer.autoJoin) this.inbound.set(peer.domain, peer)
+      if (peer.url === undefined) continue
       const url = new URL(peer.url)
       if (!['ws:', 'wss:'].includes(url.protocol) || url.password || url.username || url.search || url.hash) throw Error('invalid federation endpoint')
-      const route = new Outbound(peer, this.domain, this.actor)
+      const allowed = new Set(peer.rooms)
+      if (peer.autoJoin) for (const room of groups.learnedRooms(this.domain, peer.domain)) allowed.add(room)
+      const route = new Outbound(peer, this.domain, this.actor, this.rooms, groups)
       this.outbound.set(peer.domain, route)
-      for (const room of peer.rooms) {
+      for (const room of allowed) {
         if (this.rooms.has(room) || groups.groupIds().includes(room)) throw Error('ambiguous federation room')
         this.rooms.set(room, route)
       }
@@ -176,7 +200,7 @@ export class Federation {
   }
 
   invitePrefix(room: string) {
-    return [...this.inbound.values()].some(peer => peer.rooms.includes(room)) ? this.domain + ':' : ''
+    return [...this.inbound.values()].some(peer => peer.autoJoin || peer.rooms?.includes(room)) ? this.domain + ':' : ''
   }
 
   route(socket: GroupWS, env: GroupEnvelope) {
@@ -213,14 +237,20 @@ export class Federation {
       for (const id of channels.keys()) release(id)
     })
     let reply: (packet: unknown) => void
-    link(ws, peer, this.domain, ({id, actor, env, rooms}) => {
+    link(ws, peer, this.domain, ({id, actor, env, rooms, autoJoin}) => {
       if (!this.active.has(ws)) return
       if (!env) return release(id)
       const tag = (name: string) => source + ':' + name
       if (!['cli', 'phone'].includes(actor.role) || !actor.id || typeof actor.id !== 'string') throw Error()
       const socket = channels.get(id) ?? { send: (wire: string) => reply({id, wire}) }
       const room = this.groups.federatedRoom(env)
-      if (!room || !peer.rooms.includes(room) || !operations.has(env.op) || (env.op === 'group-join' && !rooms?.includes(room))) return reject(socket, env)
+      if (!room || !operations.has(env.op)) return reject(socket, env)
+      const joining = env.op === 'group-join'
+      const manual = !peer.url && peer.rooms?.includes(room) && (!joining || rooms?.includes(room))
+      const invited = peer.autoJoin && (joining
+        ? autoJoin === true && env.payload.inviteCode.startsWith(this.domain + ':')
+        : this.groups.hasVisitor(room, source))
+      if (!manual && !invited) return reject(socket, env)
       if (env.op === 'group-join') {
         const member = env.payload.member
         if (member.botId) member.botId = tag(member.botId)
@@ -229,7 +259,7 @@ export class Federation {
       const prior = this.actors.get(socket)
       if (prior && (prior.role !== actor.role || prior.id !== tag(actor.id))) throw Error()
       channels.set(id, socket)
-      this.actors.set(socket, {role: actor.role, id: tag(actor.id), phones: actor.phones?.map(tag)})
+      this.actors.set(socket, {role: actor.role, id: tag(actor.id), phones: actor.phones?.map(tag), domain: source})
       this.dispatch(socket, env)
     }, send => { reply = send })
   }
