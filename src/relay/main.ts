@@ -1,4 +1,5 @@
 import { dirname, join } from 'node:path'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createRelayServer } from './server'
 import { Hub, deriveStateKey } from './hub'
@@ -51,6 +52,19 @@ if (!stateKey) {
 }
 const control = await configuredMessagingControl()
 const hub = new Hub(statePath, 1000, stateKey, join(dirname(statePath), 'groups-state.json'),control)
+const federationFile = process.env.CE_RELAY_FEDERATION_FILE
+if (federationFile) {
+  const reload = () => hub.configureFederation(JSON.parse(readFileSync(federationFile, 'utf8')))
+  reload()
+  process.on('SIGHUP', () => {
+    try {
+      reload()
+      console.log('[relay] federation configuration reloaded')
+    } catch {
+      console.warn('[relay] federation reload failed, keeping current configuration')
+    }
+  })
+}
 // --rotate:一次性维护,重置所有 token 后退出(手机需重新扫码)。
 if (process.argv.includes('--rotate')) {
   hub.rotateTokens()

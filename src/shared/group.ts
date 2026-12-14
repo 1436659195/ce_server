@@ -286,6 +286,8 @@ export interface GroupBotPurgeReq {
 /** group-invite 的应答(限次邀请:默认 10 用/24h —— 同机多个 agent 可共用一条 setup 消息)。
  *  用完/过期即焚。 */
 export interface GroupInvite {
+  memberInvite?: true;
+  invitedPhoneId?: string;
   code: string; // 'XXXX-XXXX'
   groupId: string;
   expiresAt: number;

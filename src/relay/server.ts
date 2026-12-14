@@ -396,6 +396,10 @@ export function createRelayServer(
     startHeartbeat(ws)
     const path = u.pathname.replace(/\/+$/, '') // 去尾斜杠:'/' → ''
     const token = u.searchParams.get('token') ?? ''
+    if (path.startsWith('/federation/')) {
+      if (!hub.federation) return ws.terminate()
+      return hub.federation.accept(ws, path.slice('/federation/'.length))
+    }
     context.role = path === '' || path === '/register' ? 'cli' : path === '/guest' ? 'guest' : 'phone'
     connectionEvent('relay.client_accepted', context)
 
