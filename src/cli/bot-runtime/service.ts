@@ -652,6 +652,11 @@ export class BotRuntimeService {
       const grant = this.store.groupGovernance.get(botId, roomId);
       return !!grant && (grant.state === 'pending_join' || grant.state === 'quota_exceeded');
   }
+  private peerBlocked(input: RuntimeInbox): boolean {
+    if (input.author !== 'bot') return false
+    const grant = this.store.groupGovernance.getPeerApproval(input.botId, input.groupId, input.senderId)
+    return !!grant && (grant.state !== 'approved' || (grant.expiresAt ?? Infinity) <= Date.now())
+  }
   private operationVisible(botId: string, conversationId: string, operation: {
       runId: string;
   }): boolean {
@@ -1556,6 +1561,10 @@ export class BotRuntimeService {
           })
           if (wake.skip) {
             this.store.markInput(input.id, 'routed', { action: 'silent', reason: wake.reason })
+          } else if (this.peerBlocked(input)) {
+            this.store.markInput(input.id, 'routed', { action: 'silent', reason: 'peer_grant_inactive' })
+          } else if (input.author === 'bot' && this.store.peerWakeLimitReached(input)) {
+            this.store.markInput(input.id, 'routed', { action: 'silent', reason: 'peer_wake_limit' })
           }
         }
         allPending = this.store.pendingInbox(botId).filter(input => !this.isRoomCoolingDown(botId, input.groupId) && !this.roomGrantBlocked(botId, input.groupId))
@@ -1631,13 +1640,14 @@ export class BotRuntimeService {
           const relatedRules = selection.long.filter(m => !m.core)
           const explicitTasks = new Set([...messages.flatMap(m => m.targetTaskId ? [m.targetTaskId] : []), ...(workerMessage?.taskId ? [workerMessage.taskId] : []), ...(automationEvent?.job.source.taskId ? [automationEvent.job.source.taskId] : [])])
           const query = [userText, ...relatedRules.map(m => m.prompt), ...allTasks.filter(t => explicitTasks.has(t.id)).map(t => t.goal), automationEvent?.job.name ?? ''].join('\n').slice(0, 2000)
-          const experience = this.store.experienceLibrary.search(botId, { query })
+          const visibleExperience = this.experienceVisibility(botId, groupId)
+          const experience = this.store.experienceLibrary.search(botId, { query }, visibleExperience)
           const disclosedExperiences = new Set(experience.items.map(e => `${e.id}:${e.version}`))
           for (const task of visibleTasks) for (const ref of task.experienceRefs ?? []) disclosedExperiences.add(`${ref.experienceId}:${ref.version}`)
           const bindings: RouterBindings = { policyRevision: bot.policyRevision, currentInputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, workerSource: { worker: !!workerMessage, files: !!workerMessage?.artifactIds?.length },
             tasks: new Map(visibleTasks.map(t => [t.id, { revision: t.revision, questionId: t.question?.id, caseId: t.caseId }])), cases: new Map(visibleCases.map(c => [c.id, { revision: c.revision ?? 1, scopeComplete: true }])) }
           const workerTask = workerMessage?.taskId ? this.store.task(workerMessage.taskId) : undefined
-          const workerCaseExperiences = workerMessage?.lesson && workerTask?.caseId ? this.store.experienceLibrary.listByCase(botId, workerTask.caseId) : []
+          const workerCaseExperiences = workerMessage?.lesson && workerTask?.caseId ? this.store.experienceLibrary.listByCase(botId, workerTask.caseId, visibleExperience) : []
           const conversationItems = groupId === baseBot.groupId ? this.store.conversations.list(botId, baseBot.ownerPhoneId).items : []
           const hasGroups = groupId !== baseBot.groupId || conversationItems.some(c => c.kind === 'group')
           const proactiveView = groupId === baseBot.groupId ? this.store.proactive.view(bot, this.opts.automationNow?.()) : undefined
@@ -1652,7 +1662,13 @@ export class BotRuntimeService {
           const turnTools = routerTools(routerSurface)
           const surfaceTag = `${routerSurface.hasMessaging ? 1 : 0}${routerSurface.hasGroups ? 1 : 0}${routerSurface.proactiveEnabled ? 1 : 0}`
           const authorityCtx = groupId !== baseBot.groupId ? this.groupAuthorityContext(baseBot, groupId) : undefined
-          const groupAuthority = authorityCtx ? { ...summarizeBotGraphAuthority(authorityCtx), ...(message ? { currentSenderRole: resolveGroupSenderRole(authorityCtx, message) } : {}) } : undefined
+          const groupAuthority = authorityCtx ? {
+            ...summarizeBotGraphAuthority(authorityCtx),
+            approvedPeers: this.store.groupGovernance.activePeerGraphEdges(botId, groupId),
+            peers: this.conversationScope(baseBot,groupId).roles.filter(r => r.botId && r.botId !== botId)
+              .map(r => ({ memberId: r.memberId, botId: r.botId, mention: '@' + r.name, role: r.publicReady ? r.role : undefined })),
+            ...(message ? { currentSenderRole: resolveGroupSenderRole(authorityCtx, message) } : {}),
+          } : undefined
           const rawGrant = groupId !== baseBot.groupId ? this.store.groupGovernance.get(botId, groupId) : undefined
           const groupGrant = rawGrant ? { state: rawGrant.state, workspaceDirectory: rawGrant.workspaceDirectory, tokenLimit: rawGrant.tokenLimit, tokensUsed: rawGrant.tokensUsed } : undefined
           let groupBlackboard: { announcement?: { text: string; graph?: unknown }; activities: Array<{ botId: string; memberId: string; taskId: string; state: string; title: string; summary: string; question?: string; updatedAt: number }> } | undefined
@@ -1783,7 +1799,7 @@ export class BotRuntimeService {
               let decision: RouterDecision
               try { decision = bindRouterDecision(call.arguments, this.opts.getBot(botId), bindings) }
               catch (error) { diagnostic.decision(call.arguments, decisionOrigin, 'validation', false, error); throw error }
-              this.validateExperienceSelection(botId, decision, disclosedExperiences)
+              this.validateExperienceSelection(botId, decision, disclosedExperiences, visibleExperience)
               if (memoryRevision !== this.store.memoryLibrary.revision(audience)) throw new Error('记忆已变化，请memory_search重新核实后再决策')
               const chosenTaskId = decision.taskId ?? (decision.action === 'reply' && explicitTasks.size === 1 ? [...explicitTasks][0] : undefined)
               const chosenTask = chosenTaskId ? this.store.task(chosenTaskId) : undefined
@@ -1874,6 +1890,7 @@ export class BotRuntimeService {
                 source = { ...source, taskId: task.id, replyId: result.id }
               }
               const receipt = this.store.experienceLibrary.save(botId, { ...command, requestId: `${turnSourceId}:${command.requestId}` }, source)
+              if (!receipt.duplicate) this.store.conversations.derive(botId, receipt.id, [{ id: message.id, version: this.store.conversations.policy(botId, message.id)!.version }])
               this.store.experience(receipt.id)?.state === 'active' ? session!.sources!.set(receipt.id, receipt.version) : session!.sources!.delete(receipt.id); disclosedExperiences.add(`${receipt.id}:${receipt.version}`); return receipt
             }
             if (call.tool === 'experience_search' || call.tool === 'experience_read') {
@@ -1881,7 +1898,7 @@ export class BotRuntimeService {
               if (call.tool === 'experience_search') {
                 const parsed = EXPERIENCE_SEARCH_SCHEMA.safeParse(call.arguments)
                 if (!parsed.success) throw new Error('经验搜索参数无效')
-                const found = this.store.experienceLibrary.search(botId, parsed.data)
+                const found = this.store.experienceLibrary.search(botId, parsed.data, visibleExperience)
                 const result = boundedExperience(found)
                 for (const item of found.items) disclosedExperiences.add(`${item.id}:${item.version}`)
                 this.store.experienceLibrary.recordExposure(botId, found.items.map(e => ({ experienceId: e.id, version: e.version })), 'display', `${turnSourceId}:search:${call.callId}`)
@@ -1889,7 +1906,7 @@ export class BotRuntimeService {
               }
               const parsed = EXPERIENCE_READ_SCHEMA.safeParse(call.arguments)
               if (!parsed.success) throw new Error('经验读取参数无效')
-              const found = readExperience(this.store, botId, parsed.data, { maxText: 2400 })
+              const found = readExperience(this.store, botId, parsed.data, { maxText: 2400, visible: visibleExperience })
               const result = boundedExperience(found)
               const ref = { experienceId: String(found.id), version: Number(found.version) }
               disclosedExperiences.add(`${ref.experienceId}:${ref.version}`)
@@ -2128,6 +2145,7 @@ export class BotRuntimeService {
       const roomId = messages[0].groupId
       const authorityCtx = this.groupAuthorityContext(bot, roomId)
       for (const input of messages) {
+        if (this.peerBlocked(input)) throw new Error('同伴授权已失效')
         const verdict = authorizeGroupAction(authorityCtx, { author: input.author, senderId: input.senderId, memberId: input.memberId }, d.action)
         if (!verdict.allowed) {
           throw new Error(verdict.reason ?? '当前群成员无权执行此操作')
@@ -2288,10 +2306,10 @@ export class BotRuntimeService {
           if (workerMessage.purpose === 'result' && workerMessage.taskId) {
             this.store.experienceLibrary.acceptUsage(botId, workerMessage.taskId, workerMessage.id)
             if (d.acceptLesson && workerMessage.lesson) {
-              experienceReceipt = this.store.experienceLibrary.acceptLesson(botId, workerMessage.id)
-              const task = this.store.task(workerMessage.taskId)
+              const visible = this.experienceVisibility(botId, workerMessage.groupId)
+              experienceReceipt = this.store.experienceLibrary.acceptLesson(botId, workerMessage.id, visible)
               const source = this.store.conversations.policy(botId, workerMessage.id)
-              if (task?.groupWork && experienceReceipt.created && source) this.store.conversations.derive(botId, experienceReceipt.id, [{ id: source.id, version: source.version }])
+              if (!experienceReceipt.duplicate) this.store.conversations.derive(botId, experienceReceipt.id, source ? [{ id: source.id, version: source.version }] : [])
             }
           }
         }
@@ -2312,13 +2330,20 @@ export class BotRuntimeService {
     void this.flush(bot.botId); void this.pump(bot.botId)
     return experienceReceipt ? { experienceReceipt } : {}
   }
-  private validateExperienceSelection(botId: string, decision: RouterDecision, disclosed: Set<string>): void {
+  private experienceVisibility(botId: string, groupId: string) {
+    const bot = this.opts.getBot(botId)
+    if (bot.groupId === groupId) return
+    const audience = this.store.conversations.audience(botId, bot.ownerPhoneId, groupId)
+    return (id: string) => this.store.conversations.canUse(botId, id, audience)
+  }
+  private validateExperienceSelection(botId: string, decision: RouterDecision, disclosed: Set<string>, visible?: (id: string) => boolean): void {
     if (!decision.experienceRefs?.length) return
     const previous = decision.taskId ? this.requireTask(botId, decision.taskId).experienceRefs ?? [] : []
     for (const ref of decision.experienceRefs) {
       if (!disclosed.has(`${ref.experienceId}:${ref.version}`)) throw new Error('经验版本尚未披露，请先搜索或读取后选用')
       const item = this.store.experienceLibrary.get(botId, ref.experienceId)
       const pinned = this.store.experienceLibrary.get(botId, ref.experienceId, ref.version)
+      if (visible && (!visible(ref.experienceId) || item?.version !== ref.version)) throw new Error('当前会话不可使用这版经验')
       const granted = previous.some(r => r.experienceId === ref.experienceId && r.version === ref.version)
       if (!item || !pinned || item.kind !== 'lesson' || (!granted && (item.state !== 'active' || item.version !== ref.version))) throw new Error('经验不存在、版本变化或不再有效，请重新核对')
     }
@@ -2778,7 +2803,7 @@ export class BotRuntimeService {
     }
     if (call.tool === 'work_changes') return this.changes(worker, task, args)
     if (call.tool === 'work_read_experience') {
-      const found = readExperience(this.store, task.botId, args, { selected: task.experienceRefs ?? [], fullAccess: worker.bot.workerAccessMode === 'full-access' })
+      const found = readExperience(this.store, task.botId, args, { selected: task.experienceRefs ?? [], fullAccess: worker.bot.workerAccessMode === 'full-access', visible: this.experienceVisibility(task.botId, task.groupId) })
       this.store.experienceLibrary.recordExposure(task.botId, [{ experienceId: String(found.id), version: Number(found.version) }], 'read', `${worker.run.id}:${call.callId}`)
       return found
     }
@@ -3679,10 +3704,8 @@ export class BotRuntimeService {
       for (const t of [...directTasks, ...recentTasks]) taskMap.set(t.id, t)
       const tasks = [...taskMap.values()].map(t => ({ id: t.id, caseId: t.caseId, goal: t.goal, state: t.state, summary: t.summary.slice(0, 500), ...(t.experienceRefs?.length ? { experienceRefs: t.experienceRefs } : {}) }))
       const visibleTaskIds = new Set(tasks.map(t => t.id))
-      const rawExperiences = review ? { items: [], total: 0, mode: 'catalog' as const } : this.store.experienceLibrary.search(botId, { query: queryText, limit: 20 })
-      const experiences = publicMemory
-        ? rawExperiences.items.filter(e => this.store.conversations.canUse(botId, e.id, this.store.conversations.audience(botId, bot.ownerPhoneId, bot.groupId)))
-        : rawExperiences.items
+      const visibleExperience = this.experienceVisibility(botId, bot.groupId)
+      const experiences = review ? [] : this.store.experienceLibrary.search(botId, { query: queryText, limit: 20 }, visibleExperience).items
       const disclosedExperiences = new Set<string>(experiences.map(e => `${e.id}:${e.version}`))
       for (const t of taskMap.values()) for (const ref of t.experienceRefs ?? []) disclosedExperiences.add(`${ref.experienceId}:${ref.version}`)
       const readExperiences = new Set<string>()
@@ -3708,16 +3731,14 @@ export class BotRuntimeService {
         if (!review && call.tool === 'experience_search') {
           const parsed = EXPERIENCE_SEARCH_SCHEMA.safeParse(call.arguments)
           if (!parsed.success) throw new Error('经验检索参数无效')
-          const result = this.store.experienceLibrary.search(botId, parsed.data)
-          if (publicMemory) result.items = result.items.filter(e => this.store.conversations.canUse(botId, e.id, this.store.conversations.audience(botId, bot.ownerPhoneId, bot.groupId)))
+          const result = this.store.experienceLibrary.search(botId, parsed.data, visibleExperience)
           for (const e of result.items) { disclosedExperiences.add(`${e.id}:${e.version}`); rememberSource(e.id) }
           return result
         }
         if (!review && call.tool === 'experience_read') {
           const parsed = EXPERIENCE_READ_SCHEMA.safeParse(call.arguments)
           if (!parsed.success) throw new Error('经验读取参数无效')
-          if (publicMemory && !this.store.conversations.canUse(botId, parsed.data.experienceId, this.store.conversations.audience(botId, bot.ownerPhoneId, bot.groupId))) throw new Error('公开复盘只能读取本群可见的经验')
-          const result = readExperience(this.store, botId, parsed.data, { maxText: 4000 })
+          const result = readExperience(this.store, botId, parsed.data, { maxText: 4000, visible: visibleExperience })
           const key = `${String(result.id)}:${String(result.version)}`
           disclosedExperiences.add(key); readExperiences.add(key); rememberSource(String(result.id))
           return result
@@ -3740,8 +3761,8 @@ export class BotRuntimeService {
             source = { ...source, taskId: task.id, replyId: result.id }
           }
           const reqKey = `${batchId}:${command.requestId}`
-          const receipt = this.store.experienceLibrary.save(botId, { ...command, requestId: reqKey.length <= 200 ? reqKey : `bgexp:${createHash('sha256').update(reqKey).digest('hex').slice(0, 32)}` }, source)
-          this.store.conversations.derive(botId, receipt.id, [...memorySources].filter(([id]) => id !== receipt.id).map(([id, version]) => ({ id, version })))
+          const receipt = this.store.experienceLibrary.save(botId, { ...command, requestId: reqKey.length <= 200 ? reqKey : `bgexp:${createHash('sha256').update(reqKey).digest('hex').slice(0, 32)}` }, source, visibleExperience)
+          if (!receipt.duplicate) this.store.conversations.derive(botId, receipt.id, [...memorySources].filter(([id]) => id !== receipt.id).map(([id, version]) => ({ id, version })))
           const key = `${receipt.id}:${receipt.version}`
           disclosedExperiences.add(key); readExperiences.add(key)
           return receipt

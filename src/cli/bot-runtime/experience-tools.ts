@@ -31,7 +31,7 @@ export const NO_LESSON_REASON_JSON = z.toJSONSchema(NO_LESSON_REASON_SCHEMA) as 
 export const EXPERIENCE_USAGE_JSON = z.toJSONSchema(EXPERIENCE_USAGE_SCHEMA) as Record<string, unknown>
 
 /** Both model roles use the same immutable, Bot-scoped material reader. */
-export function readExperience(store: BotRuntimeStore, botId: string, input: unknown, options: { selected?: ExperienceRef[]; fullAccess?: boolean; maxText?: number } = {}): Record<string, unknown> {
+export function readExperience(store: BotRuntimeStore, botId: string, input: unknown, options: { selected?: ExperienceRef[]; fullAccess?: boolean; maxText?: number; visible?: (id: string) => boolean } = {}): Record<string, unknown> {
   const parsed = EXPERIENCE_READ_SCHEMA.safeParse(input)
   if (!parsed.success) throw new Error('经验读取参数无效')
   const args = parsed.data
@@ -45,6 +45,9 @@ export function readExperience(store: BotRuntimeStore, botId: string, input: unk
   const current = library.get(botId, args.experienceId)
   const item = library.get(botId, args.experienceId, args.version)
   if (!current || !item || item.kind !== 'lesson') throw new Error('经验不存在或归属不匹配')
+  const visible = options.visible
+  if (visible && (args.section === 'history' || current.version !== item.version || !visible(item.id) ||
+      item.materials?.some(material => !visible(material.artifactId)))) throw new Error('当前会话只能读取可见的有效经验版本')
   const base = { id: item.id, version: item.version, title: item.title, state: item.state, currentState: current.state, latestVersion: current.version }
   const offset = args.offset ?? 0
   if (args.artifactId) {
