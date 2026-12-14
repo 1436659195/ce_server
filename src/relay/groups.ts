@@ -51,6 +51,7 @@ interface GroupWS {
 /** Hub 提供的上下文(连接身份 + 发送 + 持久化回调)。 */
 export interface GroupRegistryCtx {
   invitePrefix?(room: string): string
+  visitorDomain?(src: GroupWS): string | undefined
   custody?: RelayCustodyController
   control?:import('./messaging/control').MessagingControl
   authorizeOwner?(src: GroupWS, ownerId: string): boolean
@@ -69,6 +70,7 @@ export interface GroupRegistryCtx {
 
 /** 内存中的群状态(成员/opKeys 用 Map,持久化时转数组)。 */
 interface GroupStore {
+  visitorDomains?: Record<string, string>
   signedMode?:boolean
   pendingPost?: { eventId:string;message:GroupStoredMsg;dedupKey:string;markRead?:boolean }
   meta: GroupMeta
@@ -125,6 +127,7 @@ type Ctx = { role: 'cli' | 'phone' | 'guest'; phoneId?: string; cid?: string }
 
 export class GroupRegistry {
   private groups = new Map<string, GroupStore>()
+  private routes = new Map<string, { local: string; remote: string }>()
   private dissolved = new Map<string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }>()
   /** 群 → 在线成员连接(任何 op 触达即挂上;断开即摘除;离线靠 sync 补)。 */
   private fanout = new Map<string, Set<GroupWS>>()
@@ -146,14 +149,16 @@ export class GroupRegistry {
     try {
       const raw = this.ctx.loadState()
       if (!raw) return
-      const o = JSON.parse(raw) as { dissolved?: Array<[string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }]>; v?: number; groups?: Array<{ id: string } & Record<string, unknown>> }
+      const o = JSON.parse(raw) as { routes?: Array<[string, {local: string; remote: string}]>; dissolved?: Array<[string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }]>; v?: number; groups?: Array<{ id: string } & Record<string, unknown>> }
       if (o.v !== 1 || !Array.isArray(o.groups)) return
       this.dissolved = new Map(o.dissolved ?? [])
+      this.routes = new Map(o.routes ?? [])
       for (const s of o.groups) {
         if (!s?.id) continue
         const hire = s.hire as { code: string; createdAt: number } | undefined
         this.groups.set(s.id, {
           meta: s.meta as GroupMeta,
+          visitorDomains: s.visitorDomains as GroupStore['visitorDomains'],
           signedMode:s.signedMode===true,
           pendingPost:s.pendingPost as GroupStore['pendingPost'],
           archivedMembers: new Map((s.archivedMembers as [string, GroupMember][]) ?? []),
@@ -178,6 +183,7 @@ export class GroupRegistry {
     return {
       id,
       meta: g.meta,
+      visitorDomains: g.visitorDomains,
       signedMode: g.signedMode,
       pendingPost: g.pendingPost,
       archivedMembers: Array.from(g.archivedMembers?.entries() ?? []),
@@ -203,7 +209,7 @@ export class GroupRegistry {
         return true
       }
       const groups = Array.from(this.groups.entries()).map(([id, g]) => this.serializeGroup(id, g))
-      this.ctx.saveState(JSON.stringify({ v: 1, groups, dissolved: [...this.dissolved] }))
+      this.ctx.saveState(JSON.stringify({ v: 1, groups, dissolved: [...this.dissolved], routes: [...this.routes] }))
       return true
     } catch {
       /* 本次内存仍有效；需要持久化确认的操作据 false 返回可重试错误。 */
@@ -1245,11 +1251,14 @@ export class GroupRegistry {
       this.reply(src, err('code_invalid', '邀请已绑定其他成员或设备名片不完整'), env.reqId); return
     }
     const existing = [...g.members.values()].find(m => m.human && !m.guest && m.phoneId === phoneId)
+    const domain = inv.memberInvite && this.ctx.visitorDomain?.(src)
     if (existing) {
       if (inv.memberInvite && !inv.invitedPhoneId) {
+        const before = g.visitorDomains
+        if (domain) g.visitorDomains = { ...before, [existing.memberId]: domain }
         inv.invitedPhoneId = phoneId
         inv.usesLeft = 1
-        if (!this.save(inv.groupId)) { delete inv.invitedPhoneId; inv.usesLeft = 2; this.reply(src, err('storage_error', '邀请保存失败'), env.reqId); return }
+        if (!this.save(inv.groupId)) { delete inv.invitedPhoneId; inv.usesLeft = 2; g.visitorDomains = before; this.reply(src, err('storage_error', '邀请保存失败'), env.reqId); return }
       }
       this.fanoutAdd(inv.groupId, src)
       this.bindMember(inv.groupId, existing.memberId, src)
@@ -1283,6 +1292,7 @@ export class GroupRegistry {
     g.members.set(member.memberId, member)
     g.archivedMembers?.delete(member.memberId)
     if (inv.memberInvite) inv.invitedPhoneId = phoneId
+    if (domain) (g.visitorDomains ??= {})[member.memberId] = domain
     inv.usesLeft--
     g.invites = g.invites.filter(i => i.expiresAt >= t)
     if (beforeJoin && !this.save(inv.groupId)) { Object.assign(g, beforeJoin); this.reply(src, err('storage_error', '成员保存失败'), env.reqId); return }
@@ -1395,6 +1405,25 @@ export class GroupRegistry {
     if (!beforeJoin) this.save()
     this.broadcast(inv.groupId, { op: 'group-meta', groupId: inv.groupId, payload: { event: 'member-joined', groupId: inv.groupId, member, ...(this.unified(g) ? { meta: this.currentMeta(g) } : {}) } satisfies GroupMetaEvent })
     this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { groupId: inv.groupId, snapshot: this.snapshot(g, member) } })
+  }
+
+  learnedRooms(local: string, remote: string) {
+    return [...this.routes].flatMap(([room, route]) => route.local === local && route.remote === remote ? [room] : [])
+  }
+
+  learnRoom(local: string, remote: string, room: string) {
+    if (this.groups.has(room) || this.dissolved.has(room) || !/^g_[a-z0-9_-]+$/i.test(room)) return false
+    const current = this.routes.get(room)
+    if (current) return current.local === local && current.remote === remote
+    this.routes.set(room, { local, remote })
+    if (this.save()) return true
+    this.routes.delete(room)
+    return false
+  }
+
+  hasVisitor(room: string, domain: string) {
+    const group = this.groups.get(room)
+    return !!group && Object.entries(group.visitorDomains ?? {}).some(([id, peer]) => peer === domain && group.members.has(id))
   }
 
   federatedRoom(env: GroupEnvelope) {
