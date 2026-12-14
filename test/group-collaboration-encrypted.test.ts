@@ -1,6 +1,8 @@
 import { expect, test } from 'bun:test'
 import nacl from 'tweetnacl'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { randomInt } from 'node:crypto'
+import { BotToolService } from '../src/cli/bot-tools'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Hub } from '../src/relay/hub'
@@ -30,7 +32,7 @@ class Socket {
 }
 
 /** Real Relay, encrypted group messages and independent CE application databases. Only execution/model hooks are deterministic. */
-async function fixture(twoOwners = false) {
+async function fixture(twoOwners = false, live = false) {
   const directory = mkdtempSync(join(tmpdir(), 'group-board-encrypted-'))
   const relay = new Hub(join(directory, 'relay.json'), 100, null, join(directory, 'groups.json'))
   const phone = new Socket(), groupKey = new Uint8Array(32).fill(11), errors: string[] = [], executed: string[] = []
@@ -97,12 +99,40 @@ async function fixture(twoOwners = false) {
     const binding = host.engine.identity(host.id).groups[roomId]
     return { roomId, ownerId: 'owner', membershipEpoch: binding.meta!.membershipEpoch!, active: true, members: binding.members!.map(member => ({ memberId: member.memberId, ownerId: member.phoneId ?? member.ownerPhoneId ?? 'owner', human: !!member.human, ...(member.botId ? { botId: member.botId } : {}), ...(member.machineId ? { machineId: member.machineId } : {}) })) }
   }
+  const numbers = new Map<string, number>(), reads = new Set<string>()
   for (const host of hosts) {
     const runtimeStore = new BotRuntimeStore(join(directory, host.id, 'application.sqlite'))
     runtimeStore.saveSettings({ ...runtimeStore.settings(host.id), mode: 'router-worker', revision: 1 })
     const bot: RuntimeBot = { botId: host.id, name: `数字人${host.id}`, groupId: `dm-${host.id}`, ownerPhoneId: host.ownerId, sourceCwd: directory, directory, permissions: botPermissionPreset('readonly'), policyRevision: 1, commandSandbox: true, platform: host.id === 'a' ? 'codex' : 'claude' }
     const bridge = new DigitalPersonMessagingBridge({ host: host.messagingHost, getBot: id => { if (id !== host.id) throw new Error('not_local'); return bot }, publicRole: () => ({ role: '核查员', description: '核实本机公开资料' }) })
-    const runtime = new BotRuntimeService({ store: runtimeStore, rootDir: join(directory, host.id), tickMs: 100000, routerQuietMs: 0, bubbleGapMs: 0, getBot: id => { if (id !== host.id) throw new Error('not_local'); return bot }, sendReply: reply => bridge.sendReply(reply), checkAccess: async () => ({ directory, permissions: bot.permissions, revision: 1 }), openTools() { return { call: async tool => { if (tool !== 'read_file') throw new Error('unexpected_project_tool'); return `${host.id} 的公开资料及核查依据` }, close() {} } }, createClient(role, clientOptions: RuntimeClientOptions) {
+    const rootDir = join(directory, host.id)
+    if (live) {
+      bot.platform = 'codex'
+      bot.directory = bot.sourceCwd = join(rootDir, 'project')
+      mkdirSync(bot.directory)
+      numbers.set(host.id, randomInt(1000, 9999))
+      writeFileSync(join(bot.directory, 'number.txt'), String(numbers.get(host.id)))
+      runtimeStore.groupGovernance.configureGrant(host.id, host.ownerId, roomId, { workspaceDirectory: bot.directory, tokenLimit: 200000 })
+      if (host.id === 'b') runtimeStore.groupGovernance.decidePeerApproval('b', host.ownerId, roomId, 'a', { action: 'approve', permissions: ['command'], ttlMs: 600000 })
+    }
+    const tools = new BotToolService({ endpoint: () => '', authorize: async () => { throw new Error('unauthorized') } })
+    const runtime = new BotRuntimeService({ store: runtimeStore, rootDir, tickMs: live ? 500 : 100000, routerQuietMs: 0, bubbleGapMs: 0,
+      getBot: id => { if (id !== host.id) throw new Error('not_local'); return bot },
+      sendReply: reply => bridge.sendReply(reply),
+      checkAccess: async () => ({ directory: bot.directory, permissions: bot.permissions, revision: 1 }),
+      openTools(_bot, memberId, authorize) {
+        const grant = tools.open({ name: bot.name, groupId: roomId, memberId, requesterName: bot.name }, (_ctx, op, summary) => authorize(op, summary))
+        return { call: async (tool, args) => {
+          if (!live) {
+            if (tool !== 'read_file') throw new Error('unexpected_project_tool')
+            return `${host.id} 的公开资料及核查依据`
+          }
+          const result = await tools.call(grant.connection.token, tool, args)
+          if (tool === 'read_file' && JSON.stringify(result).includes(String(numbers.get(host.id)))) reads.add(host.id)
+          return result
+        }, close: () => grant.close() }
+      },
+      createClient: live ? undefined : function(role, clientOptions: RuntimeClientOptions) {
       let finish = () => {}
       const done = new Promise<any>(resolve => { finish = () => resolve({ id: 'turn', status: 'completed' }) })
       const submit = async (tool: string, args: Record<string, unknown>) => {
@@ -167,11 +197,33 @@ async function fixture(twoOwners = false) {
     return message.text && !message.application ? [message.text] : []
   })
   for (let count = 0; count < 4; count++) await drain()
-  return { hosts, roomId, errors, executed, drain, advance, humanMessage, ownerTexts, async close() {
+  return { hosts, roomId, errors, executed, drain, advance, humanMessage, ownerTexts, numbers, reads, async close() {
     for (const host of hosts) { for (const worker of host.workers) worker.finish(); await host.bridge?.close(); await host.runtime?.close(); host.runtimeStore?.close(); host.messagingHost.close() }
     relay.close(); rmSync(directory, { recursive: true, force: true })
   } }
 }
+
+test.skipIf(process.env.CE_GROUP_LIVE_MODEL !== 'codex')('live autonomous handoff reads two private numbers and verifies the sum', async () => {
+  const f = await fixture(true, true)
+  try {
+    await f.humanMessage('@数字人a 你负责汇总。请用后台任务 read_file 读取你项目中的 number.txt，然后在群里用 @ 点名另一位数字人，请对方用后台任务读取自己项目中的 number.txt，并回复给你。你收到对方的数据后亲自复核，向群里报告两个数字的加法等式。只读本项目文件，不访问外部数据，不要让人帮忙传话。')
+    const sum = f.numbers.get('a')! + f.numbers.get('b')!
+    let seen = 0
+    for (let n = 0; n < 600; n++) {
+      const texts = f.ownerTexts()
+      for (const text of texts.slice(seen)) console.log(text)
+      seen = texts.length
+      for (const host of f.hosts) {
+        const error = host.runtimeStore!.settings(host.id).error
+        if (error) throw new Error(error)
+      }
+      if (f.reads.size === 2 && texts.some(t => t.includes(String(sum)))) break
+      await Bun.sleep(500)
+    }
+    expect(f.reads.size).toBe(2)
+    expect(f.ownerTexts(true).some(t => t.includes(String(sum)))).toBe(true)
+  } finally { await f.close() }
+}, 330000)
 
 test('natural group messages share context and independent Runtime work over real encrypted transport', async () => {
   const f = await fixture()
@@ -252,6 +304,30 @@ test('two owners hand off encrypted work via their own CE and acknowledge delive
       expect(frames.length).toBeGreaterThan(0)
       expect(JSON.stringify(frames)).not.toMatch(/整理待复核数据|A 数据 42|B 复核通过 42/)
     }
+  } finally { await f.close() }
+}, 15000)
+
+test('direct peer wake budget resets after a human message', async () => {
+  const f = await fixture(true)
+  try {
+    const [a, b] = f.hosts
+    const ask = async (i: number) => {
+      const sent = await a!.engine.send(a!.ctx, { roomId: f.roomId, text: '@数字人b 复核进度', opKey: 'follow-' + i })
+      const message = () => b!.runtimeStore!.inboxByMessageRef('b', f.roomId, sent.messageRef)
+      await f.advance(() => Boolean(message()?.decision))
+      return message()!
+    }
+    for (let i = 0; i < 8; i++) expect((await ask(i)).decision).not.toMatchObject({ reason: 'peer_wake_limit' })
+    expect((await ask(8)).decision).toMatchObject({ action: 'silent', reason: 'peer_wake_limit' })
+    await f.humanMessage('@数字人b 继续复核', {}, 'peer')
+    expect((await ask(9)).decision).not.toMatchObject({ reason: 'peer_wake_limit' })
+    const grants = b!.runtimeStore!.groupGovernance
+    grants.decidePeerApproval('b', 'peer', f.roomId, 'a', { action: 'approve', ttlMs: 60000, now: Date.now() - 61000 })
+    expect((await ask(10)).decision).toMatchObject({ reason: 'peer_grant_inactive' })
+    grants.decidePeerApproval('b', 'peer', f.roomId, 'a', { action: 'approve', ttlMs: 60000 })
+    expect((await ask(11)).decision).not.toMatchObject({ reason: 'peer_grant_inactive' })
+    grants.decidePeerApproval('b', 'peer', f.roomId, 'a', { action: 'revoke' })
+    expect((await ask(12)).decision).toMatchObject({ reason: 'peer_grant_inactive' })
   } finally { await f.close() }
 }, 15000)
 

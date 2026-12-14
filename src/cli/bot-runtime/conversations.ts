@@ -124,7 +124,7 @@ const audienceMatches = (audiences: string[], target: string): boolean => {
 /** Conversation navigation and source policies share the existing SQLite transaction boundary. */
 export class ConversationStore {
     private readonly secret: string;
-    constructor(private readonly db: Database, private readonly purged: (botId: string) => boolean, private readonly sourceCurrent?: (botId: string, id: string) => boolean | undefined, private readonly resolveSourcePolicy?: (botId: string, id: string, stored: SourcePolicy | undefined) => SourcePolicy | undefined) {
+    constructor(private readonly db: Database, private readonly purged: (botId: string) => boolean, private readonly sourceCurrent?: (botId: string, id: string) => boolean | undefined, private readonly resolveSourcePolicy?: (botId: string, id: string, stored: SourcePolicy | undefined, audience?: string) => SourcePolicy | undefined) {
         for (const table of ['bot_conversations', 'conversation_messages', 'source_policies']) {
             db.exec(`CREATE TABLE IF NOT EXISTS ${table}(id TEXT NOT NULL, bot_id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)), PRIMARY KEY(bot_id,id))`);
         }
@@ -391,12 +391,12 @@ export class ConversationStore {
         const text = m.text.slice(offset, offset + length).replace(/[\uD800-\uDBFF]$/, '');
         return { id, conversationId: c.id, text, offset, nextOffset: offset + text.length, hasMore: offset + text.length < m.text.length, textLength: m.text.length };
     }
-    policy(botId: string, id: string): SourcePolicy | undefined {
+    policy(botId: string, id: string, audience?: string): SourcePolicy | undefined {
         const row = this.db.query('SELECT body FROM source_policies WHERE bot_id=? AND id=?').get(botId, id) as {
             body: string;
         } | null;
         const stored = row ? JSON.parse(row.body) : undefined;
-        return this.resolveSourcePolicy?.(botId, id, stored) ?? stored;
+        return this.resolveSourcePolicy?.(botId, id, stored, audience) ?? stored;
     }
     source(value: SourcePolicy): void { this.put('source_policies', value.botId, value.id, value); }
     /** 中间产物(回复、成果)展开成它自己的来源,使来源图保持一层。
@@ -442,7 +442,7 @@ export class ConversationStore {
         let checks = 0;
         const policy = (bot: string, source: string) => {
             const key = JSON.stringify([bot, source]);
-            if (!policies.has(key)) policies.set(key, this.policy(bot, source));
+            if (!policies.has(key)) policies.set(key, this.policy(bot, source, audience));
             return policies.get(key);
         };
         const check = (bot: string, source: string, expectedVersion?: number, currentOnly = false): boolean => {
