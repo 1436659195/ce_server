@@ -102,6 +102,7 @@ test('Phase 4.1: multi-human × multi-agent Relay group join, commander delegati
     membershipEpoch: snap1.meta.membershipEpoch,
     keyEpoch: snap1.meta.keyEpoch + 1,
     slots: [
+      { memberId: memberHumanB.memberId, slot: 'slot-human-b' },
       { memberId: mA1.memberId, slot: 'slot-a1' },
       { memberId: mB1.memberId, slot: 'slot-b1' },
     ],
@@ -120,7 +121,10 @@ test('Phase 4.1: multi-human × multi-agent Relay group join, commander delegati
   const kickRes = call(ownerA, 'group-kick', {
     memberId: mB1.memberId,
     keyEpoch: rot1.data.meta.keyEpoch + 1,
-    slots: [{ memberId: mA1.memberId, slot: 'slot-a1-after-kick' }],
+    slots: [
+      { memberId: memberHumanB.memberId, slot: 'slot-human-b-after-kick' },
+      { memberId: mA1.memberId, slot: 'slot-a1-after-kick' },
+    ],
   }, groupId)
   expect(kickRes.ok).toBe(true)
   expect(kickRes.data.meta.keyRotationRequired).toBe(false)

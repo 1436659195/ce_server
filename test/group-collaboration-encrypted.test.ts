@@ -30,16 +30,17 @@ class Socket {
 }
 
 /** Real Relay, encrypted group messages and independent CE application databases. Only execution/model hooks are deterministic. */
-async function fixture() {
+async function fixture(twoOwners = false) {
   const directory = mkdtempSync(join(tmpdir(), 'group-board-encrypted-'))
   const relay = new Hub(join(directory, 'relay.json'), 100, null, join(directory, 'groups.json'))
   const phone = new Socket(), groupKey = new Uint8Array(32).fill(11), errors: string[] = [], executed: string[] = []
+  const peerPhone = new Socket(), peerKeys = generateKeyPair()
   const send = (socket: Socket, envelope: GroupEnvelope) => relay.onMessage(socket, JSON.stringify({ type: FrameType.GroupFrame, payload: b64(new TextEncoder().encode(JSON.stringify(envelope))) }))
   let sequence = 0
-  const request = async (envelope: Omit<GroupEnvelope, 'reqId'>) => {
-    const reqId = `human-${++sequence}`; send(phone, { ...envelope, reqId })
+  const request = async (envelope: Omit<GroupEnvelope, 'reqId'>, source = phone) => {
+    const reqId = `human-${++sequence}`; send(source, { ...envelope, reqId })
     for (let n = 0; n < 200; n++) {
-      const response = phone.events.find(e => e.op === 'group-result' && (e.payload as GroupResult).reqId === reqId)
+      const response = source.events.find(e => e.op === 'group-result' && (e.payload as GroupResult).reqId === reqId)
       if (response) { const result = response.payload as GroupResult; if (!result.ok) throw new Error(result.error?.message); return result }
       await Bun.sleep(1)
     }
@@ -48,13 +49,14 @@ async function fixture() {
   const hosts = ['a', 'b'].map(id => {
     const socket = new Socket(), keys = generateKeyPair(), cid = `machine-${id}`
     const session = relay.register(cid, socket)
-    if (id === 'a') expect(relay.joinPhone(session.sid, session.token, phone, 'owner')).toBe(true)
+    const ownerId = twoOwners && id === 'b' ? 'peer' : 'owner'
+    if (id === 'a' || twoOwners) expect(relay.joinPhone(session.sid, session.token, id === 'a' ? phone : peerPhone, ownerId)).toBe(true)
     const messagingHost = new MessagingHost({ cid, privateKey: keys.privateKey, publicKey: keys.publicKey, directory: join(directory, id, 'im'), environment: {}, initialSyncDelayMs: 100000, syncIntervalMs: 100000, requestTimeoutMs: 1000, sendEnvelope: envelope => send(socket, envelope) })
     const engine = messagingHost.engine
     socket.receive = envelope => messagingHost.onEnvelope(envelope)
-    engine.createAccount({ id, name: `数字人${id}`, ownerId: 'owner' })
+    engine.createAccount({ id, name: `数字人${id}`, ownerId })
     const token = engine.authority.issue({ accountIds: [id], actions: ['manage', 'read', 'send', 'inbox'] }), ctx = engine.authority.resolve(token, id, 'read')
-    return { id, socket, keys, engine, messagingHost, ctx, runtime: undefined as BotRuntimeService | undefined, runtimeStore: undefined as BotRuntimeStore | undefined, bridge: undefined as DigitalPersonMessagingBridge | undefined, workers: [] as Array<{ taskId: string; itemId: string; phase?: 'review'; submit(tool: string, args: Record<string, unknown>): Promise<unknown>; finish(): void }> }
+    return { id, ownerId, socket, keys, engine, messagingHost, ctx, runtime: undefined as BotRuntimeService | undefined, runtimeStore: undefined as BotRuntimeStore | undefined, bridge: undefined as DigitalPersonMessagingBridge | undefined, workers: [] as Array<{ taskId: string; itemId: string; phase?: 'review'; submit(tool: string, args: Record<string, unknown>): Promise<unknown>; finish(): void }> }
   })
   phone.receive = envelope => {
     if (envelope.op !== 'group-meta') return
@@ -65,26 +67,31 @@ async function fixture() {
   }
   const created = await request({ op: 'group-create', payload: { meta: { name: '协作集成测试', protocol: 2 }, ownerName: '主人' } }), roomId = (created.data as { groupId: string }).groupId
   for (const host of hosts) {
-    const invite = await request({ op: 'group-invite', groupId: roomId, payload: { groupId: roomId } })
-    await host.engine.join(host.ctx, { code: (invite.data as { code: string }).code })
+    const memberInvite = host.ownerId === 'peer'
+    const invite = await request({ op: 'group-invite', groupId: roomId, payload: { groupId: roomId, memberInvite } })
+    const { code } = invite.data as { code: string }
+    if (memberInvite) await request({ op: 'group-join', payload: { inviteCode: code, memberInvite, member: { name: '乙', pubKey: b64(peerKeys.publicKey), protocol: 2 } } }, peerPhone)
+    await host.engine.join(host.ctx, { code })
   }
   await hosts[0]!.engine.sync(hosts[0]!.ctx, roomId)
   const metadata = hosts[0]!.engine.identity('a').groups[roomId].meta!
-  await request({ op: 'group-key-rotate', groupId: roomId, payload: { membershipEpoch: metadata.membershipEpoch, keyEpoch: metadata.keyEpoch! + 1, slots: hosts.map(host => {
+  const recipients = hosts[0]!.engine.identity('a').groups[roomId].members!.filter(member => member.pubKey)
+  await request({ op: 'group-key-rotate', groupId: roomId, payload: { membershipEpoch: metadata.membershipEpoch, keyEpoch: metadata.keyEpoch! + 1, slots: recipients.map(member => {
     const ephemeral = generateKeyPair()
-    return { memberId: host.engine.identity(host.id).groups[roomId].memberId, slot: b64(Buffer.concat([ephemeral.publicKey, seal(sharedSecret(ephemeral.privateKey, host.keys.publicKey), groupKey)])) }
+    return { memberId: member.memberId, slot: b64(Buffer.concat([ephemeral.publicKey, seal(sharedSecret(ephemeral.privateKey, Buffer.from(member.pubKey!, 'base64')), groupKey)])) }
   }) } })
   for (const host of hosts) await host.engine.sync(host.ctx, roomId)
-  {
+  for (const ownerId of new Set(hosts.map(h => h.ownerId))) {
+    const owned = hosts.filter(host => host.ownerId === ownerId)
     const ownerKeys = nacl.sign.keyPair()
-    await request({ op: 'group-owner-pin', payload: { signingPublicKey: b64(ownerKeys.publicKey) } })
-    for (const host of hosts) {
-      const keys = host.engine.custodyDeviceKeys('owner')
+    await request({ op: 'group-owner-pin', payload: { signingPublicKey: b64(ownerKeys.publicKey) } }, ownerId === 'owner' ? phone : peerPhone)
+    for (const host of owned) {
+      const keys = host.engine.custodyDeviceKeys(ownerId)
       const certificate = issueDeviceAuthorization({ version: 1, ...keys, issuedAt: Date.now() - 1000, expiresAt: Date.now() + 60_000 }, ownerKeys.secretKey)
-      expect((await host.messagingHost.operation({ op: 'custodyDeviceAuthorize', certificate, ownerSigningPublicKey: b64(ownerKeys.publicKey) }, 'owner')).ok).toBe(true)
+      expect((await host.messagingHost.operation({ op: 'custodyDeviceAuthorize', certificate, ownerSigningPublicKey: b64(ownerKeys.publicKey) }, ownerId)).ok).toBe(true)
     }
-    for (let n = 0; n < 100 && relay.custody!.historySources('owner').length < 2; n++) await Bun.sleep(5)
-    expect(relay.custody!.historySources('owner')).toHaveLength(2)
+    for (let n = 0; n < 100 && relay.custody!.historySources(ownerId).length < owned.length; n++) await Bun.sleep(5)
+    expect(relay.custody!.historySources(ownerId)).toHaveLength(owned.length)
   }
   const context = (host: typeof hosts[number]): GroupRoomContext => {
     const binding = host.engine.identity(host.id).groups[roomId]
@@ -93,7 +100,7 @@ async function fixture() {
   for (const host of hosts) {
     const runtimeStore = new BotRuntimeStore(join(directory, host.id, 'application.sqlite'))
     runtimeStore.saveSettings({ ...runtimeStore.settings(host.id), mode: 'router-worker', revision: 1 })
-    const bot: RuntimeBot = { botId: host.id, name: `数字人${host.id}`, groupId: `dm-${host.id}`, ownerPhoneId: 'owner', sourceCwd: directory, directory, permissions: botPermissionPreset('readonly'), policyRevision: 1, commandSandbox: true, platform: host.id === 'a' ? 'codex' : 'claude' }
+    const bot: RuntimeBot = { botId: host.id, name: `数字人${host.id}`, groupId: `dm-${host.id}`, ownerPhoneId: host.ownerId, sourceCwd: directory, directory, permissions: botPermissionPreset('readonly'), policyRevision: 1, commandSandbox: true, platform: host.id === 'a' ? 'codex' : 'claude' }
     const bridge = new DigitalPersonMessagingBridge({ host: host.messagingHost, getBot: id => { if (id !== host.id) throw new Error('not_local'); return bot }, publicRole: () => ({ role: '核查员', description: '核实本机公开资料' }) })
     const runtime = new BotRuntimeService({ store: runtimeStore, rootDir: join(directory, host.id), tickMs: 100000, routerQuietMs: 0, bubbleGapMs: 0, getBot: id => { if (id !== host.id) throw new Error('not_local'); return bot }, sendReply: reply => bridge.sendReply(reply), checkAccess: async () => ({ directory, permissions: bot.permissions, revision: 1 }), openTools() { return { call: async tool => { if (tool !== 'read_file') throw new Error('unexpected_project_tool'); return `${host.id} 的公开资料及核查依据` }, close() {} } }, createClient(role, clientOptions: RuntimeClientOptions) {
       let finish = () => {}
@@ -118,12 +125,15 @@ async function fixture() {
           const start = current?.text.includes('交办') && (assigned || current.text.includes('自主处理'))
           return { threadId, turnId: 'turn', done: Promise.resolve().then(async () => {
             const answerTask = current?.text.startsWith('可以，按中文整理') && data.tasks?.find((task: { question?: unknown }) => task.question)
+            const quotedTask = start && current.targetTaskId
+              ? await submit('task_inspect', { taskId: current.targetTaskId }) as { caseId: string }
+              : undefined
             const decision = answerTask
               ? { action: 'answer', taskId: answerTask.id, replies: ['收到，继续原任务'] }
               : start
-              ? { action: 'start', replies: [`${host.id}已接单`], goal: current.text, newCase: { title: '独立交办', object: current.id, goal: current.text }, allowedOps: ['read'], acceptance: ['交付核查'], delivery: 'chat' }
-              : { action: 'reply', replies: current?.author === 'bot' ? [] : current ? [`${host.id}可以先说明处理办法`] : [data.workerMessage?.purpose === 'question' ? data.workerMessage.text : '已完成核查。'], ...(data.workerMessage && current ? { workerReplyIndexes: [0] } : {}) }
-            await clientOptions.onToolCall({ threadId, turnId: 'turn', callId: 'route', tool: 'router_decide', arguments: routerCall({ ...decision, basis: '本测试确定性意图，仅真实人类明确交办开工' }) })
+              ? { action: 'start', replies: [`${host.id}已接单`], goal: current.text, ...(quotedTask ? { caseId: quotedTask.caseId } : { newCase: { title: '独立交办', object: current.id, goal: current.text } }), allowedOps: ['read'], acceptance: ['交付核查'], delivery: 'chat' }
+              : { action: 'reply', replies: current?.author === 'bot' ? [] : current ? [`${host.id}可以先说明处理办法`] : [data.workerMessage?.text ?? '已完成核查。'], ...(data.workerMessage && current ? { workerReplyIndexes: [0] } : {}) }
+            await clientOptions.onToolCall({ threadId, turnId: 'turn', callId: 'route', tool: 'router_decide', arguments: routerCall({ ...decision, basis: '群消息明确交办并符合接单范围时开工' }) })
             return { id: 'turn', status: 'completed' as const }
           }) }
         }, steer: async () => '', interrupt: async () => { finish() }, close: async () => { finish() } }
@@ -136,20 +146,28 @@ async function fixture() {
       await host.bridge!.drain(); (host.runtime as any).tick()
     }
   }
-  const human = context(hosts[0]!).members.find(m => m.human)!
-  const humanMessage = async (text: string, extra: { mentions?: string[]; quote?: { author: string; text: string; messageRef: string }; application?: unknown } = {}) => {
+  const advance = async (check: () => boolean) => {
+    for (let n = 0; n < 300 && !check(); n++) { await drain(); await Bun.sleep(5) }
+    expect(check()).toBe(true)
+  }
+  const peerSlot = peerPhone.events.findLast(event => event.op === 'group-keyslot')?.payload as {slot: string} | undefined
+  const slot = Buffer.from(peerSlot?.slot ?? '', 'base64')
+  const peerKey = peerSlot && open(sharedSecret(peerKeys.privateKey, slot.subarray(0, 32)), slot.subarray(32))
+  if (twoOwners) expect(peerKey).toEqual(groupKey)
+  const humanMessage = async (text: string, extra: { mentions?: string[]; quote?: { author: string; text: string; messageRef: string }; application?: unknown } = {}, ownerId = 'owner') => {
+    const human = context(hosts[0]!).members.find(m => m.human && m.ownerId === ownerId)!
     const posted = await request({ op: 'group-post', groupId: roomId, payload: { protocol: 2, membershipEpoch: context(hosts[0]!).membershipEpoch, keyEpoch: hosts[0]!.engine.identity('a').groups[roomId].meta!.keyEpoch, memberId: human.memberId, eventKind: 'human_message',
-      ct: b64(seal(groupKey, new TextEncoder().encode(JSON.stringify({ kind: 'text', text, ...extra })))), opKey: `text-${++sequence}`, readMode: 'explicit' } })
+      ct: b64(seal(ownerId === 'owner' ? groupKey : peerKey!, new TextEncoder().encode(JSON.stringify({ kind: 'text', text, ...extra })))), opKey: `text-${++sequence}`, readMode: 'explicit' } }, ownerId === 'owner' ? phone : peerPhone)
     return posted.data as { seq: number }
   }
-  const ownerTexts = () => phone.events.filter(event => event.op === 'group-msg').flatMap(event => {
+  const ownerTexts = (peer = false) => (peer ? peerPhone : phone).events.filter(event => event.op === 'group-msg').flatMap(event => {
     const payload = event.payload as { ct?: string }; if (!payload.ct) return []
-    const plain = open(groupKey, Buffer.from(payload.ct, 'base64')); if (!plain) return []
+    const plain = open(peer ? peerKey! : groupKey, Buffer.from(payload.ct, 'base64')); if (!plain) return []
     const message = JSON.parse(new TextDecoder().decode(plain)) as { text?: string; application?: unknown }
     return message.text && !message.application ? [message.text] : []
   })
   for (let count = 0; count < 4; count++) await drain()
-  return { hosts, roomId, errors, executed, drain, humanMessage, ownerTexts, async close() {
+  return { hosts, roomId, errors, executed, drain, advance, humanMessage, ownerTexts, async close() {
     for (const host of hosts) { for (const worker of host.workers) worker.finish(); await host.bridge?.close(); await host.runtime?.close(); host.runtimeStore?.close(); host.messagingHost.close() }
     relay.close(); rmSync(directory, { recursive: true, force: true })
   } }
@@ -158,11 +176,7 @@ async function fixture() {
 test('natural group messages share context and independent Runtime work over real encrypted transport', async () => {
   const f = await fixture()
   try {
-    const [a, b] = f.hosts
-    const advance = async (check: () => boolean) => {
-      for (let n = 0; n < 300 && !check(); n++) { await f.drain(); await Bun.sleep(5) }
-      expect(check()).toBe(true)
-    }
+    const { hosts: [a, b], advance } = f
     const settle = async () => { for (let n = 0; n < 8; n++) { await f.drain(); await Bun.sleep(5) } }
     const count = (host: typeof a) => host.runtimeStore!.tasks(host.id).length
 
@@ -204,6 +218,7 @@ test('natural group messages share context and independent Runtime work over rea
     expect(aReply).toBeDefined()
     await f.humanMessage('交办：就按你说的再核查B资料', { quote: { author: '伪造显示名不作授权', text: '显示快照', messageRef: aReply!.ref } })
     await advance(() => count(a!) === 2)
+    expect(a!.runtimeStore!.tasks('a').find(task => task.id !== first.id)?.caseId).toBe(first.caseId)
     expect(count(b!)).toBe(0)
 
     await f.humanMessage('@all 交办：各自核查本机公开资料', { mentions: ['*'] })
@@ -215,17 +230,48 @@ test('natural group messages share context and independent Runtime work over rea
 }, 15000)
 
 
-test('Router may autonomously start group work from unmentioned human and bot messages', async () => {
+test('two owners hand off encrypted work via their own CE and acknowledge delivery', async () => {
+  const f = await fixture(true)
+  try {
+    const { hosts: [a, b], advance } = f
+    for (const [host, goal, result] of [[a!, '整理待复核数据', 'A 数据 42'], [b!, '复核 A 数据 42', 'B 复核通过 42']] as const) {
+      await f.humanMessage(`@数字人${host.id} 交办：${goal}`, {}, host.ownerId)
+      await advance(() => host.workers.length === 1)
+      const worker = host.workers[0]!, task = host.runtimeStore!.task(worker.taskId)!
+      expect(task.mandate.ownerPhoneId).toBe(host.ownerId)
+      expect(host.runtimeStore!.inbox(task.originInputId)?.senderId).toBe(host.ownerId)
+      expect(task.goal).toContain(goal)
+      await worker.submit('work_finish', { revision: task.revision, text: result, checks: ['数值已核对'], noLessonReason: '例行核对' })
+      await advance(() => f.ownerTexts().includes(result) && f.ownerTexts(true).includes(result))
+    }
+    await f.humanMessage('已验收 B 复核通过 42')
+    await advance(() => f.ownerTexts(true).includes('已验收 B 复核通过 42'))
+    expect(f.executed).toHaveLength(2)
+    for (const host of f.hosts) {
+      const frames = host.socket.events.filter(event => event.op === 'group-msg')
+      expect(frames.length).toBeGreaterThan(0)
+      expect(JSON.stringify(frames)).not.toMatch(/整理待复核数据|A 数据 42|B 复核通过 42/)
+    }
+  } finally { await f.close() }
+}, 15000)
+
+test('Router may take unmentioned human work but needs explicit peer addressing for ordinary bot handoff', async () => {
   const f = await fixture()
   try {
-    const [a, b] = f.hosts
-    const advance = async (check: () => boolean) => { for (let n = 0; n < 300 && !check(); n++) { await f.drain(); await Bun.sleep(5) }; expect(check()).toBe(true) }
+    const { hosts: [a, b], advance } = f
     await f.humanMessage('自主处理，交办：请核查公开资料，不需要@')
     await advance(() => a!.workers.length === 1 && b!.workers.length === 1)
     expect(a!.runtimeStore!.tasks('a')).toHaveLength(1)
     expect(b!.runtimeStore!.tasks('b')).toHaveLength(1)
     expect(a!.runtimeStore!.tasks('a')[0]!.groupWork).toBeUndefined()
-    const sent = await b!.engine.send(b!.ctx, { roomId: f.roomId, text: '自主处理，交办：请核查这条同伴消息', opKey: 'bot-autonomous-conversation' })
+    const passive = await b!.engine.send(b!.ctx, { roomId: f.roomId, text: '自主处理，交办：请核查这条未点名的同伴消息', opKey: 'bot-unaddressed' })
+    expect(passive.state).toBe('accepted')
+    const peerInput = () => a!.runtimeStore!.inboxByMessageRef('a', f.roomId, passive.messageRef)
+    await advance(() => Boolean(peerInput()?.decision))
+    expect(peerInput()?.decision).toMatchObject({ action: 'silent', reason: 'unaddressed_peer_bot' })
+    expect(a!.runtimeStore!.conversations.history('a', 'owner', { conversationId: f.roomId }).messages.some(message => message.text.includes('未点名的同伴消息'))).toBe(true)
+    expect(a!.runtimeStore!.tasks('a')).toHaveLength(1)
+    const sent = await b!.engine.send(b!.ctx, { roomId: f.roomId, text: '@数字人a 交办：请核查这条同伴消息', opKey: 'bot-autonomous-conversation' })
     expect(sent.state).toBe('accepted')
     await advance(() => a!.workers.length === 2)
     expect(b!.runtimeStore!.tasks('b')).toHaveLength(1)

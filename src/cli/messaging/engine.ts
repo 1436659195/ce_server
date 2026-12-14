@@ -240,7 +240,10 @@ export class MessengerEngine implements MessengerPort {
   }
   join(ctx: AccountContext, input: { code: string; roomId?: string; reclaim?: boolean }): Promise<{ roomId: string; memberId: string; members: GroupMember[] }> {
     this.authority.assert(ctx, 'manage', input.roomId)
-    return this.membershipChange(ctx.accountId, () => this.joinRoom(ctx, input))
+    const code = input.code.trim().replace('：', ':')
+    if (!code.includes(':')) return this.membershipChange(ctx.accountId, () => this.joinRoom(ctx, input))
+    if (!/^[A-Z0-9-]{1,32}:[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(code)) return Promise.reject(new Error('invalid_member_invite'))
+    return this.membershipChange(ctx.accountId, () => this.joinRoom(ctx, { ...input, code: code.toUpperCase() }))
   }
   private async joinRoom(ctx: AccountContext, input: { code: string; roomId?: string; reclaim?: boolean }): Promise<{ roomId: string; memberId: string; members: GroupMember[] }> {
     this.authority.assert(ctx, 'manage', input.roomId)
