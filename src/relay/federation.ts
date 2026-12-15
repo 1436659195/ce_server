@@ -3,6 +3,7 @@ import { WebSocket } from 'ws'
 import { open, seal } from '../shared/crypto'
 import type { GroupEnvelope, GroupJoinReq } from '../shared/group'
 import type { GroupRegistry } from './groups'
+import { reservedMobileId } from './mobile'
 import type { RelayWS as GroupWS } from './hub'
 
 export interface FederationPeer {
@@ -15,7 +16,7 @@ export interface FederationPeer {
 export interface FederationConfig { domain: string; peers: FederationPeer[] }
 export interface FederationActor { role: 'cli' | 'phone'; id: string; phones?: string[]; domain?: string }
 
-const operations = new Set(['group-join', 'group-post', 'group-sync', 'group-ack', 'group-revoke', 'group-leave', 'group-control-get'])
+const operations = new Set(['group-admission', 'group-join', 'group-post', 'group-sync', 'group-ack', 'group-revoke', 'group-leave', 'group-control-get', 'group-direct-close'])
 const prefix = /^[A-Z0-9-]{1,32}:/i
 const domain = (name: string) => {
   if (typeof name !== 'string' || !/^[A-Z0-9-]{1,32}$/i.test(name)) throw new Error('invalid federation domain')
@@ -75,8 +76,8 @@ function localWire(wire: string, local: string, remote: string) {
   return { env, wire: JSON.stringify({ type: 9, payload: Buffer.from(JSON.stringify(env)).toString('base64') }) }
 }
 
-function reject(socket: GroupWS, env: GroupEnvelope, reason = '该中继未开放此房间的跨域访问') {
-  const data = { op: 'group-result', payload: { reqId: env.reqId ?? '', ok: false, error: { code: 'not_member', message: reason } } }
+function reject(socket: GroupWS, env: GroupEnvelope, reason = '该中继未开放此房间的跨域访问', code = 'not_member') {
+  const data = { op: 'group-result', payload: { reqId: env.reqId ?? '', ok: false, error: { code, message: reason } } }
   socket.send(JSON.stringify({type: 9, payload: Buffer.from(JSON.stringify(data)).toString('base64')}))
   return true
 }
@@ -108,7 +109,7 @@ class Outbound {
       if (!socket || !this.actor(socket)) return
       const result = localWire(wire, this.local, this.peer.domain)
       const { op, payload, groupId } = result.env
-      if (op === 'group-result' && this.joining.delete(id + ':' + payload.reqId) && payload.ok) {
+      if (op === 'group-result' && this.joining.delete(id + ':' + payload.reqId) && payload.ok && !payload.data?.pending) {
         const room = payload.data?.groupId
         if (!room || !this.admit(room)) return reject(socket, { ...result.env, reqId: payload.reqId }, '跨域房间路由未能保存')
       }
@@ -197,6 +198,7 @@ export class Federation {
         this.rooms.set(room, route)
       }
     }
+    groups.admissionPeers = [...this.outbound.values()].filter(route => route.peer.autoJoin).map(route => route.peer.domain)
   }
 
   invitePrefix(room: string) {
@@ -205,9 +207,12 @@ export class Federation {
 
   route(socket: GroupWS, env: GroupEnvelope) {
     const join = env.op === 'group-join' ? env.payload as GroupJoinReq : undefined
-    const source = typeof join?.inviteCode === 'string' ? join.inviteCode.match(prefix)?.[0].slice(0, -1).toUpperCase() : undefined
+    const source = env.op === 'group-admission' ? (env.payload as { domain?: string })?.domain
+      : typeof join?.inviteCode === 'string' ? join.inviteCode.match(prefix)?.[0].slice(0, -1).toUpperCase() : undefined
     const route = source ? this.outbound.get(source) : this.rooms.get(env.groupId ?? '')
     const actor = this.actor(socket)
+    if (actor?.role === 'cli' && [actor.id, join?.member?.ownerPhoneId, join?.member?.botId].some(reservedMobileId))
+      return reject(socket, env)
     for (const name of [actor?.id, join?.member?.ownerPhoneId, join?.member?.botId]) {
       if (typeof name !== 'string') continue
       const namespace = name.match(prefix)?.[0].slice(0, -1).toUpperCase()
@@ -243,14 +248,22 @@ export class Federation {
       const tag = (name: string) => source + ':' + name
       if (!['cli', 'phone'].includes(actor.role) || !actor.id || typeof actor.id !== 'string') throw Error()
       const socket = channels.get(id) ?? { send: (wire: string) => reply({id, wire}) }
-      const room = this.groups.federatedRoom(env)
-      if (!room || !operations.has(env.op)) return reject(socket, env)
+      const room = this.groups.federatedRoom(env) ?? ''
+      const admission = env.op === 'group-admission' && actor.role === 'phone' && peer.autoJoin
+      if ((!room && !(admission && !env.groupId && env.payload?.action === 'list')) || !operations.has(env.op)) return reject(socket, env)
+      if (admission && typeof env.payload?.target === 'string') {
+        const target = env.payload.target
+        env.payload.target = target.startsWith(this.domain + ':') ? target.slice(this.domain.length + 1) : prefix.test(target) ? target : tag(target)
+      }
       const joining = env.op === 'group-join'
       const manual = !peer.url && peer.rooms?.includes(room) && (!joining || rooms?.includes(room))
       const invited = peer.autoJoin && (joining
         ? autoJoin === true && env.payload.inviteCode.startsWith(this.domain + ':')
         : this.groups.hasVisitor(room, source))
-      if (!manual && !invited) return reject(socket, env)
+      if (!manual && !invited && !admission) {
+        if (peer.autoJoin && env.op === 'group-sync' && actor.role === 'phone' && this.groups.formerPhone(room, tag(actor.id))) return reject(socket, env, '不在群内', 'membership_ended')
+        return reject(socket, env)
+      }
       if (env.op === 'group-join') {
         const member = env.payload.member
         if (member.botId) member.botId = tag(member.botId)

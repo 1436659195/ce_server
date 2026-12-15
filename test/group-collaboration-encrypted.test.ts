@@ -71,8 +71,16 @@ async function fixture(twoOwners = false, live = false) {
   for (const host of hosts) {
     const memberInvite = host.ownerId === 'peer'
     const invite = await request({ op: 'group-invite', groupId: roomId, payload: { groupId: roomId, memberInvite } })
-    const { code } = invite.data as { code: string }
-    if (memberInvite) await request({ op: 'group-join', payload: { inviteCode: code, memberInvite, member: { name: '乙', pubKey: b64(peerKeys.publicKey), protocol: 2 } } }, peerPhone)
+    let { code } = invite.data as { code: string }
+    if (memberInvite) {
+      const member = { name: '乙', pubKey: b64(peerKeys.publicKey), protocol: 2 }
+      await request({ op: 'group-join', payload: { inviteCode: code, memberInvite, member } }, peerPhone)
+      const list = async (socket: Socket) => ((await request({ op: 'group-admission', payload: { action: 'list' } }, socket)).data as { items: { code: string; id: string }[] }).items[0]!
+      await request({ op: 'group-admission', groupId: roomId, payload: { action: 'approve', reviewId: (await list(phone)).id } })
+      const item = await list(peerPhone)
+      code = item.code
+      await request({ op: 'group-join', payload: { inviteCode: code, admissionId: item.id, memberInvite, member } }, peerPhone)
+    }
     await host.engine.join(host.ctx, { code })
   }
   await hosts[0]!.engine.sync(hosts[0]!.ctx, roomId)
