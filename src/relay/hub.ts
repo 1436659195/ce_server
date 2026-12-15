@@ -2,6 +2,9 @@ import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { decodeFrame, encodeFrame, FrameType } from '../shared/frame'
 import { GroupRegistry } from './groups'
+import { Federation, type FederationConfig } from './federation'
+import { mobileOperation, reservedMobileId } from './mobile'
+import { MobileDevices } from './mobile-devices'
 import { RelayCustodyController } from './messaging/custody'
 import { MessagingControl } from './messaging/control'
 import { LocalSqliteControlStore } from './messaging/control-store'
@@ -42,6 +45,7 @@ export function decryptState(blob: string, key: Buffer | null): string {
 /** 中继需要的最小 WS 接口(只用 send)。真实 ws.WebSocket 满足;测试用假对象。 */
 export interface RelayWS {
   send(data: string): void
+  close?(code: number, reason: string): void
 }
 
 interface Session {
@@ -99,7 +103,42 @@ function cliLeftNotice(): string {
  * 中继重启后 cli 重连仍拿到同一 sid → 手机存的配对码长期有效、不用重扫。
  */
 export class Hub {
+  federation?: Federation
+
+  configureFederation(config: FederationConfig) {
+    const groups = this.groups
+    if (!groups) throw Error('federation requires group storage')
+    const next = new Federation(config, groups, socket => {
+      const mobile = this.mobiles?.get(socket)
+      if (mobile) return { role: 'phone', id: mobile }
+      const actor = this.wsMeta.get(socket)
+      if (actor?.role === 'phone' && actor.phoneId) return {role: 'phone', id: actor.phoneId}
+      if (actor?.role === 'cli' && actor.cid) return {role: 'cli', id: actor.cid, phones: [...(this.sessions.get(actor.sid)?.phones.values() ?? [])]}
+    }, (socket, env) => {
+      if (env.op === 'group-control-get' && this.messagingEvents?.handle(socket, env)) return
+      groups.handle(socket, JSON.stringify(env))
+    })
+    this.federation?.close()
+    this.federation = next
+  }
   private sessions = new Map<string, Session>()
+  private readonly mobiles?: MobileDevices
+  private challenges = new WeakMap<RelayWS, string>()
+
+  mobileChallenge(socket: RelayWS) {
+    const challenge = randomBytes(32).toString('base64')
+    this.challenges.set(socket, challenge)
+    return challenge
+  }
+
+  joinMobile(socket: RelayWS, proof: string) {
+    const challenge = this.challenges.get(socket)
+    this.challenges.delete(socket)
+    if (!challenge || !this.groups || this.closed || this.wsMeta.has(socket)) return
+    return this.mobiles?.join(socket, challenge, proof)
+  }
+
+  mobileReady(socket: RelayWS) { this.mobiles?.ready(socket) }
   private wsMeta = new Map<RelayWS, { sid: string; role: 'cli' | 'phone' | 'guest'; connectionId:string;phoneId?: string; cid?: string; groupId?: string }>()
   private cidToEntry = new Map<string, PersistEntry>()
   private statePath: string | null
@@ -117,6 +156,7 @@ export class Hub {
     this.maxEntries = maxEntries
     this.stateKey = stateKey ?? null
     this.loadState()
+    if (statePath) this.mobiles = new MobileDevices(`${statePath}.devices.sqlite`, ws => this.onClose(ws))
     const messagingControl=statePath?(control??new MessagingControl(this.localControl=new LocalSqliteControlStore(`${statePath}.control.sqlite`))):undefined
     this.custody = statePath ? new RelayCustodyController(`${statePath}.messaging.sqlite`,{
       meta:socket=>{
@@ -139,12 +179,16 @@ export class Hub {
         ? new GroupRegistry({
             custody:this.custody ?? undefined,
             control:messagingControl,
-            authorizeOwner: (ws, ownerId) => { const meta=this.wsMeta.get(ws);return meta?.role==='cli'&&[...(this.sessions.get(meta.sid)?.phones.values()??[])].includes(ownerId) },
-            signedState: roomId => this.messagingEvents!.control.room(roomId),
-            meta: (ws) => {
-              const m = this.wsMeta.get(ws)
-              return m ? { role: m.role, phoneId: m.phoneId, cid: m.cid } : undefined
+            invitePrefix: room => this.federation?.invitePrefix(room) ?? '',
+            visitorDomain: socket => this.federation?.actors.get(socket)?.domain,
+            authorizeOwner: (ws, ownerId) => {
+              const foreign = this.federation?.actors.get(ws)
+              if (foreign) return foreign.role === 'cli' && !!foreign.phones?.includes(ownerId)
+              const meta = this.wsMeta.get(ws)
+              return meta?.role === 'cli' && [...(this.sessions.get(meta.sid)?.phones.values() ?? [])].includes(ownerId)
             },
+            signedState: roomId => this.messagingEvents!.control.room(roomId),
+            meta: ws => this.groupMeta(ws),
             // (guest 的 meta 走同一回调:wsMeta.role='guest',registry 按 guest 分支解析成员)
             send: (ws, data) => {
               try {
@@ -174,7 +218,7 @@ export class Hub {
           })
         : null
     this.messagingEvents=this.groups?new RelayMessagingEventsController({path:`${statePath}.events.sqlite`,control:messagingControl,ctx:{
-      meta:socket=>this.wsMeta.get(socket),
+      meta:socket=>this.groupMeta(socket),
       send:(socket,envelopeJson)=>{try{socket.send(JSON.stringify({type:FrameType.GroupFrame,payload:Buffer.from(envelopeJson).toString('base64')}))}catch{}},
       ownsRoom:(socket,roomId)=>{const meta=this.wsMeta.get(socket);return meta?.role==='phone'&&!!meta.phoneId&&this.groups!.ownsRoom(meta.phoneId,roomId)},
       isMember:(socket,roomId,memberId)=>this.groups!.connectionIsMember(socket,roomId,memberId),
@@ -186,7 +230,14 @@ export class Hub {
       hasReadyCustody:ownerId=>this.custody!.hasReadyCustody(ownerId),
     }}):null
   }
-  close():void { if(this.closed)return;this.closed=true;this.custody?.close();this.messagingEvents?.close();this.localControl?.close() }
+  close():void { if(this.closed)return;this.closed=true;this.mobiles?.close();this.federation?.close();this.custody?.close();this.messagingEvents?.close();this.localControl?.close() }
+  private groupMeta(socket: RelayWS) {
+    const mobile = this.mobiles?.get(socket)
+    if (mobile) return { role: 'phone' as const, phoneId: mobile }
+    const foreign = this.federation?.actors.get(socket)
+    if (!foreign) return this.wsMeta.get(socket)
+    return foreign.role === 'cli' ? { role: 'cli' as const, cid: foreign.id } : { role: 'phone' as const, phoneId: foreign.id }
+  }
   onPong(socket:RelayWS):void { if(!this.closed)this.custody?.touch(socket) }
 
   /** state 文件权限 0600(防其他用户读 token)。 */
@@ -270,6 +321,7 @@ export class Hub {
       this.sessions.set(sid, s)
     } else {
       if(s.cli && s.cli!==cli) {
+        this.federation?.detach(s.cli)
         this.custody?.onClose(s.cli)
         this.groups?.onClose(s.cli)
         this.wsMeta.delete(s.cli)
@@ -311,10 +363,12 @@ export class Hub {
    * 故 joinPhone 先删同 phoneId 的旧 WS + 其 wsMeta,再绑新的:onClose(旧)成 no-op,路由只命中新 WS。
    */
   joinPhone(sid: string, token: string, phone: RelayWS, phoneId: string): boolean {
+    if (reservedMobileId(phoneId)) return false
     const s = this.sessions.get(sid)
     if (!s || s.token !== token) return false
     for (const [ws, pid] of s.phones) {
       if (pid === phoneId && ws !== phone) {
+        this.federation?.detach(ws)
         s.phones.delete(ws)
         this.wsMeta.delete(ws) // 连带删 meta:旧 WS 迟到 onClose → wsMeta 无它 → no-op,不发 phoneLeft
       }
@@ -358,6 +412,20 @@ export class Hub {
   /** src 发来一条消息:按 role 路由(负载透传,不解密)。 */
   onMessage(src: RelayWS, data: string): void {
     if(this.closed)return
+    if (this.mobiles?.get(src)) {
+      const frame = JSON.parse(data)
+      if (typeof frame?.type === 'string') return this.mobiles.handle(src, frame)
+      if (frame?.type !== FrameType.GroupFrame || typeof frame.payload !== 'string') return
+      const wire = Buffer.from(frame.payload, 'base64').toString()
+      const env = JSON.parse(wire)
+      if (!env || !mobileOperation(env)) {
+        const payload = { reqId: env?.reqId, ok: false, error: { code: 'not_member', message: '纯手机模式仅支持真人通信' } }
+        src.send(JSON.stringify({ type: FrameType.GroupFrame, payload: Buffer.from(JSON.stringify({ op: 'group-result', payload })).toString('base64') }))
+        return
+      }
+      if (!this.federation?.route(src, env)) this.groups!.handle(src, wire)
+      return
+    }
     const meta = this.wsMeta.get(src)
     if (!meta) return
     this.custody?.touch(src)
@@ -368,8 +436,10 @@ export class Hub {
         const frame = decodeFrame(new TextEncoder().encode(data))
         if (frame.type === FrameType.GroupFrame) {
           const envelopeJson = new TextDecoder().decode(frame.payload)
-          if(this.custody?.handle(src,JSON.parse(envelopeJson)))return
-          if(this.messagingEvents?.handle(src,JSON.parse(envelopeJson)))return
+          const envelope = JSON.parse(envelopeJson)
+          if (this.federation?.route(src, envelope)) return
+          if(this.custody?.handle(src,envelope))return
+          if(this.messagingEvents?.handle(src,envelope))return
           this.groups.handle(src, envelopeJson)
           return
         }
@@ -449,6 +519,11 @@ export class Hub {
 
   /** 某方断开:从 session 解绑(对端重连可重新绑定)。phone 断则通知 cli 清状态。 */
   onClose(src: RelayWS): void {
+    this.federation?.detach(src)
+    if (this.mobiles?.leave(src)) {
+      this.groups?.onClose(src)
+      return
+    }
     const meta = this.wsMeta.get(src)
     if (!meta) return
     if(!this.closed)this.custody?.onClose(src)

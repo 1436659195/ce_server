@@ -74,7 +74,12 @@ test('Phase 4.1: multi-human × multi-agent Relay group join, commander delegati
   expect(strangerBot.ok).toBe(false)
 
   // 3) Human B joins the group via phone invite, marking the group multiHuman=true!
-  const joinedB = call(humanB, 'group-join', { inviteCode: invite(), member: { name: '乙', pubKey: 'pub-b' } })
+  expect(call(humanB, 'group-join', { inviteCode: invite(), member: { name: '乙', pubKey: 'pub-b' } }).ok).toBe(false)
+  call(ownerA, 'group-admission', { action: 'invite', target: 'human-b', name: '乙' }, groupId)
+  const reviewId = call(ownerA, 'group-admission', { action: 'list' }).data.items[0].id
+  call(ownerA, 'group-admission', { action: 'approve', reviewId }, groupId)
+  const pending = call(humanB, 'group-admission', { action: 'list' }).data.items[0]
+  const joinedB = call(humanB, 'group-join', { inviteCode: pending.code, admissionId: pending.id, memberInvite: true, member: { name: '乙', protocol: 2, pubKey: Buffer.alloc(32, 1).toString('base64') } })
   expect(joinedB.ok).toBe(true)
   expect(joinedB.data.snapshot.meta.multiHuman).toBe(true)
   const memberHumanB = joinedB.data.snapshot.members.find((m: GroupMember) => m.phoneId === 'human-b')!
@@ -102,6 +107,7 @@ test('Phase 4.1: multi-human × multi-agent Relay group join, commander delegati
     membershipEpoch: snap1.meta.membershipEpoch,
     keyEpoch: snap1.meta.keyEpoch + 1,
     slots: [
+      { memberId: memberHumanB.memberId, slot: 'slot-human-b' },
       { memberId: mA1.memberId, slot: 'slot-a1' },
       { memberId: mB1.memberId, slot: 'slot-b1' },
     ],
@@ -120,7 +126,10 @@ test('Phase 4.1: multi-human × multi-agent Relay group join, commander delegati
   const kickRes = call(ownerA, 'group-kick', {
     memberId: mB1.memberId,
     keyEpoch: rot1.data.meta.keyEpoch + 1,
-    slots: [{ memberId: mA1.memberId, slot: 'slot-a1-after-kick' }],
+    slots: [
+      { memberId: memberHumanB.memberId, slot: 'slot-human-b-after-kick' },
+      { memberId: mA1.memberId, slot: 'slot-a1-after-kick' },
+    ],
   }, groupId)
   expect(kickRes.ok).toBe(true)
   expect(kickRes.data.meta.keyRotationRequired).toBe(false)
@@ -153,6 +162,36 @@ test('Phase 4.1: multi-human × multi-agent Relay group join, commander delegati
   })()
   expect(reloadedSnap.msgs).toHaveLength(2)
   expect(reloadedSnap.meta.commanderIds).toEqual(['human-b'])
+  const joinAgent = (ws: MockSocket, botId: string, ownerPhoneId: string) => {
+    const r = call(ws, 'group-join', { inviteCode: invite(), member: { name: botId, botId, ownerPhoneId, protocol: 2 } })
+    expect(r.ok).toBe(true)
+    return r.data.snapshot.members.find((m: GroupMember) => m.botId === botId).memberId
+  }
+  const a2 = joinAgent(cliA, 'bot-a2', 'owner-a')
+  const b2 = joinAgent(cliB, 'bot-b2', 'human-b')
+  const b3 = joinAgent(cliB, 'bot-b3', 'human-b')
+  const sync = () => call(ownerA, 'group-sync', { markRead: false }, groupId).data
+  const kick = (memberId: string, ids: string[]) => call(ownerA, 'group-kick', {
+    memberId, keyEpoch: sync().meta.keyEpoch + 1, slots: ids.map(memberId => ({ memberId, slot: 'new-slot' })),
+  }, groupId)
+  const human = memberHumanB.memberId
+  expect(kick(mA1.memberId, [human, a2, b2, b3]).ok).toBe(true)
+  expect(call(cliA, 'group-sync', { memberId: a2, markRead: false }, groupId).ok).toBe(true)
+  expect(call(cliB, 'group-sync', { memberId: b2, markRead: false }, groupId).ok).toBe(true)
+  const before = sync().meta
+  expect(kick(human, [a2, b2, b3]).ok).toBe(false)
+  expect(sync().meta.membershipEpoch).toBe(before.membershipEpoch)
+  expect(kick(human, [a2]).ok).toBe(true)
+  const final = sync()
+  expect(final.members.map((m: GroupMember) => m.name)).toEqual(['甲', 'bot-a2'])
+  expect(final.meta.commanderIds).toEqual([])
+  expect(final.meta.keyEpoch).toBe(before.keyEpoch + 1)
+  expect(final.meta.membershipEpoch).toBe(before.membershipEpoch + 1)
+  expect(humanB.sent.some(x => x.payload?.event === 'member-left' && x.payload.member.memberId === human)).toBe(true)
+  for (const memberId of [b2,b3]) expect(call(cliB,'group-sync',{memberId},groupId).ok).toBe(false)
+  expect(call(humanB,'group-sync',{},groupId).ok).toBe(false)
+  expect(call(cliA,'group-sync',{memberId:a2},groupId).ok).toBe(true)
+  expect(cliB.sent.some(x => x.op === 'group-keyslot' && x.payload.keyEpoch === final.meta.keyEpoch)).toBe(false)
 })
 
 test('Phase 4.2: external group auto-creates owner join todo card, syncs commanderIds, and emits owner notice when announcement collaboration graph changes', async () => {

@@ -50,6 +50,8 @@ interface GroupWS {
 
 /** Hub 提供的上下文(连接身份 + 发送 + 持久化回调)。 */
 export interface GroupRegistryCtx {
+  invitePrefix?(room: string): string
+  visitorDomain?(src: GroupWS): string | undefined
   custody?: RelayCustodyController
   control?:import('./messaging/control').MessagingControl
   authorizeOwner?(src: GroupWS, ownerId: string): boolean
@@ -68,6 +70,7 @@ export interface GroupRegistryCtx {
 
 /** 内存中的群状态(成员/opKeys 用 Map,持久化时转数组)。 */
 interface GroupStore {
+  visitorDomains?: Record<string, string>
   signedMode?:boolean
   pendingPost?: { eventId:string;message:GroupStoredMsg;dedupKey:string;markRead?:boolean }
   meta: GroupMeta
@@ -83,6 +86,7 @@ interface GroupStore {
   invites: GroupInvite[]
   /** 群钥密文槽(memberId → slot;成员机离线时暂存,连上即转,转达即焚)。relay 不解槽。 */
   slots: Map<string, string>
+  pastSlots?: Record<string, Record<number, string>>
   /** 雇佣码(网页访客凭据;随房间存续,group-hire-set 轮换即换)。缺省 = 未开门。 */
   hire?: { code: string; createdAt: number }
   /** 外部 agent 接入码(2026-11-20 2-2):一码一座 —— 首个 pair 绑定 memberId,同码重连即重绑。 */
@@ -122,8 +126,13 @@ type ClientOp = Exclude<
 /** 连接身份(hub wsMeta 的形状;本地重声明避免循环依赖)。 */
 type Ctx = { role: 'cli' | 'phone' | 'guest'; phoneId?: string; cid?: string }
 
+const directReads = new Set(['group-sync', 'group-ack', 'group-direct-close', 'group-storage-capabilities'])
+const directOps = new Set([...directReads, 'group-invite', 'group-join', 'group-post', 'group-revoke', 'group-key-rotate'])
+
 export class GroupRegistry {
+  admissionPeers: string[] = []
   private groups = new Map<string, GroupStore>()
+  private routes = new Map<string, { local: string; remote: string }>()
   private dissolved = new Map<string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }>()
   /** 群 → 在线成员连接(任何 op 触达即挂上;断开即摘除;离线靠 sync 补)。 */
   private fanout = new Map<string, Set<GroupWS>>()
@@ -145,14 +154,16 @@ export class GroupRegistry {
     try {
       const raw = this.ctx.loadState()
       if (!raw) return
-      const o = JSON.parse(raw) as { dissolved?: Array<[string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }]>; v?: number; groups?: Array<{ id: string } & Record<string, unknown>> }
+      const o = JSON.parse(raw) as { routes?: Array<[string, {local: string; remote: string}]>; dissolved?: Array<[string, { ownerPhoneId: string; machineIds: string[]; phoneIds: string[] }]>; v?: number; groups?: Array<{ id: string } & Record<string, unknown>> }
       if (o.v !== 1 || !Array.isArray(o.groups)) return
       this.dissolved = new Map(o.dissolved ?? [])
+      this.routes = new Map(o.routes ?? [])
       for (const s of o.groups) {
         if (!s?.id) continue
         const hire = s.hire as { code: string; createdAt: number } | undefined
         this.groups.set(s.id, {
           meta: s.meta as GroupMeta,
+          visitorDomains: s.visitorDomains as GroupStore['visitorDomains'],
           signedMode:s.signedMode===true,
           pendingPost:s.pendingPost as GroupStore['pendingPost'],
           archivedMembers: new Map((s.archivedMembers as [string, GroupMember][]) ?? []),
@@ -164,6 +175,7 @@ export class GroupRegistry {
           opKeys: new Map((s.opKeys as [string, number][]) ?? []),
           invites: (s.invites as GroupInvite[]) ?? [],
           slots: new Map((s.slots as [string, string][]) ?? []),
+          pastSlots: s.pastSlots as GroupStore['pastSlots'],
           hire,
           agentCodes: (s.agentCodes as Array<{ code: string; memberId?: string; createdAt: number }>) ?? [],
         })
@@ -177,6 +189,7 @@ export class GroupRegistry {
     return {
       id,
       meta: g.meta,
+      visitorDomains: g.visitorDomains,
       signedMode: g.signedMode,
       pendingPost: g.pendingPost,
       archivedMembers: Array.from(g.archivedMembers?.entries() ?? []),
@@ -188,6 +201,7 @@ export class GroupRegistry {
       opKeys: Array.from(g.opKeys.entries()),
       invites: g.invites,
       slots: Array.from(g.slots.entries()),
+      pastSlots: g.pastSlots,
       hire: g.hire,
       agentCodes: g.agentCodes,
     }
@@ -202,7 +216,7 @@ export class GroupRegistry {
         return true
       }
       const groups = Array.from(this.groups.entries()).map(([id, g]) => this.serializeGroup(id, g))
-      this.ctx.saveState(JSON.stringify({ v: 1, groups, dissolved: [...this.dissolved] }))
+      this.ctx.saveState(JSON.stringify({ v: 1, groups, dissolved: [...this.dissolved], routes: [...this.routes] }))
       return true
     } catch {
       /* 本次内存仍有效；需要持久化确认的操作据 false 返回可重试错误。 */
@@ -241,6 +255,7 @@ export class GroupRegistry {
     // A second Relay may know this room only through the shared control authority.
     if(!g)return
     if(g.ownerPhoneId!==state.ownerId)throw new CustodyError('not_room_owner')
+    if (g.meta.kind === 'person-dm' || g.meta.kind === 'external-dm') throw new CustodyError('upgrade_required', '私聊请继续使用当前通信协议')
     const previous=g.signedMode;g.signedMode=true
     if(!this.save()){g.signedMode=previous;throw new CustodyError('storage_error')}
   }
@@ -322,16 +337,26 @@ export class GroupRegistry {
       return true
     }
     const write=!['group-sync','group-list','group-membership-resolve','group-ack','group-storage-capabilities','group-revoke'].includes(env.op)
-    const roomId=env.groupId??(env.op==='group-join'?this.findInvite(String((env.payload as GroupJoinReq|undefined)?.inviteCode??''))?.groupId:undefined)
+    const roomId = env.op === 'group-join' ? this.findInvite((env.payload as GroupJoinReq)?.inviteCode)?.groupId : env.groupId
+    if (env.op === 'group-join' && env.groupId && env.groupId !== roomId) {
+      this.reply(src, err('code_invalid', '邀请码与目标会话不匹配'), env.reqId)
+      return true
+    }
+    const dispatch = () => {
+      const room = roomId && this.groups.get(roomId)
+      if (room && (room.meta.directClosed && !directReads.has(env.op) || room.meta.kind === 'person-dm' && !directOps.has(env.op)))
+        return this.reply(src, err('not_member', room.meta.directClosed ? '联系已解除' : '好友私聊不支持此操作'), env.reqId)
+      fn.call(this, src, id, env)
+    }
     if(write&&roomId){
       if(this.groups.get(roomId)?.signedMode){this.reply(src,err('upgrade_required','该房间已启用签名通信协议'),env.reqId);return true}
       if(this.ctx.control){
-        const pending=this.assertLegacyRoom(roomId).then(()=>fn.call(this,src,id,env)).catch(error=>this.reply(src,err(error instanceof CustodyError?error.code:'quota_authority_unavailable',String(error)),env.reqId))
+        const pending=this.assertLegacyRoom(roomId).then(dispatch).catch(error=>this.reply(src,err(error instanceof CustodyError?error.code:'quota_authority_unavailable',String(error)),env.reqId))
         if(env.op==='group-join'&&id.cid){const joins=this.pendingJoins.get(id.cid)??new Set();joins.add(pending);this.pendingJoins.set(id.cid,joins);void pending.finally(()=>{joins.delete(pending);if(!joins.size)this.pendingJoins.delete(id.cid!)})}
         return true
       }
     }
-    fn.call(this, src, id, env)
+    dispatch()
     return true
   }
 
@@ -371,6 +396,7 @@ export class GroupRegistry {
   /** phone → 其 human 成员;guest → 断言 memberId(须 guest 成员);cli → 断言 memberId 校验
    *  machineId,或按 cid 唯一成员。 */
   private member(id: Ctx, g: GroupStore, asserted?: string, src?: GroupWS, members = g.members): GroupMember | undefined {
+    if (g.meta.directClosed && id.role !== 'phone') return
     if (id.role === 'phone') {
       if (!id.phoneId) return undefined
       for (const m of members.values()) if (m.phoneId === id.phoneId) return m
@@ -431,7 +457,7 @@ export class GroupRegistry {
     for (const [groupId, members] of pending) {
       if (!this.groups.has(groupId)) continue
       for (const member of members.values()) {
-        this.broadcast(groupId, { op: 'group-meta', groupId, payload: { event: 'member-left', groupId, member } satisfies GroupMetaEvent })
+        this.broadcast(groupId, { op: 'group-meta', groupId, payload: { event: 'member-left', groupId, member, meta: this.groups.get(groupId)!.meta } satisfies GroupMetaEvent })
         this.unbindMember(groupId, member.memberId)
         for (const cb of this.memberRemovedListeners) {
           try { cb(groupId, member.memberId) } catch { /* 观察者失败不回滚已保存的退群 */ }
@@ -444,9 +470,84 @@ export class GroupRegistry {
   private currentMeta(g: GroupStore): GroupMeta { return { ...g.meta } }
   /** Membership affects who can decrypt future posts, so stale slots cannot survive it. */
   private changeMembership(g: GroupStore): void {
+    this.archiveSlots(g)
     g.meta.membershipEpoch = (g.meta.membershipEpoch ?? 1) + 1
     g.meta.keyRotationRequired = true
     g.slots.clear()
+  }
+  private archiveSlots(g: GroupStore) {
+    const epoch = g.meta.keyEpoch
+    if (!epoch || !g.slots.size) return
+    const epochs = new Set(g.msgs.map(m => m.keyEpoch))
+    for (const [id, slot] of g.slots) {
+      const member = g.members.get(id)
+      if (!member || member.guest) continue
+      const history = (g.pastSlots ??= {})[id] ??= {}
+      if (epochs.has(epoch)) history[epoch] = slot
+      for (const old of Object.keys(history)) if (!epochs.has(+old)) delete history[+old]
+    }
+  }
+  private history(g: GroupStore, m: GroupMember, msgs: GroupStoredMsg[], src: GroupWS, groupId: string) {
+    if (m.guest || !this.unified(g) || g.signedMode || g.meta.kind) return
+    const first = m.historyFromSeq ?? 1
+    if (!m.human) {
+      for (const keyEpoch of new Set(msgs.map(msg => msg.keyEpoch))) {
+        const slot = keyEpoch && g.pastSlots?.[m.memberId]?.[keyEpoch]
+        if (slot) this.send(src, { op: 'group-keyslot', groupId, payload: { groupId, keyEpoch, slot } })
+      }
+      return
+    }
+    const formerMembers = [...g.archivedMembers?.values() ?? []].filter(a =>
+      a.membershipWindows?.some(w => (w.toSeq ?? 0) >= first)).map(a => ({
+        memberId: a.memberId, name: a.name, botId: a.botId, ownerPhoneId: a.ownerPhoneId,
+        phoneId: a.phoneId, guest: a.guest, human: a.human, membershipWindows: a.membershipWindows,
+        explicitReadUpTo: a.explicitReadUpTo, explicitReadSeqs: a.explicitReadSeqs, archivedReadSeqs: a.archivedReadSeqs
+      }))
+    const pastSlots: Record<number, string> = {}
+    for (const msg of msgs) {
+      const epoch = msg.keyEpoch
+      const slot = epoch && g.pastSlots?.[m.memberId]?.[epoch]
+      if (epoch && slot && msg.seq >= first) pastSlots[epoch] = slot
+    }
+    const missing: { memberId: string; epoch: number }[] = []
+    if (m.phoneId === g.ownerPhoneId) {
+      const epochs = new Map(g.msgs.map(msg => [msg.keyEpoch, msg.seq]))
+      for (const member of g.members.values()) {
+        if (!member.human || member.guest || !member.pubKey || member === m || !member.historyFromSeq) continue
+        for (const [epoch, seq] of epochs) if (epoch && epoch < (g.meta.keyEpoch ?? 1) && seq >= member.historyFromSeq && !g.pastSlots?.[member.memberId]?.[epoch] && missing.length < 64)
+          missing.push({ memberId: member.memberId, epoch })
+      }
+    }
+    return { formerMembers, pastSlots, missing }
+  }
+  private departing(g: GroupStore, target: GroupMember) {
+    return [...g.members.values()].filter(m => m === target ||
+      target.human && !target.guest && target.phoneId && !m.human && m.ownerPhoneId === target.phoneId)
+  }
+  private removeSeats(g: GroupStore, members: GroupMember[]) {
+    for (const member of members) {
+      const windows = member.membershipWindows
+      if (windows?.length) windows[windows.length - 1].toSeq = g.seq
+      ;(g.archivedMembers ??= new Map()).set(member.memberId, structuredClone(member))
+      g.members.delete(member.memberId)
+      if (g.pastSlots) delete g.pastSlots[member.memberId]
+      if (g.visitorDomains) delete g.visitorDomains[member.memberId]
+      if (member.guest) g.agentCodes = g.agentCodes.filter(c => c.memberId !== member.memberId)
+      if (member.human && member.phoneId) {
+        g.meta.commanderIds = g.meta.commanderIds?.filter(cid => cid !== member.phoneId)
+        g.invites = g.invites.filter(inv => inv.invitedPhoneId !== member.phoneId && inv.review?.inviter !== member.phoneId)
+      }
+    }
+    this.changeMembership(g)
+  }
+  private announceDeparture(groupId: string, g: GroupStore, members: GroupMember[]) {
+    for (const member of members) this.broadcast(groupId, { op: 'group-meta', groupId, payload: {
+      event: 'member-left', groupId, member, meta: this.currentMeta(g),
+    } satisfies GroupMetaEvent })
+    for (const member of members) {
+      this.unbindMember(groupId, member.memberId)
+      for (const cb of this.memberRemovedListeners) { try { cb(groupId, member.memberId) } catch {} }
+    }
   }
   private visibleMessages(g: GroupStore, m: GroupMember): GroupStoredMsg[] {
     return this.unified(g) && !m.human ? g.msgs.filter(msg => msg.seq >= (m.historyFromSeq ?? Number.MAX_SAFE_INTEGER)) : g.msgs
@@ -461,7 +562,161 @@ export class GroupRegistry {
 
   // ─── op 实现(表驱动,与 handle 的分发对齐)────────────────────────────────────
 
+  private stagedBots = new Map<string, { stamp: string; until: number }>()
+
+  private async transfer(src: GroupWS, id: Ctx, p: import('../shared/group').BotTransfer) {
+    if (!p || !['stage', 'commit'].includes(p.phase) || !Array.isArray(p.rooms) || p.rooms.length > 500 ||
+        ![p.owner,p.sourceCid,p.targetCid,p.botId,p.digest,p.targetKey].every(v => typeof v === 'string' && v.length && v.length <= 256) ||
+        Buffer.from(p.targetKey, 'base64').length !== 32 || p.targetCid === p.sourceCid || id.role !== 'cli' ||
+        id.cid !== (p.phase === 'stage' ? p.targetCid : p.sourceCid) || !this.ctx.authorizeOwner?.(src,p.owner) ||
+        this.ctx.visitorDomain?.(src)) throw Error('迁移需要同一中继、同一主人在线的两台机器')
+    for (const room of p.rooms) {
+      if (!room || typeof room.id !== 'string' || !this.groups.has(room.id)) throw Error('仅支持同一中继的会话迁移')
+      await this.assertLegacyRoom(room.id)
+    }
+    if (!this.ctx.authorizeOwner?.(src,p.owner)) throw Error('迁移连接已断开')
+    const seats = p.rooms.map(({id, memberId, epoch}) => {
+      const g = this.groups.get(id)
+      const member = g?.members.get(memberId)
+      if (!g || !this.unified(g) || g.signedMode || !member || member.human || member.botId !== p.botId ||
+          member.ownerPhoneId !== p.owner || ![p.sourceCid,p.targetCid].includes(member.machineId!) ||
+          member.machineId === p.targetCid && member.pubKey !== p.targetKey) throw Error('仅支持本机拥有的协议 2 普通会话')
+      return { id, g, member, epoch, old: { ...member }, slot: g.slots.get(memberId) }
+    })
+    if (seats.length && seats.every(({member}) => member.machineId === p.targetCid)) return
+    if (seats.some(({g,member,epoch}) => member.machineId !== p.sourceCid || g.meta.keyEpoch !== epoch)) throw Error('群密钥或成员已变化，请重新导出')
+    for (const [id,g] of this.groups) {
+      for (const m of g.members.values()) {
+        if (m.machineId === p.sourceCid && m.ownerPhoneId === p.owner && m.botId === p.botId &&
+            !seats.some(s => s.id === id && s.member === m)) throw Error('成员列表尚未同步，请先刷新会话')
+      }
+    }
+    const key = JSON.stringify([p.targetCid,p.botId])
+    const stamp = JSON.stringify([p.owner,p.sourceCid,p.targetKey,p.digest,p.rooms.map(r => [r.id,r.memberId,r.epoch])])
+    for (const [k,v] of this.stagedBots) if (v.until <= Date.now()) this.stagedBots.delete(k)
+    if (p.phase === 'stage') {
+      this.stagedBots.set(key,{stamp,until:Date.now() + 3600000})
+      return
+    }
+    if (this.stagedBots.get(key)?.stamp !== stamp) throw Error('目标机暂存确认已过期，请重新暂存')
+    for (const {g,member} of seats) {
+      member.machineId = p.targetCid
+      member.pubKey = p.targetKey
+      g.slots.delete(member.memberId)
+    }
+    if (seats.length && !this.save()) {
+      for (const {g,old,slot} of seats) {
+        g.members.set(old.memberId,old)
+        if (slot) g.slots.set(old.memberId,slot)
+      }
+      throw Error('中继保存失败，请重试')
+    }
+    for (const {id,member} of seats) {
+      this.unbindMember(id,member.memberId)
+      this.broadcast(id,{op:'group-meta',groupId:id,payload:{event:'member-joined',groupId:id,member}})
+    }
+  }
+
+  private friends(a: string, b: string) {
+    for (const g of this.groups.values()) {
+      if (g.meta.kind !== 'person-dm' || g.meta.directClosed || g.members.size !== 2) continue
+      const ids = [...g.members.values()].map(m => m.phoneId)
+      if (a !== b && ids.includes(a) && ids.includes(b)) return true
+    }
+    return false
+  }
+
+  private setInvites(g: GroupStore, groupId: string, invites: GroupInvite[]) {
+    const old = g.invites
+    g.invites = invites.filter(i => i.expiresAt > now() && i.usesLeft > 0)
+    if (this.save(groupId)) return true
+    g.invites = old
+    return false
+  }
+
+  private requestAdmission(g: GroupStore, groupId: string, inviter: string, phoneId: string, name: string, replace?: GroupInvite) {
+    const active = g.invites.filter(i => i.review && i.expiresAt > now())
+    if (active.some(i => i.invitedPhoneId === phoneId)) return err('member_exists', '该成员已有待处理的邀请')
+    if (active.length >= GROUP_LIMITS.membersPerGroup) return err('too_many_members', '待处理邀请已满')
+    const review = { id: randId(16), inviter, name, approved: this.friends(g.ownerPhoneId, phoneId), byCode: !!replace }
+    const invite: GroupInvite = { groupId, code: (this.ctx.invitePrefix?.(groupId) ?? '') + inviteCode(),
+      memberInvite: true, invitedPhoneId: phoneId, usesLeft: 2, expiresAt: now() + 86400000, review }
+    if (!this.setInvites(g, groupId, [...g.invites.filter(i => i !== replace), invite])) return err('storage_error', '邀请未保存')
+    return { ok: true, reqId: '', data: { pending: true } }
+  }
+
   private ops: { [K in ClientOp]: (src: GroupWS, id: Ctx, env: GroupEnvelope) => void } = {
+    'group-admission': (src, id, env) => {
+      const { groupId, reqId } = env
+      const { action, target, name, reviewId } = (env.payload ?? {}) as Record<string, string>
+      const fail = (message: string) => this.reply(src, err('not_member', message), reqId)
+      const ok = (data?: unknown) => this.reply(src, { ok: true, reqId: reqId ?? '', data })
+      const phone = id.phoneId
+      if (id.role !== 'phone' || !phone) return fail('请使用手机处理邀请')
+      if (action === 'list') {
+        const items = []
+        for (const g of this.groups.values()) for (const inv of g.invites) {
+          const r = inv.review
+          if (!r || g.signedMode || inv.expiresAt <= now() || phone !== (r.approved ? inv.invitedPhoneId : g.ownerPhoneId)) continue
+          const inviter = [...g.members.values()].find(m => m.phoneId === r.inviter)
+          if (!inviter) continue
+          items.push({ id: r.id, groupId: inv.groupId, title: g.meta.name, ownerId: g.ownerPhoneId, phoneId: inv.invitedPhoneId,
+            inviter: inviter.name, name: r.name, byCode: r.byCode, expiresAt: inv.expiresAt, ...(r.approved && { code: inv.code }) })
+        }
+        return ok({ items, peers: this.ctx.visitorDomain?.(src) ? [] : this.admissionPeers })
+      }
+      const g = groupId && this.groups.get(groupId)
+      if (!groupId || !g || !this.unified(g) || g.meta.kind || g.signedMode) return fail('该会话不支持成员邀请')
+      if (action === 'invite' || action === 'assistant') {
+        if (!this.member(id, g)?.human) return fail('仅群成员可以邀请')
+        if (action === 'assistant') {
+          const inv: GroupInvite = { groupId, memberInvite: true, invitedPhoneId: phone, usesLeft: 1, expiresAt: now() + 600000,
+            code: (this.ctx.invitePrefix?.(groupId) ?? '') + inviteCode() }
+          return this.setInvites(g, groupId, [...g.invites, inv]) ? ok(inv) : fail('邀请未保存')
+        }
+        if (typeof target !== 'string' || !target || target.length > 256 || typeof name !== 'string' || !name.trim() || name.length > 64) return fail('好友信息不完整')
+        if ([...g.members.values()].some(m => m.phoneId === target)) return fail('该好友已在群中')
+        return this.reply(src, this.requestAdmission(g, groupId, phone, target, name.trim()), reqId)
+      }
+      const inv = g.invites.find(i => i.review && i.review.id === reviewId && i.expiresAt > now())
+      if (!inv?.review || phone !== (inv.review.approved ? inv.invitedPhoneId : g.ownerPhoneId)) return fail('邀请已失效或无权处理')
+      if (action !== 'reject' && (action !== 'approve' || inv.review.approved)) return fail('无效操作')
+      const next = g.invites.filter(i => i !== inv)
+      if (action === 'approve') next.push({ ...inv, review: { ...inv.review, approved: true } })
+      return this.setInvites(g, groupId, next) ? ok() : fail('审批未保存')
+    },
+    'group-bot-transfer': (src,id,env) => {
+      void this.transfer(src,id,env.payload as import('../shared/group').BotTransfer)
+        .then(() => this.reply(src,{ok:true,reqId:env.reqId ?? ''}))
+        .catch(e => this.reply(src,err('not_member',e.message),env.reqId))
+    },
+    'group-direct-close': (src, id, env) => {
+      const groupId = env.groupId, room = groupId && this.groups.get(groupId)
+      if (!groupId || !room || id.role !== 'phone' || !this.member(id, room) ||
+          !(room.meta.kind === 'person-dm' || room.meta.kind === 'external-dm' && room.ownerPhoneId === id.phoneId)) {
+        this.reply(src, err('not_member', '只能解除本人参与的私聊'), env.reqId)
+        return
+      }
+      if (!room.meta.directClosed) {
+        if (!this.mutateUnified(room, () => {
+          room.meta.directClosed = true
+          room.meta.keyRotationRequired = false
+          room.invites = []
+          room.agentCodes = []
+          delete room.hire
+        })) {
+          this.reply(src, err('storage_error', '解除关系未保存，请重试'), env.reqId)
+          return
+        }
+        for (const member of room.members.values()) {
+          if (!member.guest) continue
+          this.unbindMember(groupId, member.memberId)
+          for (const cb of this.memberRemovedListeners) { try { cb(groupId, member.memberId) } catch {} }
+        }
+        this.broadcast(groupId, { op: 'group-meta', groupId, payload: { event: 'direct-closed', groupId, meta: this.currentMeta(room) } satisfies GroupMetaEvent })
+      }
+      this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { meta: this.currentMeta(room) } })
+    },
     'group-membership-resolve': (src,id,env) => {
       const payload=env.payload as {accountId?:unknown;ownerId?:unknown}|undefined
       if(id.role!=='cli'||!id.cid||typeof payload?.accountId!=='string'||!payload.accountId||payload.accountId.length>150||typeof payload.ownerId!=='string'||!payload.ownerId||Object.keys(payload).some(key=>!['accountId','ownerId'].includes(key))){this.reply(src,err('not_member','需要已认证的本机账号'),env.reqId);return}
@@ -532,10 +787,12 @@ export class GroupRegistry {
       const target = p?.memberId ? g.members.get(p.memberId) : undefined
       if (!target) { this.reply(src, err('not_member', '目标成员不在群内'), env.reqId); return }
       if (target.human && target.phoneId === g.ownerPhoneId) { this.reply(src, err('owner_leave', '不能移除群主'), env.reqId); return }
+      const removed = this.departing(g, target)
       const atomicRotate = Array.isArray(p?.slots)
       if (atomicRotate) {
-        const remainingTargets = [...g.members.values()].filter(m => m.memberId !== target.memberId && !(m.human && m.phoneId === g.ownerPhoneId)).map(m => m.memberId).sort()
-        const botOnlyTargets = [...g.members.values()].filter(m => m.memberId !== target.memberId && !m.human).map(m => m.memberId).sort()
+        const remaining = [...g.members.values()].filter(m => !removed.includes(m))
+        const remainingTargets = remaining.filter(m => !(m.human && m.phoneId === g.ownerPhoneId)).map(m => m.memberId).sort()
+        const botOnlyTargets = remaining.filter(m => !m.human).map(m => m.memberId).sort()
         const slotIds = p!.slots!.map(x => x?.memberId).sort()
         const matchesTargets = JSON.stringify(slotIds) === JSON.stringify(remainingTargets) || JSON.stringify(slotIds) === JSON.stringify(botOnlyTargets)
         if (!Number.isSafeInteger(p!.keyEpoch) || p!.keyEpoch !== (g.meta.keyEpoch ?? 1) + 1 || !matchesTargets || p!.slots!.some(x => !x || typeof x.memberId !== 'string' || typeof x.slot !== 'string' || !x.slot || x.slot.length > 16000)) {
@@ -543,15 +800,7 @@ export class GroupRegistry {
         }
       }
       if (!this.mutateUnified(g, () => {
-        const windows = target.membershipWindows
-        if (windows?.length) windows[windows.length - 1].toSeq = g.seq
-        ;(g.archivedMembers ??= new Map()).set(target.memberId, structuredClone(target))
-        g.members.delete(target.memberId)
-        if (target.guest) g.agentCodes = g.agentCodes.filter(c => c.memberId !== target.memberId)
-        if (target.human && target.phoneId && g.meta.commanderIds?.length) {
-          g.meta.commanderIds = g.meta.commanderIds.filter(cid => cid !== target.phoneId)
-        }
-        this.changeMembership(g)
+        this.removeSeats(g, removed)
         if (atomicRotate && p?.slots) {
           g.slots = new Map(p.slots.map(x => [x.memberId, x.slot]))
           g.meta.keyEpoch = p.keyEpoch!
@@ -563,14 +812,12 @@ export class GroupRegistry {
           if (p.roleSlots?.length) g.meta.roleRevision = (g.meta.roleRevision ?? 0) + 1
         }
       })) { this.reply(src, err('storage_error', '移出成员保存失败'), env.reqId); return }
-      this.unbindMember(env.groupId!, target.memberId)
-      for (const cb of this.memberRemovedListeners) { try { cb(env.groupId!, target.memberId) } catch {} }
+      this.announceDeparture(env.groupId!, g, removed)
       if (atomicRotate) {
         for (const [ws, bindings] of this.connMembers) for (const [gid, mid] of bindings) {
           if (gid === env.groupId && g.slots.has(mid)) this.send(ws, { op: 'group-keyslot', groupId: gid, payload: { groupId: gid, slot: g.slots.get(mid), membershipEpoch: g.meta.membershipEpoch, keyEpoch: g.meta.keyEpoch } })
         }
       }
-      this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'member-left', groupId: env.groupId!, member: target, meta: this.currentMeta(g) } satisfies GroupMetaEvent })
       if (atomicRotate) for (const cb of this.keyRotatedListeners) { try { cb(env.groupId!) } catch {} }
       if (atomicRotate) this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'key-rotated', groupId: env.groupId!, meta: this.currentMeta(g) } satisfies GroupMetaEvent })
       this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { member: target, meta: this.currentMeta(g) } })
@@ -593,7 +840,7 @@ export class GroupRegistry {
       if (!g || !this.unified(g)) { this.reply(src, err('no_group', '需要新版群'), env.reqId); return }
       if (id.role !== 'phone' || id.phoneId !== g.ownerPhoneId) { this.reply(src, err('not_member', '只有群主能轮换群钥'), env.reqId); return }
       const p = env.payload as GroupKeyRotateReq | undefined
-      const targets = [...g.members.values()].filter(m => !m.human).map(m => m.memberId).sort()
+      const targets = [...g.members.values()].filter(m => !m.human || (m.phoneId !== g.ownerPhoneId && m.pubKey)).map(m => m.memberId).sort()
       const validSlots = !!p && Array.isArray(p.slots) && p.slots.length === targets.length && p.slots.every(x => !!x && typeof x.memberId === 'string' && typeof x.slot === 'string' && !!x.slot && x.slot.length <= 16000) && JSON.stringify(p.slots.map(x => x.memberId).sort()) === JSON.stringify(targets)
       if (p && validSlots && p.membershipEpoch === g.meta.membershipEpoch && p.keyEpoch === g.meta.keyEpoch && !g.meta.keyRotationRequired && p.slots.every(x => g.slots.get(x.memberId) === x.slot)) {
         this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { meta: this.currentMeta(g), dedup: true } }); return
@@ -607,6 +854,7 @@ export class GroupRegistry {
         this.reply(src, err('version_conflict', '轮钥必须同时重封当前全部角色并匹配版本'), env.reqId); return
       }
       if (!this.mutateUnified(g, () => {
+        this.archiveSlots(g)
         g.slots = new Map(p.slots.map(x => [x.memberId, x.slot])); g.meta.keyEpoch = p.keyEpoch; g.meta.keyRotationRequired = false
         for (const role of roles) { const member = g.members.get(role.memberId)!; member.roleCt = role.roleCt; member.roleRevision = (member.roleRevision ?? 0) + 1 }
         if (roles.length) g.meta.roleRevision = (g.meta.roleRevision ?? 0) + 1
@@ -624,6 +872,10 @@ export class GroupRegistry {
         return
       }
       const p = env.payload as { meta?: Partial<GroupMeta>; ownerName?: string } | undefined
+      if (p?.meta?.kind === 'person-dm' && p.meta.protocol !== 2) {
+        this.reply(src, err('upgrade_required', '好友私聊需要新版协议'), env.reqId)
+        return
+      }
       const name = p?.meta?.name?.trim()
       const ownerName = p?.ownerName?.trim()
       if (!name || !ownerName) {
@@ -658,6 +910,8 @@ export class GroupRegistry {
         lastSeenAt: t,
         readUpTo: 0,
       }
+      if (p?.meta?.kind === 'external-dm' && this.unified(g)) g.meta.kind = 'external-dm'
+      if (p?.meta?.kind === 'person-dm') g.meta.kind = 'person-dm'
       g.members.set(owner.memberId, owner)
       const groupId = 'g_' + randId(6)
       this.groups.set(groupId, g)
@@ -676,10 +930,25 @@ export class GroupRegistry {
         this.reply(src, err('not_member', '只有群主能发邀请'), env.reqId)
         return
       }
+      if (g.meta.kind === 'external-dm') { this.reply(src, err('not_member', '私聊不能追加成员'), env.reqId); return }
       const ttl = (env.payload as { ttlMs?: number } | undefined)?.ttlMs ?? GROUP_LIMITS.inviteTtlMs
-      const inv: GroupInvite = { code: inviteCode(), groupId: env.groupId!, expiresAt: now() + ttl, usesLeft: GROUP_LIMITS.inviteUses }
-      g.invites.push(inv)
-      this.save()
+      const memberInvite = (env.payload as { memberInvite?: boolean })?.memberInvite === true
+      const direct = g.meta.kind === 'person-dm'
+      if (direct !== ((env.payload as { direct?: boolean })?.direct === true) || direct && (!memberInvite || g.members.size !== 1)) {
+        this.reply(src, err('code_invalid', '仅待确认的好友会话可生成好友邀请'), env.reqId)
+        return
+      }
+      if (memberInvite && !this.unified(g)) { this.reply(src, err('no_group', '需要新版群'), env.reqId); return }
+      const prefix = memberInvite ? this.ctx.invitePrefix?.(env.groupId!) ?? '' : ''
+      const inv: GroupInvite = { code: prefix + inviteCode(), groupId: env.groupId!, expiresAt: now() + (memberInvite ? 600000 : ttl),
+        usesLeft: direct ? 1 : memberInvite ? 2 : GROUP_LIMITS.inviteUses, ...(memberInvite ? { memberInvite: true } : {}), ...(direct ? { direct: true } : {}) }
+      const previous = g.invites
+      g.invites = direct ? [inv] : [...previous, inv]
+      if (!this.save(env.groupId)) {
+        g.invites = previous
+        this.reply(src, err('storage_error', '邀请码保存失败'), env.reqId)
+        return
+      }
       this.reply(src, { reqId: env.reqId ?? '', ok: true, data: inv })
     },
 
@@ -687,6 +956,11 @@ export class GroupRegistry {
       const p = env.payload as GroupJoinReq | undefined
       if (!p?.inviteCode || !p.member?.name) {
         this.reply(src, err('code_invalid', '缺 inviteCode/name'), env.reqId)
+        return
+      }
+      const inv = this.findInvite(p.inviteCode)
+      if (Boolean(inv?.direct) !== (p.direct === true) || inv?.direct && (id.role !== 'phone' || !p.memberInvite)) {
+        this.reply(src, err('code_invalid', '请使用对应的邀请方式'), env.reqId)
         return
       }
       if (id.role === 'phone' && id.phoneId) {
@@ -702,6 +976,10 @@ export class GroupRegistry {
 
     'group-post': (src, id, env) => {
       const g = env.groupId ? this.groups.get(env.groupId) : undefined
+      if (g?.meta.kind === 'person-dm' && g.members.size !== 2) {
+        this.reply(src, err('not_member', '好友尚未确认'), env.reqId)
+        return
+      }
       if (!g) {
         this.reply(src, err('no_group', '群不存在'), env.reqId)
         return
@@ -728,7 +1006,8 @@ export class GroupRegistry {
       const p = env.payload as GroupSyncReq | undefined
       const m = this.member(id, g, p?.memberId, src)
       if (!m) {
-        this.reply(src, err('not_member', '不在群内'), env.reqId)
+        const ended = id.role === 'phone' && id.phoneId && this.formerPhone(env.groupId!, id.phoneId)
+        this.reply(src, err(ended ? 'membership_ended' : 'not_member', '不在群内'), env.reqId)
         return
       }
       if(g.meta.storageMode==='custody-v1'&&p?.storageVersion!==1){this.reply(src,err('upgrade_required','该房间需升级到支持自有历史仓的客户端'),env.reqId);return}
@@ -750,7 +1029,7 @@ export class GroupRegistry {
       this.save()
       // members 随行(2026-11-20):手机/客户端成员名单不能只靠实时广播 —— 掉线错过
       // member-joined 就永久陈旧;sync 是重连自愈路,顺手对齐名单(只加不破)。
-      const respond=()=>this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { messengerApiVersion: 1, messagingEventVersion: 1, msgs, seq: g.seq, baseSeq: g.baseSeq, historyFromSeq: m.historyFromSeq, historyIncomplete: (p?.afterSeq ?? 0) < g.baseSeq - 1 || this.visibleMessages(g,m).some(message=>message.seq>after&&message.custodyStored&&!message.revokedAt), members: Array.from(g.members.values()), meta: g.meta,...(g.meta.storageMode==='custody-v1'&&this.ctx.custody?{offlineBuffer:this.ctx.custody.status(g.ownerPhoneId,env.groupId!),historySources:this.ctx.custody.historySources(g.ownerPhoneId)}:{storageMode:'legacy'}) } })
+      const respond=()=>this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { ...this.history(g,m,msgs,src,env.groupId!),messengerApiVersion: 1, messagingEventVersion: 1, msgs, seq: g.seq, baseSeq: g.baseSeq, historyFromSeq: m.historyFromSeq, historyIncomplete: (p?.afterSeq ?? 0) < g.baseSeq - 1 || this.visibleMessages(g,m).some(message=>message.seq>after&&message.custodyStored&&!message.revokedAt), members: Array.from(g.members.values()), meta: g.meta,...(g.meta.storageMode==='custody-v1'&&this.ctx.custody?{offlineBuffer:this.ctx.custody.status(g.ownerPhoneId,env.groupId!),historySources:this.ctx.custody.historySources(g.ownerPhoneId)}:{storageMode:'legacy'}) } })
       if(g.meta.storageMode==='custody-v1'&&this.ctx.custody?.coordinated)void this.ctx.custody.refreshStatus(g.ownerPhoneId,env.groupId!).then(respond,error=>this.reply(src,err(error instanceof CustodyError?error.code:'quota_authority_unavailable',String(error)),env.reqId))
       else respond()
     },
@@ -820,18 +1099,15 @@ export class GroupRegistry {
         return
       }
       if (this.unified(g)) {
+        const removed = this.departing(g, m)
         if (!this.mutateUnified(g, () => {
-          const windows = m.membershipWindows
-          if (windows?.length) windows[windows.length - 1].toSeq = g.seq
-          ;(g.archivedMembers ??= new Map()).set(m.memberId, structuredClone(m))
-          g.members.delete(m.memberId)
-          this.changeMembership(g)
+          if (p?.retired === true && !m.human && m.botId) g.meta.retiredMembers = [...new Set([...(g.meta.retiredMembers ?? []), m.memberId])]
+          this.removeSeats(g, removed)
         })) { this.reply(src, err('storage_error', '退群状态保存失败'), env.reqId); return }
-        this.broadcast(env.groupId!, { op: 'group-meta', groupId: env.groupId, payload: { event: 'member-left', groupId: env.groupId!, member: m, meta: this.currentMeta(g) } satisfies GroupMetaEvent })
-        this.unbindMember(env.groupId!, m.memberId)
-        for (const cb of this.memberRemovedListeners) { try { cb(env.groupId!, m.memberId) } catch { /* observer is not an authorization source */ } }
+        this.announceDeparture(env.groupId!, g, removed)
         this.reply(src, { reqId: env.reqId ?? '', ok: true }); return
       }
+      if (p?.retired === true && !m.human && m.botId) g.meta.retiredMembers = [...new Set([...(g.meta.retiredMembers ?? []), m.memberId])]
       g.members.delete(m.memberId)
       g.slots.delete(m.memberId)
       const leaving = pending ?? new Map<string, GroupMember>()
@@ -893,7 +1169,7 @@ export class GroupRegistry {
       const exclusivelyOwned = (m: Pick<GroupMember, 'memberId' | 'human' | 'guest'>) =>
         m.human === true && !m.guest && ownerIds.has(m.memberId) || m.human !== true && memberId !== undefined && m.memberId === memberId
       // 旧消息裁剪后无法证明早期没有第三人，因此不把旧共享房误判成数字人私聊。
-      if (!ownerIds.size || g.baseSeq > 1 || [...g.members.values(), ...(this.pendingLeaves.get(groupId)?.values() ?? [])].some(m => !exclusivelyOwned(m)) || g.msgs.some(m => !exclusivelyOwned(m.from))) {
+      if (!ownerIds.size || g.baseSeq > 1 || [...g.members.values(), ...(g.archivedMembers?.values() ?? []), ...(this.pendingLeaves.get(groupId)?.values() ?? [])].some(m => !exclusivelyOwned(m)) || g.msgs.some(m => !exclusivelyOwned(m.from))) {
         this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { purged: true, preserved: true } })
         return
       }
@@ -926,6 +1202,19 @@ export class GroupRegistry {
       if (id.role !== 'phone' || id.phoneId !== g.ownerPhoneId) {
         this.reply(src, err('not_member', '只有群主能下发群钥槽'), env.reqId)
         return
+      }
+      const history = (env.payload as { history?: { memberId: string; epoch: number; slot: string }[] })?.history
+      if (this.unified(g) && Array.isArray(history) && history.length && history.length <= 64) {
+        const valid = history.every(s => {
+          const m = g.members.get(s?.memberId)
+          return m?.human && !m.guest && m.historyFromSeq && Number.isSafeInteger(s.epoch) && s.epoch < (g.meta.keyEpoch ?? 1)
+            && typeof s.slot === 'string' && s.slot.length === 140 && g.msgs.some(msg => msg.keyEpoch === s.epoch && msg.seq >= m.historyFromSeq!)
+        })
+        if (!valid) return this.reply(src, err('version_conflict', '历史版本不匹配'), env.reqId)
+        const saved = this.mutateUnified(g, () => {
+          for (const s of history) ((g.pastSlots ??= {})[s.memberId] ??= {})[s.epoch] ??= s.slot
+        })
+        return this.reply(src, saved ? { ok: true, reqId: env.reqId ?? '' } : err('storage_error', '历史版本未保存'), env.reqId)
       }
       if (this.unified(g)) { this.reply(src, err('version_conflict', '新版群请用完整版本化轮换'), env.reqId); return }
       const p = env.payload as { memberId?: string; slot?: string } | undefined
@@ -982,6 +1271,10 @@ export class GroupRegistry {
         return
       }
       if (g.signedMode) { this.reply(src, err('upgrade_required', '该房间已启用签名通信协议，暂不支持轻脚本外部接入'), env.reqId); return }
+      if (g.meta.kind === 'external-dm' && (g.agentCodes.length || g.members.size !== 1)) {
+        this.reply(src, err('too_large', '该私聊已绑定外部助手'), env.reqId)
+        return
+      }
       if (g.agentCodes.length >= 20) {
         this.reply(src, err('too_large', '接入码已达上限(20),请先关闭不用的'), env.reqId)
         return
@@ -1114,6 +1407,7 @@ export class GroupRegistry {
     const before = structuredClone(g)
     let changed = false
     let m = entry.memberId ? g.members.get(entry.memberId) : undefined
+    if (g.meta.kind === 'external-dm' && (m ? m.pubKey !== pubKey : g.members.size !== 1)) return { ok: false, error: '该私聊已绑定其他助手' }
     if (m && (m.guest === true && !m.human)) {
       // 同码重连:刷新在场,身份不变
       m.lastSeenAt = t
@@ -1231,17 +1525,55 @@ export class GroupRegistry {
     const inv = this.findInvite(p.inviteCode)
     if (!inv) { this.reply(src, err('code_invalid', '邀请码不存在'), env.reqId); return }
     if (inv.expiresAt < now()) { this.reply(src, err('code_expired', '邀请已过期,请群主重发'), env.reqId); return }
-    if (inv.usesLeft <= 0) { this.reply(src, err('code_used', '邀请次数已用完,请群主重发'), env.reqId); return }
+    if (inv.usesLeft <= 0 && !(inv.direct && inv.invitedPhoneId === phoneId)) {
+      this.reply(src, err('code_used', '邀请次数已用完,请群主重发'), env.reqId)
+      return
+    }
     const g = this.groups.get(inv.groupId)
     if (!g) { this.reply(src, err('no_group', '群不存在'), env.reqId); return }
+    if (p.memberInvite && !inv.memberInvite) { this.reply(src, err('code_invalid', '请输入协作邀请码'), env.reqId); return }
+    if (inv.memberInvite && ((inv.invitedPhoneId && inv.invitedPhoneId !== phoneId) || p.member.protocol !== 2 ||
+      typeof p.member.pubKey !== 'string' || Buffer.from(p.member.pubKey, 'base64').length !== 32 ||
+      typeof p.member.name !== 'string' || !p.member.name.trim() || p.member.name.length > 64)) {
+      this.reply(src, err('code_invalid', '邀请已绑定其他成员或设备名片不完整'), env.reqId); return
+    }
     const existing = [...g.members.values()].find(m => m.human && !m.guest && m.phoneId === phoneId)
+    const domain = inv.memberInvite && this.ctx.visitorDomain?.(src)
+    if (inv.direct) {
+      if (phoneId === g.ownerPhoneId || g.meta.kind !== 'person-dm' || (existing ? existing.pubKey !== p.member.pubKey : g.members.size !== 1)) {
+        this.reply(src, err('code_invalid', '好友邀请与当前用户不匹配'), env.reqId)
+        return
+      }
+      if (!existing) for (const room of this.groups.values()) {
+        if (room === g || room.meta.kind !== 'person-dm' || room.meta.directClosed || room.members.size !== 2) continue
+        const users = new Set([...room.members.values()].map(member => member.phoneId))
+        if (users.has(phoneId) && users.has(g.ownerPhoneId)) {
+          this.reply(src, err('group_exists', '你们已经是好友'), env.reqId)
+          return
+        }
+      }
+    }
     if (existing) {
+      if (inv.memberInvite && !inv.invitedPhoneId) {
+        const before = g.visitorDomains
+        if (domain) g.visitorDomains = { ...before, [existing.memberId]: domain }
+        inv.invitedPhoneId = phoneId
+        inv.usesLeft = 1
+        if (!this.save(inv.groupId)) { delete inv.invitedPhoneId; inv.usesLeft = 2; g.visitorDomains = before; this.reply(src, err('storage_error', '邀请保存失败'), env.reqId); return }
+      }
       this.fanoutAdd(inv.groupId, src)
       this.bindMember(inv.groupId, existing.memberId, src)
       this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { groupId: inv.groupId, snapshot: this.snapshot(g, existing) } })
       return
     }
-    if (Array.from(g.members.values()).some(m => m.name === p.member.name)) {
+    if (!inv.direct && this.unified(g)) {
+      if (!inv.memberInvite || !p.memberInvite) return this.reply(src, err('code_invalid', '请使用协作邀请'), env.reqId)
+      if (inv.review) {
+        if (!inv.review.approved || inv.review.id !== p.admissionId) return this.reply(src, err('not_member', '请在待办中确认入群'), env.reqId)
+      } else if (inv.invitedPhoneId || p.admissionId) return this.reply(src, err('code_invalid', '邀请已失效'), env.reqId)
+      else if (!this.friends(g.ownerPhoneId, phoneId)) return this.reply(src, this.requestAdmission(g, inv.groupId, g.ownerPhoneId, phoneId, p.member.name, inv), env.reqId)
+    }
+    if (!inv.direct && Array.from(g.members.values()).some(m => m.name === p.member.name)) {
       this.reply(src, err('member_exists', `名字「${p.member.name}」已被占用`), env.reqId); return
     }
     if (g.members.size >= GROUP_LIMITS.membersPerGroup) {
@@ -1267,6 +1599,9 @@ export class GroupRegistry {
     }
     g.members.set(member.memberId, member)
     g.archivedMembers?.delete(member.memberId)
+    delete inv.review
+    if (inv.memberInvite) inv.invitedPhoneId = phoneId
+    if (domain) (g.visitorDomains ??= {})[member.memberId] = domain
     inv.usesLeft--
     g.invites = g.invites.filter(i => i.expiresAt >= t)
     if (beforeJoin && !this.save(inv.groupId)) { Object.assign(g, beforeJoin); this.reply(src, err('storage_error', '成员保存失败'), env.reqId); return }
@@ -1295,6 +1630,9 @@ export class GroupRegistry {
     if (!g) {
       this.reply(src, err('no_group', '群不存在'), env.reqId)
       return
+    }
+    if (inv.review || inv.memberInvite && (!inv.invitedPhoneId || p.member.ownerPhoneId !== inv.invitedPhoneId || !this.ctx.authorizeOwner?.(src, inv.invitedPhoneId))) {
+      this.reply(src, err('not_member', '请使用受邀手机已连接的数字人'), env.reqId); return
     }
     if(p.member.botId!==undefined||p.member.ownerPhoneId!==undefined){
       if(typeof p.member.botId!=='string'||!p.member.botId||p.member.botId.length>150||typeof p.member.ownerPhoneId!=='string'||!p.member.ownerPhoneId||p.member.ownerPhoneId.length>256){this.reply(src,err('not_member','通信账号身份不完整'),env.reqId);return}
@@ -1376,6 +1714,38 @@ export class GroupRegistry {
     if (!beforeJoin) this.save()
     this.broadcast(inv.groupId, { op: 'group-meta', groupId: inv.groupId, payload: { event: 'member-joined', groupId: inv.groupId, member, ...(this.unified(g) ? { meta: this.currentMeta(g) } : {}) } satisfies GroupMetaEvent })
     this.reply(src, { reqId: env.reqId ?? '', ok: true, data: { groupId: inv.groupId, snapshot: this.snapshot(g, member) } })
+  }
+
+  learnedRooms(local: string, remote: string) {
+    return [...this.routes].flatMap(([room, route]) => route.local === local && route.remote === remote ? [room] : [])
+  }
+
+  learnRoom(local: string, remote: string, room: string) {
+    if (this.groups.has(room) || this.dissolved.has(room) || !/^g_[a-z0-9_-]+$/i.test(room)) return false
+    const current = this.routes.get(room)
+    if (current) return current.local === local && current.remote === remote
+    this.routes.set(room, { local, remote })
+    if (this.save()) return true
+    this.routes.delete(room)
+    return false
+  }
+
+  hasVisitor(room: string, domain: string) {
+    const group = this.groups.get(room)
+    return !!group && Object.entries(group.visitorDomains ?? {}).some(([id, peer]) => peer === domain && group.members.has(id))
+  }
+
+  formerPhone(room: string, id: string) {
+    const g = this.groups.get(room)
+    return !!g && ![...g.members.values()].some(m => m.phoneId === id) &&
+      [...(g.archivedMembers?.values() ?? [])].some(m => m.human && m.phoneId === id)
+  }
+
+  federatedRoom(env: GroupEnvelope) {
+    const invite = env.op === 'group-join' ? this.findInvite((env.payload as GroupJoinReq)?.inviteCode) : undefined
+    const room = env.op === 'group-join' ? invite?.memberInvite ? invite.groupId : undefined : env.groupId
+    const group = room && this.groups.get(room)
+    return group && this.unified(group) && !group.signedMode ? room : undefined
   }
 
   private findInvite(code: string): GroupInvite | undefined {
@@ -1533,7 +1903,7 @@ export class GroupRegistry {
       }
       if(stop)break
     }
-    this.reply(src,{reqId:env.reqId??'',ok:true,data:{messengerApiVersion:1,messagingEventVersion:1,msgs,seq:g.seq,baseSeq:g.baseSeq,historyFromSeq:member.historyFromSeq,historyIncomplete:gaps.length>0,gaps,members:[...g.members.values()],meta:g.meta,offlineBuffer:custody.status(g.ownerPhoneId,groupId),historySources:custody.historySources(g.ownerPhoneId)}})
+    this.reply(src,{reqId:env.reqId??'',ok:true,data:{...this.history(g,member,msgs,src,env.groupId!),messengerApiVersion:1,messagingEventVersion:1,msgs,seq:g.seq,baseSeq:g.baseSeq,historyFromSeq:member.historyFromSeq,historyIncomplete:gaps.length>0,gaps,members:[...g.members.values()],meta:g.meta,offlineBuffer:custody.status(g.ownerPhoneId,groupId),historySources:custody.historySources(g.ownerPhoneId)}})
   }
 
   private async doPostCustody(src:GroupWS,g:GroupStore,m:GroupMember,p:GroupPostReq,env:GroupEnvelope):Promise<void> {

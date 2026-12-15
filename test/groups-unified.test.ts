@@ -70,6 +70,13 @@ describe('unified encrypted group protocol', () => {
     expect(f.call(f.owner, 'group-role-set', { memberId: id, roleCt: 'new-role', expectedRevision: 0 }, f.groupId).ok).toBe(false)
     expect(f.sync().data.members.find((m: any) => m.memberId === id)).toMatchObject({ roleCt: 'opaque-role', roleRevision: 1 })
   })
+  test('注销后离线成员同步离职标记，普通退出不标记', () => {
+    const f = fixture()
+    f.join(f.a, 'A', 'a'); f.rotate()
+    const id = f.sync().data.members.find((m: any) => m.botId === 'a').memberId
+    expect(f.call(f.a, 'group-leave', { memberId: id, retired: true }, f.groupId).ok).toBe(true)
+    expect(f.sync().data.meta.retiredMembers).toEqual([id])
+  })
   test('new members and rejoin cannot read prejoin or departure gaps', () => {
     const f = fixture()
     f.post(f.owner)
@@ -78,6 +85,7 @@ describe('unified encrypted group protocol', () => {
     f.post(f.owner)
     expect(f.sync(f.a, id).data.msgs.map((m: any) => m.seq)).toEqual([2])
     expect(f.call(f.a, 'group-leave', { memberId: id }, f.groupId).ok).toBe(true)
+    expect(f.sync().data.meta.retiredMembers).toBeUndefined()
     f.rotate(); f.post(f.owner)
     f.join(f.a, 'A', 'a'); f.rotate(); f.post(f.owner)
     const member = f.sync().data.members.find((m: any) => m.botId === 'a')
