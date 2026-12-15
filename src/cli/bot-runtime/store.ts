@@ -83,8 +83,13 @@ export class BotRuntimeStore {
     `)
     // 与按卷宗/状态读取配套；旧数据库启动时幂等建立，不改JSON正文。
     for (const table of ['tasks', 'artifacts']) this.db.exec(`CREATE INDEX IF NOT EXISTS ${table}_case ON ${table}(bot_id,json_extract(body,'$.caseId'));`)
-    for (const table of ['tasks', 'runs', 'tool_operations']) this.db.exec(`CREATE INDEX IF NOT EXISTS ${table}_state ON ${table}(bot_id,json_extract(body,'$.state'));`)
+    for (const table of ['tasks', 'runs', 'tool_operations', 'inbox', 'outbox']) this.db.exec(`CREATE INDEX IF NOT EXISTS ${table}_state ON ${table}(bot_id,json_extract(body,'$.state'));`)
     this.db.exec(`CREATE INDEX IF NOT EXISTS inputs_task ON task_inputs(json_extract(body,'$.taskId'));
+      CREATE INDEX IF NOT EXISTS outbox_task ON outbox(bot_id,json_extract(body,'$.taskId'));
+      CREATE INDEX IF NOT EXISTS outbox_shared ON outbox(bot_id) WHERE json_extract(body,'$.sharingFragmentId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS tasks_resume ON tasks(bot_id) WHERE json_extract(body,'$.resumeIntent') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS operations_approval ON tool_operations(json_extract(body,'$.state')) WHERE json_extract(body,'$.state')='pending_approval';
+      CREATE INDEX IF NOT EXISTS delivery_pending ON im_delivery_queue(consumer_id,CAST(event_id AS INTEGER),event_id) WHERE state='pending';
       CREATE INDEX IF NOT EXISTS inbox_memory_state ON inbox(bot_id,json_extract(body,'$.memoryJob.state'));
       CREATE INDEX IF NOT EXISTS memories_status ON memories(bot_id,json_extract(body,'$.status'),json_extract(body,'$.needsReview'));`)
     this.transaction(() => {
@@ -224,10 +229,12 @@ export class BotRuntimeStore {
   }
   unknownRuns(botId: string): RuntimeRun[] { return this.queryRows('runs', botId, { state: 'unknown' }) }
   unknownOperations(botId: string): RuntimeOperation[] { return this.queryRows('tool_operations', botId, { state: 'unknown', limit: 30 }) }
+  activityRevision = 0
   private put<T extends { id: string; botId: string }>(table: Table, value: T): void {
     // 异步任务的迟到诊断不能把已永久注销的业务数据写回来。
     if (this.isPurged(value.botId)) return
     this.db.query(`INSERT INTO ${table}(id,bot_id,body) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body WHERE bot_id=excluded.bot_id`).run(value.id, value.botId, JSON.stringify(value))
+    if (table === 'tasks' || table === 'outbox' || table === 'inbox') this.activityRevision++
   }
   isPurged(botId: string): boolean { return !!this.db.query('SELECT 1 FROM bot_deletions WHERE bot_id=?').get(botId) }
   sessionCleanupLedger(botId: string): Array<{ platform: string; id: string }> { return this.get<{ sessions: Array<{ platform: string; id: string }> }>('controls', `session-cleanup:${botId}`)?.sessions ?? [] }
@@ -360,7 +367,7 @@ export class BotRuntimeStore {
     const rows = this.db.query("SELECT body FROM inbox WHERE bot_id=? AND json_extract(body,'$.state')='failed' ORDER BY rowid DESC LIMIT 10").all(botId) as Array<{ body: string }>
     return rows.reverse().map(row => JSON.parse(row.body))
   }
-  pendingInbox(botId: string): RuntimeInbox[] { return this.all<RuntimeInbox>('inbox', botId).filter(i => i.state === 'pending') }
+  pendingInbox(botId: string): RuntimeInbox[] { return this.queryRows('inbox', botId, { state: 'pending' }) }
   inboxBySeq(botId: string, groupId: string, seq: number): RuntimeInbox | undefined {
     const row = this.db.query("SELECT body FROM inbox WHERE bot_id=? AND json_extract(body,'$.groupId')=? AND json_extract(body,'$.seq')=?").get(botId, groupId, seq) as { body: string } | null
     return row ? JSON.parse(row.body) as RuntimeInbox : undefined
@@ -377,7 +384,9 @@ export class BotRuntimeStore {
   setMemoryJob(inputId: string, job: MemoryJob): void {
     const input = this.requireInbox(inputId); this.put('inbox', { ...input, memoryJob: job })
   }
-  pendingMemoryJobs(botId: string): RuntimeInbox[] { return this.all<RuntimeInbox>('inbox', botId).filter(i => i.memoryJob?.state === 'queued') }
+  pendingMemoryJobs(botId: string): RuntimeInbox[] {
+    return this.db.query<{body:string},[string]>("SELECT body FROM inbox WHERE bot_id=? AND json_extract(body,'$.memoryJob.state')='queued' ORDER BY rowid").all(botId).map(row => JSON.parse(row.body))
+  }
   runningMemoryJobs(): RuntimeInbox[] { return this.all<RuntimeInbox>('inbox').filter(i => i.memoryJob?.state === 'running') }
   failedMemoryJobs(botId: string): Array<{ id: string; text: string; error?: string }> {
     const rows = this.db.query("SELECT body FROM inbox WHERE bot_id=? AND json_extract(body,'$.memoryJob.state')='failed' ORDER BY rowid DESC LIMIT 10").all(botId) as { body: string }[]
@@ -445,6 +454,10 @@ export class BotRuntimeStore {
     this.saveCase(updated); return updated
   }
   tasks(botId?: string): RuntimeTask[] { return this.all('tasks', botId) }
+  resumeTasks(botId: string): RuntimeTask[] {
+    return this.db.query<{body:string},[string]>("SELECT body FROM tasks WHERE bot_id=? AND json_extract(body,'$.resumeIntent') IS NOT NULL ORDER BY rowid").all(botId).map(row => JSON.parse(row.body))
+  }
+  pendingApprovals(): RuntimeOperation[] { return this.queryRows('tool_operations', undefined, { state: 'pending_approval' }) }
   task(taskId: string): RuntimeTask | undefined { return this.get('tasks', taskId) }
   /** Persistent monotonic enqueue key: retries cannot cut in on same-ms arrivals. */
   private nextQueueTime(botId: string): number {
@@ -944,13 +957,16 @@ export class BotRuntimeStore {
     this.put('outbox', reply); return reply
   }
   replyRecord(replyId:string):RuntimeReply|undefined { return this.get<RuntimeReply>('outbox',replyId) }
-  replies(botId: string): RuntimeReply[] { return this.all('outbox', botId) }
-  sentReplies(botId: string): RuntimeReply[] {
-    return this.replies(botId).filter(r => r.state === 'sent').sort((a, b) =>
+  replies(botId: string, taskId?: string): RuntimeReply[] { return this.queryRows('outbox', botId, { taskId }) }
+  sharedReplies(botId: string): RuntimeReply[] {
+    return this.db.query<{body:string},[string]>("SELECT body FROM outbox WHERE bot_id=? AND json_extract(body,'$.sharingFragmentId') IS NOT NULL ORDER BY rowid").all(botId).map(row => JSON.parse(row.body)).filter(r => r.state === 'sent' && r.sharingFragmentId)
+  }
+  sentReplies(botId: string, taskId?: string): RuntimeReply[] {
+    return this.replies(botId, taskId).filter(r => r.state === 'sent').sort((a, b) =>
       a.sentOrder !== undefined && b.sentOrder !== undefined ? a.sentOrder - b.sentOrder
         : (a.sentAt ?? a.createdAt) - (b.sentAt ?? b.createdAt))
   }
-  pendingReplies(botId: string): RuntimeReply[] { return this.replies(botId).filter(r => r.state === 'pending') }
+  pendingReplies(botId: string): RuntimeReply[] { return this.queryRows('outbox', botId, { state: 'pending' }) }
   presentWorkerReply(botId: string, replyId: string, texts: string[], basis: string, mixed?: { indexes: number[]; user: Omit<RuntimeReply, 'id' | 'createdAt' | 'state' | 'text'> }): void {
     this.transaction(() => {
       const source = this.get<RuntimeReply>('outbox', replyId)
