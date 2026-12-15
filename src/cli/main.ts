@@ -1264,6 +1264,8 @@ async function main(): Promise<void> {
             } catch (error) {
               resp = { ok: false, error: (error as Error).message }
             }
+          } else if (req.op === 'listTerminals' && req.probeOnly === true) {
+            resp = { ok: true }
           } else if (req.op === 'listTerminals') {
             // 按共享工作区(wsOf(srcPhone))隔离:同工作区多台设备(双手机/PC)共享同一套 1,2,3,4 终端,不同工作区互不可见。
             const wsId = wsOf(srcPhone)
