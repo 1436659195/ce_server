@@ -129,10 +129,11 @@ export class BotRuntimeStore {
       if (!conversation.active) return false
       if (conversation.kind === 'dm' && input.seq < 0 && input.senderId === conversation.ownerPhoneId && input.author !== 'bot') return true
       return seqInConversationWindows(conversation, input.conversationEpoch, input.sourceSeq ?? input.seq)
-    }, (botId, id, stored) => {
+    }, (botId, id, stored, audience) => {
       const lesson = this.experienceLibrary.get(botId, id)
       if (lesson?.kind !== 'lesson') return undefined
-      return { id, botId, version: lesson.version ?? 1, valid: lesson.state === 'active', audiences: stored?.audiences ?? ['owner'], dependencies: [] }
+      const shared = audience && audience !== 'owner' ? stored : undefined
+      return { id, botId, version: lesson.version ?? 1, valid: lesson.state === 'active' && shared?.valid !== false, audiences: stored?.audiences ?? ['owner'], dependencies: shared?.dependencies ?? [] }
     })
     this.sharing = new SharingStore(this.db, {
       source: (botId, sourceId) => {
@@ -359,6 +360,17 @@ export class BotRuntimeStore {
     })
   }
   inbox(inputId: string): RuntimeInbox | undefined { return this.get('inbox', inputId) }
+  peerWakeLimitReached(input: RuntimeInbox): boolean {
+    const limit = 8
+    const rows = this.db.query(`
+      SELECT json_extract(body,'$.author') AS author FROM inbox
+      WHERE bot_id=? AND json_extract(body,'$.groupId')=? AND json_extract(body,'$.conversationEpoch')=?
+      AND json_extract(body,'$.seq')<? AND json_extract(body,'$.revokedAt') IS NULL
+      AND (json_extract(body,'$.author')='human' OR json_extract(body,'$.decision.action') IS NOT 'silent')
+      ORDER BY json_extract(body,'$.seq') DESC LIMIT ?
+    `).all(input.botId, input.groupId, input.conversationEpoch ?? 1, input.seq, limit) as { author: string }[]
+    return rows.length === limit && rows.every(row => row.author === 'bot')
+  }
   messages(botId: string, limit = 20): RuntimeInbox[] {
     const rows = this.db.query('SELECT body FROM inbox WHERE bot_id=? ORDER BY rowid DESC LIMIT ?').all(botId, Math.max(1, Math.min(100, Math.floor(limit)))) as Array<{ body: string }>
     return rows.reverse().map(row => JSON.parse(row.body))

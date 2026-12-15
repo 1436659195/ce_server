@@ -48,6 +48,13 @@ export class SqliteBlobStore implements BlobStore {
     if (path !== ':memory:') chmodSync(path, 0o600)
   }
   close(): void { this.db.close() }
+  purgePrivateUploads(accountId: string, roomId: string, collect: (paths: string[]) => void): void {
+    this.db.transaction(() => {
+      const paths = this.uploads(accountId).filter(upload => upload.roomId === roomId).map(upload => upload.path)
+      this.db.query('DELETE FROM message_uploads WHERE account_id=? AND room_id=?').run(accountId, roomId)
+      collect(paths)
+    })()
+  }
   upload(id: string): BlobUpload | undefined {
     const row = this.db.query('SELECT record FROM message_uploads WHERE id=?').get(id) as {record:string} | null
     return row ? JSON.parse(row.record) : undefined

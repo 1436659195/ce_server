@@ -17,6 +17,7 @@ export const EXPERIENCE_USAGE_SCHEMA = z.array(z.strictObject({ experienceId: te
 export interface ExperienceReceipt { id: string; version: number; created: boolean; duplicate?: true }
 export interface ExperienceSearchItem { id: string; version: number; title: string; approach: string; applicability: string; scope: ExperienceScope; verified: boolean; warnings: string[] }
 export interface ExperienceSearchResult { items: ExperienceSearchItem[]; total: number; nextOffset?: number; mode: 'catalog' | 'keyword' }
+export type ExperienceVisibility = (id: string) => boolean
 const zeroStats = (): ExperienceStats => ({ displays: 0, reads: 0, adopted: 0, succeeded: 0, legacyExposures: 0 })
 const canonical = (v: unknown): string => JSON.stringify(v && typeof v === 'object' ? Array.isArray(v) ? v.map(x => JSON.parse(canonical(x))) : Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)).map(([k, x]) => [k, JSON.parse(canonical(x))])) : v ?? null)
 const hash = (v: unknown) => createHash('sha256').update(canonical(v)).digest('hex')
@@ -136,23 +137,24 @@ export class ExperienceLibrary {
     if (prior) { if (prior.digest !== digest) throw new Error('重复请求编号对应不同内容'); return JSON.parse(prior.body) }
     const result = run(); this.db.query('INSERT INTO experience_receipts(bot_id,request_id,digest,body) VALUES(?,?,?,?)').run(botId, requestId, digest, JSON.stringify(result)); return result
   }
-  save(botId: string, args: ExperienceSaveCommand, source: ExperienceSource): ExperienceReceipt {
-    return this.saveVersion(botId, args, source)
+  save(botId: string, args: ExperienceSaveCommand, source: ExperienceSource, visible?: ExperienceVisibility): ExperienceReceipt {
+    return this.saveVersion(botId, args, source, false, visible)
   }
   /** Publish the stored, accepted proposal; callers cannot supply a replacement draft or source. */
-  acceptLesson(botId: string, replyId: string): ExperienceReceipt {
+  acceptLesson(botId: string, replyId: string, visible?: ExperienceVisibility): ExperienceReceipt {
     return this.atomic(() => {
       const reply = this.row<RuntimeReply>('outbox', replyId)
       if (!reply || reply.botId !== botId || reply.author !== 'worker' || reply.purpose !== 'result' || !reply.taskId || !reply.lesson) throw new Error('经验来源结果或草稿不存在')
-      return this.saveVersion(botId, { ...reply.lesson, requestId: `lesson:${reply.id}` }, { taskId: reply.taskId, replyId }, true)
+      return this.saveVersion(botId, { ...reply.lesson, requestId: `lesson:${reply.id}` }, { taskId: reply.taskId, replyId }, true, visible)
     })
   }
-  private saveVersion(botId: string, args: ExperienceSaveCommand, source: ExperienceSource, acceptedProposal = false): ExperienceReceipt {
+  private saveVersion(botId: string, args: ExperienceSaveCommand, source: ExperienceSource, acceptedProposal = false, visible?: ExperienceVisibility): ExperienceReceipt {
     const parsed = EXPERIENCE_SAVE_SCHEMA.safeParse(args)
     if (!parsed.success) throw new Error(`经验参数格式错误：${parsed.error.issues.map(i => `${i.path.join('.')}: ${i.code}`).join('；')}`)
     const cmd = parsed.data
     return this.atomic(() => this.receipt(botId, cmd.requestId, { cmd, source }, () => {
       const evidence = this.source(botId, source)
+      if (visible && ((cmd.id && !visible(cmd.id)) || cmd.content.artifactIds?.some(id => !visible(id)))) throw new Error('经验或材料在当前会话不可用')
       const materials = (cmd.content.artifactIds ?? []).map(id => { const a = this.row<RuntimeArtifact>('artifacts', id); if (!a || a.botId !== botId) throw new Error('经验材料成果不存在或归属不匹配'); return this.material(a) })
       const previous = cmd.id ? this.get(botId, cmd.id) : undefined
       // Only this task's automatic quarantine may sit between its pinned version and repair.
@@ -165,7 +167,7 @@ export class ExperienceLibrary {
       }
       if (cmd.id && (!previous || (previous.version !== cmd.expectedVersion && !ownFailureReview))) throw new Error('经验不存在或版本已变化，请读取后重试')
       const key = (e: { title?: string; object?: string; goal?: string; applicability?: string; scope?: ExperienceScope }) => canonical([normalized(e.title ?? ''), normalized(e.object ?? ''), normalized(e.goal ?? ''), normalized(e.applicability ?? ''), normalizeScope(e.scope)])
-      const duplicate = this.rows<RuntimeExperience>('SELECT body FROM experiences WHERE bot_id=?', botId).find(e => e.kind === 'lesson' && e.id !== cmd.id && key(e) === key(cmd.content))
+      const duplicate = this.rows<RuntimeExperience>('SELECT body FROM experiences WHERE bot_id=?', botId).find(e => e.kind === 'lesson' && e.id !== cmd.id && key(e) === key(cmd.content) && (!visible || visible(e.id)))
       if (duplicate) {
         if (cmd.id) throw new Error(`经验主题已存在：${duplicate.id}，请明确合并或更新目标`)
         return { id: duplicate.id, version: duplicate.version!, created: false, duplicate: true }
@@ -183,22 +185,23 @@ export class ExperienceLibrary {
     if (version !== undefined && (!Number.isInteger(version) || version < 1)) throw new Error('经验版本无效')
     return version === undefined ? this.rows<RuntimeExperience>('SELECT body FROM experiences WHERE bot_id=? AND id=?', botId, id)[0] : this.rows<RuntimeExperience>('SELECT body FROM experience_versions WHERE bot_id=? AND experience_id=? AND version=?', botId, id, version)[0]
   }
-  listByCase(botId: string, caseId: string): Array<{ id: string; version: number; title: string }> {
+  listByCase(botId: string, caseId: string, visible?: ExperienceVisibility): Array<{ id: string; version: number; title: string }> {
     if (!caseId) return []
     return this.rows<RuntimeExperience>("SELECT body FROM experiences WHERE bot_id=? AND json_extract(body,'$.kind')='lesson' AND json_extract(body,'$.state')='active' AND json_extract(body,'$.sourceCaseId')=?", botId, caseId)
+      .filter(item => !visible || visible(item.id))
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
       .slice(0, 10)
       .map(item => ({ id: item.id, version: item.version!, title: item.title ?? item.goal }))
   }
   history(botId: string, id: string): RuntimeExperience[] { return this.rows('SELECT body FROM experience_versions WHERE bot_id=? AND experience_id=? ORDER BY version', botId, id) }
-  search(botId: string, opts: { query?: string; scope?: ExperienceScope; limit?: number; offset?: number } = {}): ExperienceSearchResult {
+  search(botId: string, opts: { query?: string; scope?: ExperienceScope; limit?: number; offset?: number } = {}, visible?: ExperienceVisibility): ExperienceSearchResult {
     const limit = opts.limit ?? 20, offset = opts.offset ?? 0
     if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new Error('经验检索条数范围为 1～20')
     if (!Number.isInteger(offset) || offset < 0 || offset > 10000) throw new Error('经验检索偏移范围无效')
     if (opts.query !== undefined && (typeof opts.query !== 'string' || opts.query.length > 2000)) throw new Error('经验检索关键词过长')
     const scope = EXPERIENCE_SCOPE_SCHEMA.safeParse(opts.scope ?? {}); if (!scope.success) throw new Error('经验检索适用范围无效')
     const all = this.rows<RuntimeExperience>("SELECT body FROM experiences WHERE bot_id=? AND json_extract(body,'$.kind')='lesson' AND json_extract(body,'$.state')='active'", botId)
-    const found = all.map(item => ({ item, match: scopeMatch(item.scope, scope.data) })).filter(v => v.match.compatible)
+    const found = all.filter(item => !visible || visible(item.id)).map(item => ({ item, match: scopeMatch(item.scope, scope.data) })).filter(v => v.match.compatible)
     let candidates = found; const mode = found.length <= 20 ? 'catalog' : 'keyword'
     if (mode === 'keyword' && opts.query?.trim()) {
       const tokens = experienceTokens(opts.query).slice(0, 48)
