@@ -44,7 +44,7 @@ async function fixture() {
   const addMessage = (seq: number, text: string, options: { from?: GroupMember; epoch?: number; mentioned?: boolean; timestamp?: number } = {}) => {
     const from = options.from ?? members[0]!, timestamp = options.timestamp ?? seq
     const wire: GroupStoredMsg = { seq, ts: timestamp, ct: '', protocol: 2, membershipEpoch: options.epoch ?? 3, from: { memberId: from.memberId, name: from.name, human: from.human, guest: from.guest }, mentions: options.mentioned ? ['A'] : undefined }
-    engine.store.putMessage({ ref: `group:${seq}`, roomId: 'group', seq, timestamp, text, authorAccountId: from.phoneId ?? from.botId ?? from.memberId, authorMemberId: from.memberId, transport: wire }, { accountIds: ['bot-a'], aliases: [{ sourceSystem: 'relay', accountId: 'bot-a', roomId: 'group', legacyId: `group:${seq}` }] })
+    engine.store.putMessage({ ref: `group:${seq}`, roomId: 'group', seq, timestamp, text, mentions: options.mentioned ? ['bot-a'] : undefined, authorAccountId: from.phoneId ?? from.botId ?? from.memberId, authorMemberId: from.memberId, transport: wire }, { accountIds: ['bot-a'], aliases: [{ sourceSystem: 'relay', accountId: 'bot-a', roomId: 'group', legacyId: `group:${seq}` }] })
   }
   const addPeer = (onboarding = publishableSetup('运维', '维护服务')) => {
     const peer: Person = { bot: { ...bot, botId: 'peer', name: 'A' }, onboarding }

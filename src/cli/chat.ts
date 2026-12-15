@@ -36,6 +36,7 @@ import type { SharingControl } from './bot-runtime/sharing'
 import type { PeerAuth } from './bot-runtime/peer'
 import type { PeerWire } from './bot-runtime/peer-transport'
 import { fullAccessPermissions } from './bot-runtime/worker-policy'
+import { initialEngines, type InitialEngines } from './bot-runtime/engines'
 import { digitalPersonDirectory, digitalPersonProfile, digitalPersonPublicRole, validateDigitalPerson, type DigitalPersonState } from './bot-onboarding'
 import { isBlindAttachment } from './messaging/attachment-transport'
 import { MessagingHost } from './messaging/host'
@@ -368,7 +369,7 @@ export class ChatHub {
       if (!actor || bot.policy?.ownerPhoneId !== actor) throw new Error('只有 owner 创建者可以重试数字人初始化')
       if (!bot.onboarding || !bot.dmGroupId) throw new Error('该数字人没有可恢复的独立入职配置')
       if (this.executorUnbindings.has(current.botId) || this.messenger.store.setting(`executor-detached:${current.botId}`) === true) throw new Error('数字人已解绑或正在解绑，不能重新初始化')
-      return await this.onboardAgent({ name: current.name, code, groupId: bot.dmGroupId, platform: rec.platform,
+      return await this.onboardAgent({ ...bot.onboarding.pendingEngines, name: current.name, code, groupId: bot.dmGroupId, platform: rec.platform,
         botProtocol: 1, botPolicyProtocol: 1, permissions: bot.policy.permissions, onboarding: validateDigitalPerson(bot.onboarding) }, actor)
     } catch (error) { return { ok: false, error: (error as Error).message } }
   }
@@ -550,6 +551,14 @@ export class ChatHub {
       const bot = this.runtimeBot(nameOrId)
       if (bot.ownerPhoneId !== actor) throw new Error('只有数字人自己的主人可以设置本群红线')
       return { ok: true, data: this.runtime.groupGovernanceControl(bot.botId, actor, control, conversationId) }
+    } catch (error) { return { ok: false, error: (error as Error).message } }
+  }
+
+  botOntology(nameOrId: string, actor: string, action: string, args: unknown) {
+    try {
+      if (!this.runtime) throw Error('请更新 CE 后查看本体')
+      const id = this.runtimeBot(nameOrId).botId
+      return { ok: true, data: this.runtime.ontologyControl(id, actor, action, args) }
     } catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
@@ -1620,7 +1629,7 @@ export class ChatHub {
     } catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
-  async addAgent(p: { code: string; name: string; cwd?: string; platform?: string; sourceSessionId?: string; sourceCwd?: string; groupId?: string; botProtocol?: number; botPolicyProtocol?: number; permissions?: unknown; onboarding?: unknown }, actorPhoneId?: string): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+  async addAgent(p: InitialEngines & { code: string; name: string; cwd?: string; platform?: string; sourceSessionId?: string; sourceCwd?: string; groupId?: string; botProtocol?: number; botPolicyProtocol?: number; permissions?: unknown; onboarding?: unknown }, actorPhoneId?: string): Promise<{ ok: boolean; data?: unknown; error?: string }> {
     // 同名调用串行，确保双击/并发邀请不会重复 join 或覆盖来源。
     const previous = this.addAgentPending.get(p.name)
     const operation = (previous ? previous.catch(() => undefined) : Promise.resolve()).then(() => this.addAgentInner(p, actorPhoneId))
@@ -1713,6 +1722,7 @@ export class ChatHub {
       if (!actor || p.botProtocol !== 1 || p.botPolicyProtocol !== 1 || !p.groupId) throw new Error('创建数字人需要已认证 owner 和新版入职协议')
       if (!this.runtime) throw new Error('当前 CE 未启用数字人运行环境，请更新 CE')
       const setup = validateDigitalPerson(p.onboarding)
+      const pendingEngines = initialEngines(p, p.platform ?? 'claude')
       const platform = (p.platform ?? 'claude') as BotPlatform
       if (this.onboardingInFlight.has(p.name)) throw new Error('初始化正在进行，请等待完成后刷新')
       this.onboardingInFlight.add(p.name); locked = true
@@ -1727,7 +1737,7 @@ export class ChatHub {
       const permissions = validateBotPermissions(p.permissions)
       if (permissions.directory !== '.' || permissions.commanders !== 'owner' || permissions.allowedPhoneIds.length) throw new Error('数字人必须以所选目录为工作根，且仅 owner 可以指挥')
       resolveBotDirectory(cwd, permissions)
-      const fingerprint = createHash('sha256').update(JSON.stringify({ setup, cwd, platform, permissions, groupId: p.groupId })).digest('hex')
+      const fingerprint = createHash('sha256').update(JSON.stringify({ setup, cwd, platform, permissions, groupId: p.groupId, pendingEngines })).digest('hex')
       if (rec && (rec.bot?.policy?.ownerPhoneId !== actor || rec.bot?.onboarding?.creationId !== setup.creationId || rec.bot.onboarding.fingerprint !== fingerprint)) throw new Error('该名称已有其他数字人或创建配置已改变，请使用原配置重试')
       if (!rec && Object.values(this.state.agents).some(row => row.bot?.onboarding?.creationId === setup.creationId)) throw new Error('此创建请求已经用于另一位数字人')
       if (rec?.bot?.retirement) throw new Error('数字人已注销，不能重新初始化')
@@ -1736,7 +1746,7 @@ export class ChatHub {
       if (!await (this.opts.botCliAvailable ? this.opts.botCliAvailable(platform) : botCliAvailable(platform, this.opts.botCliPaths?.[platform]))) throw new Error(`机器未安装或无法启动 ${platform} CLI，请安装后重试`)
       if (!rec) {
         rec = { platform, cwd, joinedAt: Date.now(), groups: {}, bot: { id: randomUUID(), sourceSessionId: `digital:${setup.creationId}`,
-          dmGroupId: p.groupId, policy: { ownerPhoneId: actor, permissions, revision: 1 }, onboarding: { ...setup, fingerprint, status: 'initializing' } } }
+          dmGroupId: p.groupId, policy: { ownerPhoneId: actor, permissions, revision: 1 }, onboarding: { ...setup, fingerprint, pendingEngines, status: 'initializing' } } }
         this.state.agents[p.name] = rec
       }
       reserved = rec
@@ -1746,9 +1756,9 @@ export class ChatHub {
         if (!joined.ok) throw new Error(joined.error ?? '私聊接入失败')
       }
       if (rec.bot?.retirement) throw new Error('数字人已注销，初始化已取消')
-      await this.runtime.initializeBot(rec.bot!.id!, actor, digitalPersonProfile(p.name, setup))
+      await this.runtime.initializeBot(rec.bot!.id!, actor, digitalPersonProfile(p.name, setup), pendingEngines)
       if (rec.bot?.retirement) throw new Error('数字人已注销，初始化已取消')
-      rec.bot!.onboarding = { ...rec.bot!.onboarding!, status: 'ready', error: undefined }; this.save(true)
+      rec.bot!.onboarding = { ...rec.bot!.onboarding!, pendingEngines: undefined, status: 'ready', error: undefined }; this.save(true)
       void this.messagingBridge?.drain(rec.bot?.id)
       return result()
     } catch (error) {

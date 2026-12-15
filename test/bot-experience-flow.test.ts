@@ -161,6 +161,7 @@ test('小经验库提供完整候选，主动搜索可用长期规矩展开查�
 
 test('群内复用经验先过滤再分页，同名私有经验独立，撤回来源后不再公开', async () => {
   const f = fixture(), c = f.store.conversations, library = f.store.experienceLibrary
+  f.store.saveSettings({ ...f.store.settings('b'), communicationMode: 'scoped' })
   const privateLesson = f.seed()
   f.service.configureGroupChat({ verifyGroupObservation: () => true, publishActivity: async () => {} })
   for (const id of ['a', 'b']) f.service.registerConversation('b', { id, botId: 'b', ownerPhoneId: 'owner', kind: 'group', name: id, epoch: 1, revision: 1, active: true, fromSeq: 0, roles: [] })

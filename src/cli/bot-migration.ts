@@ -52,6 +52,7 @@ function source(ctx: Context, botId: string) {
     onboarding:bot.onboarding && {...bot.onboarding,directory:'/',error:undefined},
     settings:{profile,avatarId,scope,exclusions,communicationMode,rounds},
     memories:runtime.store.memories(botId), experiences:runtime.store.experiences(botId).map(e=>({...e,materials:undefined})),rooms,
+    ontology:runtime.store.ontology.export(botId),
   }
 }
 
@@ -62,7 +63,7 @@ interface Bundle extends Header {
   cancel: string
 }
 interface Receipt extends Header { token: string }
-interface Staged { targetKey:string; digest:string }
+interface Staged { targetKey:string; digest:string; ontologyProtocol?:number }
 interface Movement {
   header: Header
   status: 'exported'|'committing'|'committed'|'staged'|'active'|'cancelled'
@@ -86,6 +87,7 @@ export interface MigrationRequest {
 function transfer(bundle: Bundle, staged: Staged, phase: BotTransfer['phase']): BotTransfer {
   const {owner,botId,sourceCid,targetCid} = bundle
   if (!staged || staged.digest !== hash(bundle)) throw Error('暂存与源数据不一致，请重新迁移')
+  if (bundle.data.ontology && staged.ontologyProtocol!==1) throw Error('目标机未确认支持本体迁移，请升级后重试')
   return {phase,owner,botId,sourceCid,targetCid,...staged,
     rooms:bundle.data.rooms.map(({id,binding})=>({id,memberId:binding.memberId,epoch:binding.meta?.keyEpoch}))}
 }
@@ -94,6 +96,11 @@ function checkTarget(ctx:Context,bundle:Bundle) {
   const {data,botId,migrationId} = bundle
   const {agents,im,runtime} = ctx
   const name = data.name
+  if(data.ontology && (!runtime.store.ontology.available || data.ontology.protocol!==1)) throw Error('不支持此版本的本体迁移')
+  if(runtime.store.ontology.available){
+    const prior=runtime.store.ontology.export(botId)
+    if(prior && (!data.ontology || hash(prior)!==hash(data.ontology))) throw Error('目标机已有其他本体记录')
+  }
   for (const key of [`move-name:${name}`,`move-id:${botId}`]) {
     const pending=im.store.setting<string>(key)
     if (pending && pending!==migrationId) throw Error('目标机已有同名或同编号的迁移正在等待激活')
@@ -129,6 +136,11 @@ function install(ctx:Context,bundle:Bundle) {
     runtime.store.saveSettings({...data.settings,botId,revision:1,model:'',mode:'disabled'})
     for(const m of data.memories) runtime.store.saveMemory(m)
     for(const e of data.experiences) runtime.store.saveExperience(e)
+    if(data.ontology) {
+      const prior=runtime.store.ontology.export(botId)
+      if(prior && hash(prior)!==hash(data.ontology)) throw Error('目标机已有其他本体记录')
+      if(!prior) runtime.store.ontology.import(botId,data.ontology)
+    }
   })
   im.createAccount({id:botId,name:data.name,deviceId:cid,ownerId:owner,platform:data.platform,legacyBotId:botId})
   for(const {id,binding,keys,history} of data.rooms) {
@@ -174,7 +186,7 @@ export async function migrateBot(req: MigrationRequest,ctx:Context) {
     if(bundle.owner!==owner || bundle.targetCid!==cid || bundle.sourceCid===cid || Buffer.byteLength(JSON.stringify(bundle))>2097152 ||
        saved && (saved.status!=='staged' || hash(saved.bundle)!==hash(bundle))) throw Error('迁移目标、发起人或内容不符')
     checkTarget(ctx,bundle)
-    const staged={targetKey:ctx.pubKey,digest:hash(bundle)}
+    const staged={targetKey:ctx.pubKey,digest:hash(bundle),ontologyProtocol:1}
     const result=await im.requestPrimary('group-bot-transfer',undefined,transfer(bundle,staged,'stage'))
     if(!result.ok) throw Error(result.error?.message ?? '暂存未确认')
     checkTarget(ctx,bundle)

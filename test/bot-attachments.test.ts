@@ -206,6 +206,16 @@ function serviceFixture() {
     store.close()
     rmSync(root, { recursive: true, force: true })
   })
+  const authors = new Map([['m_human', 'owner'], ['m_other_human', 'other-owner']])
+  service.configureGroupChat({
+    verifyGroupObservation(id, input) {
+      return input.groupId === 'g-multi' && bots.has(id) && input.conversationEpoch === 1 &&
+        input.sourceMessageRef === 'g-multi:' + input.seq && input.author === 'human' &&
+        authors.get(input.memberId) === input.senderId && input.createdAt === input.seq
+    },
+    async publishActivity() {},
+    readBlackboard: () => undefined,
+  })
   return { root, store, bots, service }
 }
 
@@ -263,10 +273,11 @@ test('群聊 >256 KiB 大图经 service.upload 分段 begin/chunk/finish、读�
   const received = service.receive('bot-a', {
     groupId: 'g-multi',
     seq: 1,
+    sourceMessageRef: 'g-multi:1', author: 'human', conversationEpoch: 1,
     text: '大图分片测试',
     senderId: 'owner',
     memberId: 'm_human',
-    createdAt: Date.now(),
+    createdAt: 1,
     mentioned: true,
     attachments: [ref],
   })
@@ -341,10 +352,11 @@ test('多数字人群聊中，其他成员 Bot 可通过 mirrors 或同机 Per-O
   const inboxB1 = service.receive('bot-b', {
     groupId: 'g-multi',
     seq: 10,
+    sourceMessageRef: 'g-multi:10', author: 'human', conversationEpoch: 1,
     text: '@BotB 看图',
     senderId: 'owner',
     memberId: 'm_human',
-    createdAt: Date.now(),
+    createdAt: 10,
     mentioned: true,
     attachments: [{ ...refA1, mirrors: [{ botId: 'bot-b', id: refB1.id }] }],
   })
@@ -368,10 +380,11 @@ test('多数字人群聊中，其他成员 Bot 可通过 mirrors 或同机 Per-O
   const inboxB2 = service.receive('bot-b', {
     groupId: 'g-multi',
     seq: 11,
+    sourceMessageRef: 'g-multi:11', author: 'human', conversationEpoch: 1,
     text: '@BotB 看文档',
     senderId: 'owner',
     memberId: 'm_human',
-    createdAt: Date.now(),
+    createdAt: 11,
     mentioned: true,
     attachments: [refA2],
   })
@@ -385,10 +398,11 @@ test('多数字人群聊中，其他成员 Bot 可通过 mirrors 或同机 Per-O
   const inboxOther = service.receive('bot-other', {
     groupId: 'g-multi',
     seq: 12,
+    sourceMessageRef: 'g-multi:12', author: 'human', conversationEpoch: 1,
     text: '试图跨主人读取',
     senderId: 'other-owner',
     memberId: 'm_other_human',
-    createdAt: Date.now(),
+    createdAt: 12,
     mentioned: false,
     attachments: [refA2],
   })
@@ -407,10 +421,11 @@ test('多数字人群聊中，其他成员 Bot 可通过 mirrors 或同机 Per-O
   const inboxCrossGroup = service.receive('bot-b', {
     groupId: 'g-multi',
     seq: 13,
+    sourceMessageRef: 'g-multi:13', author: 'human', conversationEpoch: 1,
     text: '跨会话泄露测试',
     senderId: 'owner',
     memberId: 'm_human',
-    createdAt: Date.now(),
+    createdAt: 13,
     mentioned: false,
     attachments: [dmRefA],
   })
@@ -458,7 +473,6 @@ test('未认领群草稿允许 owner 经 readAttachment 读取补传，但已认
   store.saveUpload({ ...store.upload(draft.id)!, claimed: true })
   expect(() => service.readAttachment('bot-a', 'owner', { id: draft.id, kind: 'upload' }, 0, draftBytes.length, 'g-multi')).toThrow()
 
-  // 2. Non-target group message (@BotA, executionBotId: 'bot-a', mentioned: false) with missing cross-machine attachment
   const remoteMissingAtt = {
     id: 'up_remote_machine_only',
     kind: 'upload' as const,
@@ -471,25 +485,41 @@ test('未认领群草稿允许 owner 经 readAttachment 读取补传，但已认
   const passiveB = service.receive('bot-b', {
     groupId: 'g-multi',
     seq: 20,
+    sourceMessageRef: 'g-multi:20', author: 'human', conversationEpoch: 1,
     text: '@BotA 看下这张图',
     senderId: 'owner',
     memberId: 'm_human',
-    createdAt: Date.now(),
+    createdAt: 20,
     mentioned: false,
-    executionBotId: 'bot-a',
+    groupAddressing: { botIds: ['bot-a'], all: false },
     attachments: [remoteMissingAtt],
   })
   expect(passiveB.state).toBe('pending')
   expect(passiveB.attachments ?? []).toEqual([])
 
-  // When no executionBotId or addressed to bot-b, missing attachment still fails visibly
+  expect(passiveB.text).toBe('@BotA 看下这张图')
+  expect(() => service.receive('bot-b', {
+    groupId: 'g-multi', seq: 22, sourceMessageRef: 'incorrect', author: 'human', conversationEpoch: 1,
+    text: '@BotA', senderId: 'owner', memberId: 'm_human', createdAt: 22, mentioned: false,
+    groupAddressing: { botIds: ['bot-a'], all: false }, attachments: [remoteMissingAtt],
+  })).toThrow('群消息来源、成员或纪元未经核实')
+  for (const [seq, target] of [[23, {botIds:['bot-a','bot-b'], all:false}], [24, {botIds:['bot-a'], all:true}]] as const) {
+    const message = service.receive('bot-b', {
+      groupId: 'g-multi', seq, sourceMessageRef: 'g-multi:' + seq, author: 'human', conversationEpoch: 1,
+      text: '请看图', senderId: 'owner', memberId: 'm_human', createdAt: seq, mentioned: true,
+      groupAddressing: { botIds: [...target.botIds], all: target.all }, attachments: [remoteMissingAtt],
+    })
+    expect(message.state).toBe('failed')
+    expect(message.error).toContain('附件不可用')
+  }
   const targetedB = service.receive('bot-b', {
     groupId: 'g-multi',
     seq: 21,
+    sourceMessageRef: 'g-multi:21', author: 'human', conversationEpoch: 1,
     text: '大家都看下这张图',
     senderId: 'owner',
     memberId: 'm_human',
-    createdAt: Date.now(),
+    createdAt: 21,
     mentioned: false,
     attachments: [remoteMissingAtt],
   })

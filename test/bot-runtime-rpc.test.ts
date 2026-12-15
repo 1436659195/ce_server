@@ -40,6 +40,14 @@ async function fixture(overrides: Partial<ConstructorParameters<typeof BotRuntim
   const message = (seq: number, groupId = 'dm', memberId = 'owner-member', body: object = { text: '你好' }) => chat.onEnvelope({ op: 'group-msg', groupId, payload: { seq, ts: Date.now(), from: { memberId, name: 'Owner', human: true }, ct: Buffer.from(seal(key, new TextEncoder().encode(JSON.stringify({ kind: 'text', ...body })))).toString('base64') } })
   return { chat, runtime, store, message, dir, posted }
 }
+test('ontology RPC is owner-only and exposes the current digital person', async () => {
+  const f = await fixture()
+  const id = f.chat.runtimeBot('Test').botId
+  expect((await f.chat.botRuntime(id, 'owner')).data?.capabilities.ontologyProtocol).toBe(1)
+  expect(f.chat.botOntology(id, 'other', 'graph', {})).toMatchObject({ ok: false })
+  expect(f.chat.botOntology(id, '', 'correct', {})).toMatchObject({ ok: false })
+  expect(f.chat.botOntology(id, 'owner', 'graph', {})).toMatchObject({ ok: true, data: { nodes: expect.arrayContaining([expect.objectContaining({ type: 'DigitalPerson', label: 'Test' })]) } })
+})
 test('runtime 管理只允许真实 owner，Bot ID 持久且切换后群入口不能走旧执行链', async () => {
   const f = await fixture()
   expect((await f.chat.botRuntime('Test', 'other')).ok).toBe(false)

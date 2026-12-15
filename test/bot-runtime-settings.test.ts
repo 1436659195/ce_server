@@ -20,7 +20,7 @@ async function waitFor(predicate: () => boolean) {
   for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await Bun.sleep(5)
   expect(predicate()).toBe(true)
 }
-function fixture(createClient?: (role: 'router' | 'worker' | 'memory', options: RuntimeClientOptions) => RuntimeClient) {
+function fixture(createClient?: (role: 'router' | 'worker' | 'memory', options: RuntimeClientOptions) => RuntimeClient, tickMs?: number) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-runtime-settings-'))
   const store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
   const probe = gate()
@@ -30,7 +30,7 @@ function fixture(createClient?: (role: 'router' | 'worker' | 'memory', options: 
     permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'ask', execute: 'ask', commanders: 'owner', allowedPhoneIds: [] },
   }
   let probeError: Error | undefined
-  const service = new BotRuntimeService({ routerQuietMs: 0,
+  const service = new BotRuntimeService({ tickMs, routerQuietMs: 0,
     store, rootDir: dir, getBot: () => ({ ...bot }), sendReply: async () => {},
     checkAccess: async () => ({ directory: dir, permissions: bot.permissions, revision: bot.policyRevision }),
     openTools: () => { throw new Error('settings test does not execute project tools') },
@@ -44,6 +44,100 @@ function fixture(createClient?: (role: 'router' | 'worker' | 'memory', options: 
   cleanups.push(async () => { probe.release(); await service.close(); await Promise.resolve(); store.close(); rmSync(dir, { recursive: true, force: true }) })
   return { service, store, bot, probe, failProbe: () => { probeError = new Error('probe unavailable') } }
 }
+
+test('独立引擎配置只接受主人修改，探测失败不改变运行配置', async () => {
+  const created: Array<[string, string | undefined, string | undefined]> = []
+  let reject = false
+  const f = fixture((role, options) => {
+    created.push([role, options.platform, options.model])
+    return {
+      async initialize() { if (reject) throw new Error('engine unavailable') },
+      async startThread() { throw new Error('unexpected thread') }, async resumeThread(id) { return id },
+      async startTurn() { throw new Error('unexpected turn') }, async steer() { return '' },
+      async interrupt() {}, async close() {},
+    }
+  })
+  await expect(f.service.configure('bot','stranger',0,{ soul: '替换' })).rejects.toThrow()
+  await expect(f.service.configure('bot','owner',0,{ workerEngine: 'other' } as any)).rejects.toThrow()
+  await expect(f.service.configure('bot','owner',0,{ soul: 'a'.repeat(8001) })).rejects.toThrow()
+  const first = await f.service.configure('bot', 'owner', 0, {
+    mode: 'router-worker', routerEngine: 'claude', workerEngine: 'codex', model: 'router-model',
+    workerModel: 'worker-model', soul: '据实判断', profile: '会计',
+  })
+  expect(first.settings).toMatchObject({ soul: '据实判断', profile: '会计', revision: 1 })
+  expect(created).toEqual([['router','claude','router-model'],['worker','codex','worker-model']])
+  reject = true
+  await expect(f.service.configure('bot','owner',1,{ routerEngine: 'codex' })).rejects.toThrow('engine unavailable')
+  expect(f.store.settings('bot')).toEqual(first.settings)
+  reject = false
+  const next = await f.service.configure('bot','owner',1,{ routerEngine: 'codex', workerEngine:'prefer-claude' })
+  expect(next.settings).toMatchObject({ model:'', workerModel:'', soul:'据实判断', profile:'会计' })
+})
+
+test('Worker 按任务并行选择引擎，偏好只在启动失败时回退', async () => {
+  const starts: string[] = []
+  const stops: Array<() => void> = []
+  const f = fixture((role, options) => {
+    const threadId = crypto.randomUUID()
+    return {
+      async initialize() { if (options.platform === 'claude' && starts.length >= 2) throw new Error('unavailable') },
+      async startThread() { return threadId }, async resumeThread(id) { return id },
+      async startTurn(_id, body) {
+        if (role !== 'worker') throw new Error('unexpected router')
+        starts.push([JSON.parse(body).task.goal,options.platform,options.model].join(':'))
+        const turnId = crypto.randomUUID()
+        const done = new Promise<CodexTurn>(resolve => stops.push(() => resolve({ status: 'completed' } as CodexTurn)))
+        return { threadId, turnId, done }
+      },
+      async steer() { return '' }, async interrupt() { for (const stop of stops) stop() }, async close() {},
+    }
+  }, 20)
+  f.store.saveSettings({ ...f.store.settings('bot'),mode:'router-worker',revision:1,workerEngine:'prefer-claude',model:'codex-model',workerModel:'claude-model' })
+  const start = (seq:number, workerEngine?:'claude'|'codex') => {
+    const input = f.store.receive({ botId:'bot', groupId:'dm', seq, senderId:'owner', memberId:'owner-member', text:'任务'+seq, createdAt:seq })
+    return f.store.acceptWork({ workerEngine, inputId:input.id, newCase:{title:input.text, object:input.text, goal:input.text},
+      goal:input.text, acceptance:[], mandate:{ownerPhoneId:'owner',policyRevision:1,directory:f.bot.directory,allowedOps:['read'],exclusions:[],mode:'execute'},replyText:'收到' })
+  }
+  const a = start(1,'claude'), b = start(2,'codex')
+  await waitFor(()=>starts.length===2)
+  expect(starts.sort()).toEqual(['任务1:claude:claude-model','任务2:codex:codex-model'])
+  expect(f.store.task(a.id)?.executionEngine).toBe('claude')
+  expect(f.store.task(b.id)?.executionEngine).toBe('codex')
+  const c = start(3)
+  await waitFor(()=>starts.length===3)
+  expect(starts[2]).toBe('任务3:codex:codex-model')
+  expect(f.store.task(c.id)?.executionEngine).toBe('codex')
+  for (const stop of stops) stop()
+})
+
+for (const installed of ['claude', 'codex'] as const) test('只有 ' + installed + ' 时自动推荐缺失引擎可回退，主人指定不回退', async () => {
+  const missing = installed === 'claude' ? 'codex' : 'claude'
+  const started: string[] = []
+  const f = fixture((_role, options) => ({
+    async initialize() {
+      if (options.platform === missing) throw new Error('missing')
+    },
+    async startThread() {
+      if (_role === 'worker') started.push([options.platform,options.model].join(':'))
+      throw new Error('test stops before project access')
+    },
+    async resumeThread(id) { return id }, async startTurn() { throw new Error('unexpected') },
+    async steer() { return '' }, async interrupt() {}, async close() {},
+  }))
+  const settings = { ...f.store.settings('bot'),mode:'router-worker' as const,revision:1,routerEngine:installed,workerEngine:'auto' as const,model:'local-model' }
+  f.store.saveSettings(settings)
+  const { workerChoices, workerModel } = await import('../src/cli/bot-runtime/engines')
+  expect(workerChoices(f.bot, settings, missing)).toEqual([missing])
+  expect(workerChoices(f.bot, { ...settings, workerEngine:installed }, missing)).toEqual([installed])
+  expect(workerModel(f.bot, settings, missing)).toBeUndefined()
+  const input = f.store.receive({ botId:'bot',groupId:'dm',seq:1,senderId:'owner',memberId:'owner',text:'read',createdAt:1 })
+  const task = f.store.acceptWork({ suggestedWorkerEngine:missing, inputId:input.id,newCase:{title:'read',object:'x',goal:'read'},goal:'read',acceptance:[],
+    mandate:{ownerPhoneId:'owner',policyRevision:1,directory:f.bot.directory,allowedOps:['read'],exclusions:[],mode:'execute'},replyText:'收到' })
+  await f.service.configure('bot','owner',1,{soul:'独立判断'})
+  await waitFor(()=>started.length>0)
+  expect(started).toEqual([installed+':local-model'])
+  expect(f.store.task(task.id)?.executionEngine).toBe(installed)
+})
 
 test('未启用的数字人保持 disabled，不能接收执行输入', () => {
   const f = fixture()

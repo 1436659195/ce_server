@@ -1,9 +1,9 @@
-import { EXPRESSION, currentExpression, type Expression } from './expression'
 import { ProactiveContacts } from './proactive'
 import { Database } from 'bun:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+import { Ontology } from './ontology'
 import type { RuntimeExperience, MemoryJob, RuntimeArtifact, RuntimeCase, RuntimeInbox, RuntimeMandate, RuntimeMemory, RuntimeMemoryLog, RuntimeOperation, RuntimeReply, RuntimeRun, RuntimeSettings, RuntimeTask, RuntimeTaskInput, RuntimeTaskStep, RuntimeTokenUsage, RuntimeUpload, RuntimeRemoteOp, RuntimeUsageSummary, ExperienceRef, RuntimeBot } from './types'
 import { EXPERIENCE_ESTABLISHED_USES } from './experience'
 import { ExperienceLibrary } from './experience-library'
@@ -46,6 +46,7 @@ function validateWorkerText(value: unknown): string {
 
 /** 小型本地账本；JSON 是记录正文，SQL 表达式索引负责唯一性。所有业务写入经本类事务。 */
 export class BotRuntimeStore {
+  readonly ontology: Ontology
   readonly groupBlackboard: GroupBlackboardStore
   readonly groupBoards: GroupCollaborationStore
   readonly groupGovernance: GroupGovernanceStore
@@ -119,6 +120,7 @@ export class BotRuntimeStore {
       return automations
     })
     this.experienceLibrary = new ExperienceLibrary(this.db, botId => this.isPurged(botId))
+    this.ontology = new Ontology(this.db,this)
     this.memoryLibrary = new MemoryLibrary(this.db, botId => this.isPurged(botId))
     this.conversations = new ConversationStore(this.db, botId => this.isPurged(botId), (botId, id) => {
       const input = this.inbox(id)
@@ -245,6 +247,7 @@ export class BotRuntimeStore {
     this.transaction(() => {
       if(this.db.query("SELECT 1 FROM sqlite_master WHERE name='remote_approvals'").get())this.db.query("DELETE FROM remote_approvals WHERE json_extract(body,'$.rootBotId')=? OR json_extract(body,'$.helperBotId')=?").run(botId,botId)
       this.groupBoards.purgeBot(botId)
+      this.ontology.purge(botId)
       this.groupBlackboard.purgeBot(botId)
       this.sharing.purge(botId)
       this.groupGovernance.purge(botId)
@@ -344,8 +347,6 @@ export class BotRuntimeStore {
   settings(botId: string): RuntimeSettings {
     return this.get<RuntimeSettings>('settings', botId) ?? { botId, mode: 'disabled', revision: 0, profile: '', model: '' }
   }
-  expression(botId: string, now = Date.now()): Expression | undefined { return currentExpression(this.get<Expression>('controls', `expression:${botId}`), now) }
-  saveExpression(botId: string, value: Omit<Expression, 'updatedAt'>, now = Date.now()): void { this.put('controls', { id: `expression:${botId}`, botId, ...EXPRESSION.parse(value), updatedAt: now }) }
   saveSettings(value: RuntimeSettings): void {
     if (!['disabled', 'router-worker'].includes(value.mode)) throw new Error('运行模式无效')
     this.put('settings', { ...value, id: value.botId })
@@ -392,6 +393,7 @@ export class BotRuntimeStore {
   revokeInbox(inputId: string, at: number): void {
     const input = this.requireInbox(inputId)
     this.put('inbox', { ...input, text: '', attachments: undefined, revokedAt: at })
+    this.ontology.revokeInput(input.botId,inputId)
   }
   setMemoryJob(inputId: string, job: MemoryJob): void {
     const input = this.requireInbox(inputId); this.put('inbox', { ...input, memoryJob: job })
@@ -475,7 +477,7 @@ export class BotRuntimeStore {
   private nextQueueTime(botId: string): number {
     return Math.max(Date.now(), this.tasks(botId).reduce((n, t) => Math.max(n, t.queuedAt ?? t.createdAt), 0) + 1)
   }
-  updateTask(taskId: string, patch: Partial<Pick<RuntimeTask, 'title' | 'state' | 'summary' | 'error' | 'question' | 'latestRunId' | 'mandate' | 'resumeIntent' | 'followup' | 'sessionOrigin' | 'sessionReason' | 'revision' | 'directoryContinuation' | 'executionGuidance' | 'review' | 'delivery' | 'automationOccurrenceId' | 'experienceRefs' | 'peer' | 'peerWait' | 'publicSummary' | 'publicResult' | 'pct' | 'currentStep' | 'tokens' | 'steps'>>): RuntimeTask {
+  updateTask(taskId: string, patch: Partial<Pick<RuntimeTask, 'title' | 'state' | 'summary' | 'error' | 'question' | 'latestRunId' | 'executionEngine' | 'mandate' | 'resumeIntent' | 'followup' | 'sessionOrigin' | 'sessionReason' | 'revision' | 'directoryContinuation' | 'executionGuidance' | 'review' | 'delivery' | 'automationOccurrenceId' | 'experienceRefs' | 'peer' | 'peerWait' | 'publicSummary' | 'publicResult' | 'pct' | 'currentStep' | 'tokens' | 'steps'>>): RuntimeTask {
     const task = this.task(taskId); if (!task) throw new Error('工单不存在')
     const now = Date.now()
     const next = { ...task, ...patch, ...(patch.state === 'queued' && task.state !== 'queued' ? { queuedAt: this.nextQueueTime(task.botId) } : {}), ...(patch.summary !== undefined ? { summaryUpdatedAt: now } : {}), updatedAt: now }
@@ -507,7 +509,7 @@ export class BotRuntimeStore {
     const texts = replies.map(t => t.trim())
     for (const [index, text] of texts.entries()) this.reply({ ...p, ...(index ? { artifactIds: undefined } : {}), text, format, key: index ? `${p.key}:${index}` : p.key, replyGroupId: p.key, bubbleIndex: index })
   }
-  acceptWork(p: { inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string; resumeSessionFrom?: string }): RuntimeTask {
+  acceptWork(p: { suggestedWorkerEngine?: RuntimeTask['suggestedWorkerEngine']; workerEngine?: RuntimeTask['workerEngine']; inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string; resumeSessionFrom?: string }): RuntimeTask {
     return this.transaction(() => {
       const batch = this.requireBatch(p.inputId, p.inputIds); const input = batch.at(-1)!
       const conversation = this.conversations.get(input.botId,input.groupId)
@@ -528,6 +530,8 @@ export class BotRuntimeStore {
       task.delivery = p.delivery
       if (p.resumeSessionFrom) task.resumeSessionFrom = p.resumeSessionFrom
       task.executionGuidance = p.executionGuidance
+      task.workerEngine = p.workerEngine
+      task.suggestedWorkerEngine = p.suggestedWorkerEngine
       task.caseDecision = p.caseDecision
       this.put('tasks', task)
       this.routerBubbles({ botId: input.botId, groupId: input.groupId, inputId: input.id, taskId: task.id, taskRevision: task.revision, author: 'router', purpose: 'ack', key: `${input.id}:router`, policyRevision: p.mandate.policyRevision }, p.replies ?? [p.replyText!])

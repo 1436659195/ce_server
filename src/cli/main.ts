@@ -491,6 +491,7 @@ async function main(): Promise<void> {
     directory: join(homedir(), '.ce'),
     configure: () => ({
     blobService: messagingHost.blobs,
+    im: messagingHost.engine,
     contextAccepted: (botId, roomId, seqs) => messagingBridge.ackModelContext(botId, roomId, seqs),
     communicationTool: (botId, roomId, tool, args) => messagingBridge.executeTool(botId, roomId, tool, args),
     communicationHistory: (botId, roomId, tool, args) => messagingBridge.history(botId, roomId, tool, args),
