@@ -9,6 +9,20 @@ function Ask-Yes($msg) {
   return $a -match '^[yY]'
 }
 
+$ceEngineFound = $false
+foreach ($ceEngine in 'claude', 'codex') {
+  if (Get-Command $ceEngine -CommandType Application,ExternalScript -ErrorAction SilentlyContinue) {
+    Write-Host "[install] 已找到 $ceEngine 命令，登录状态与模型可用性将在创建数字人时验证。"
+    $ceEngineFound = $true
+  } else {
+    Write-Host "[install] 未找到 $ceEngine 命令。"
+  }
+}
+if (-not $ceEngineFound) {
+  Write-Host "[install] 未检测到 Claude Code 和 Codex CLI，暂时可能无法使用 Mori 数字人。可在安装 CE 后再安装任一引擎，仍可接入第三方助手。"
+  if (-not (Ask-Yes "[install] 继续安装 CE？")) { Write-Host "[install] 已取消"; return }
+}
+
 # ① ce.exe(已有且与中继 sha256 一致才跳过,否则下载/升级;hash 比 size 可靠:同 size 不同内容也检出)
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\ce'
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null

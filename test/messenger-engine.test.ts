@@ -69,6 +69,20 @@ test('independent account joins, decrypts, searches, sees unread and sends witho
   expect((await f.engine.inbox(f.ctx)).items[0].unread).toBe(0)
 })
 
+test('receipts outside the rejoined seat expire without blocking current receipts or sync', async () => {
+  const f = await topology()
+  await f.engine.join(f.ctx, { code: f.code })
+  await f.post('current', 'visible')
+  const key = 'read-pending:account:' + f.roomId
+  f.engine.store.saveSetting(key, [{ id: 'old', seqs: [0] }, { id: 'both', seqs: [0, 1] }])
+  await f.engine.sync(f.ctx, f.roomId)
+  expect(f.engine.store.setting(key)).toHaveLength(0)
+  f.engine.store.saveSetting(key, [{ id: 'retry', seqs: [1000] }])
+  await f.engine.sync(f.ctx, f.roomId)
+  expect(f.engine.store.setting(key)).toHaveLength(1)
+  expect((await f.engine.send(f.ctx, { roomId: f.roomId, text: 'reply', opKey: 'new' })).state).toBe('accepted')
+})
+
 test('legacy encrypted addressing is distinct from relay editable display metadata', async () => {
   const f = await topology(); await f.engine.join(f.ctx, { code: f.code }); await f.post('seed', 'addressing-seed')
   const first = (await f.engine.read(f.ctx, f.roomId)).items[0], base = first.transport as GroupStoredMsg
@@ -152,6 +166,41 @@ test('a protocol 2 encrypted application can carry a bounded board snapshot larg
   expect(received.ct.length).toBeGreaterThan(20000)
   const restarted = f.restart()
   expect(restarted.store.message(receipt.messageRef)?.application).toEqual(application)
+})
+
+test('unreadable history is retried separately and does not stall current replies', async () => {
+  const f = await topology(2)
+  await f.engine.join(f.ctx, { code: f.code })
+  const receive = f.cli.receive!
+  const delayedEpoch = f.engine.identity('account').groups[f.roomId].meta!.keyEpoch! + 1
+  let delayed = 0
+  f.cli.receive = env => {
+    if (env.op === 'group-keyslot' && (env.payload as { keyEpoch: number }).keyEpoch === delayedEpoch) { delayed++; return }
+    receive(env)
+  }
+  const rotate = async (id: string) => {
+    const binding = f.engine.identity('account').groups[f.roomId], pair = generateKeyPair()
+    const slot = Buffer.concat([pair.publicKey, seal(sharedSecret(pair.privateKey, f.options.publicKey), id === 'initial' ? f.groupKey : new Uint8Array(32).fill(8))])
+    const payload = { membershipEpoch: binding.meta!.membershipEpoch, keyEpoch: binding.meta!.keyEpoch! + 1, slots: [{ memberId: binding.memberId, slot: b64(slot) }] }
+    expect((await f.request({ op: 'group-key-rotate', groupId: f.roomId, reqId: id, payload })).ok).toBe(true)
+    return payload
+  }
+  const { membershipEpoch, keyEpoch } = await rotate('initial')
+  f.engine.setKey(f.roomId, new Uint8Array(32).fill(9), keyEpoch)
+  const payload = { protocol: 2, membershipEpoch, keyEpoch, ct: b64(seal(f.groupKey, new TextEncoder().encode(JSON.stringify({ kind:'text', text:'old reply', sentAt:1 })))), opKey: 'stale-history' }
+  expect((await f.request({ op: 'group-post', groupId: f.roomId, reqId: 'old', payload })).ok).toBe(true)
+  const send = () => f.engine.send(f.ctx, { roomId: f.roomId, text: 'reply', opKey: 'reply' })
+  await expect(send()).rejects.toThrow('invalid_ciphertext')
+  await rotate('current')
+  expect((await send()).state).toBe('accepted')
+  expect(f.engine.store.room(f.roomId)?.incomplete).toBe(true)
+  expect(f.engine.store.room(f.roomId)?.gaps).toEqual([{from:1,to:1}])
+  expect((await f.engine.read(f.ctx, f.roomId)).items.map(m=>m.text)).toEqual(['reply'])
+  expect(delayed).toBeGreaterThan(0)
+  f.cli.receive = receive
+  await f.engine.sync(f.ctx, f.roomId)
+  expect(f.engine.store.room(f.roomId)?.gaps).toEqual([])
+  expect((await f.engine.read(f.ctx, f.roomId)).items.map(m=>m.text)).toEqual(['old reply','reply'])
 })
 
 test('revoking an application record removes its opaque body from history and durable events', async () => {

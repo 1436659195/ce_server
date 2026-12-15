@@ -1,0 +1,89 @@
+import { z } from 'zod/v4'
+import { digest, type Projection, type OntologyEdge, type OntologyNode } from './ontology-projection'
+
+const ref=z.string().trim().min(1).max(160)
+const summary=z.string().trim().min(1).max(500)
+const version=z.number().int().positive()
+const cursor=z.string().min(1).max(180).optional()
+const pagination={scopeRef:ref.optional(),cursor,limit:z.number().int().min(1).max(20).optional()}
+const evidence=z.strictObject({ref,version:ref,role:z.enum(['support','counter'])})
+const change={requestId:ref,recordId:ref,expectedVersion:version}
+export const schemas={
+  search:z.strictObject({query:ref,type:ref.optional(),...pagination}),
+  query:z.strictObject({ref,relations:z.array(ref).min(1).max(20).optional(),depth:z.number().int().min(1).max(2).optional(),...pagination}),
+  explain:z.strictObject({recordId:ref,version:version.optional()}),
+  upsert:z.strictObject({requestId:ref,recordId:ref.optional(),expectedVersion:z.number().int().nonnegative(),
+    kind:z.enum(['Claim','Event','Link']),subject:ref,object:ref,predicate:z.enum(['demonstrated','participated_in','relevant_to']),
+    scopeRef:ref,summary,evidence:z.array(evidence).min(1).max(20)}),
+  remove:z.strictObject({...change,reason:z.enum(['owner_forget','correction','stale'])}),
+  correct:z.strictObject({...change,summary}),
+  purge:z.strictObject(change),
+  graph:z.strictObject({ref:ref.optional(),scopeRef:ref.optional(),query:ref.optional(),type:ref.optional(),cursor,
+    state:z.enum(['active','stale','disputed','revoked']).optional(),limit:z.number().int().min(1).max(300).optional()}),
+}
+export type Evidence=z.infer<typeof evidence>
+export type Upsert=z.infer<typeof schemas.upsert>
+export type Mutation=Upsert|z.infer<typeof schemas.remove>|z.infer<typeof schemas.correct>|z.infer<typeof schemas.purge>
+export type Snapshot=Projection & {evidence:Map<string,Evidence[]>}
+const normalized=(s:string)=>s.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g,'')
+const match=(node:OntologyNode,q:string)=> node.ref===q || normalized(node.label+' '+(node.detail || '')).includes(normalized(q))
+const page=<T>(p:Snapshot, name:string, args:{cursor?:string;limit?:number},items:T[],key:(row:T)=>unknown)=>{
+  const {cursor,limit=name==='graph'?100:10}=args
+  const stamp=digest([p.rootRef,name,{...args,cursor:undefined},items.map(key)])
+  const at=cursor?Number(cursor.split('.')[0]):0
+  if(cursor && (!Number.isSafeInteger(at)|| at<1 || at>=items.length || cursor!==at+'.'+digest([at,stamp]))) throw Error('cursor_invalid')
+  const end=at+limit
+  return {items:items.slice(at,end),total:items.length,partial:p.partial,...(end<items.length?{nextCursor:end+'.'+digest([end,stamp])}:{})}
+}
+function edgeKey(e:OntologyEdge) { return [e.recordId,e.version,e.status] }
+
+export function search(p:Snapshot,args:z.infer<typeof schemas.search>) {
+  const {query,type,scopeRef}=args
+  const items=[...p.nodes.values()].filter(n=>(!type||n.type===type) && match(n,query) &&
+    (!scopeRef || p.nodes.has(scopeRef) && (p.scopes.get(n.ref)?.has(scopeRef)||n.ref===scopeRef||p.terms.has(n.ref)||n.ref===p.rootRef)))
+    .map(n=>({...n,reason:n.ref===query?'ref':normalized(n.label)===normalized(query)?'exact':'text'}))
+    .sort((a,b)=>Number(b.reason==='ref')-Number(a.reason==='ref')||Number(b.reason==='exact')-Number(a.reason==='exact'))
+  return page(p,'search',args,items,n=>n)
+}
+export function query(p:Snapshot,args:z.infer<typeof schemas.query>) {
+  if(!p.nodes.has(args.ref)) throw Error('not_found')
+  const items=new Map<string,OntologyEdge>()
+  let frontier=new Set([args.ref])
+  for(let i=0;i<(args.depth??1);i++){
+    const next=new Set<string>()
+    for(const e of p.edges.values()) {
+      if((!frontier.has(e.subject)&&!frontier.has(e.object)) || args.relations&&!args.relations.includes(e.predicate) || args.scopeRef && e.scopeRef!==args.scopeRef) continue
+      items.set(e.recordId,e)
+      next.add(e.subject)
+      next.add(e.object)
+    }
+    frontier=next
+  }
+  const result=page(p,'query',args,[...items.values()],edgeKey)
+  return {...result,items:result.items.map(e=>({...e,subjectNode:p.nodes.get(e.subject)!,objectNode:p.nodes.get(e.object)!}))}
+}
+function priority(edge: OntologyEdge) {
+  if (edge.kind !== 'System') return 0
+  if (['sent', 'attached', 'in_conversation', 'based_on', 'has_membership'].includes(edge.predicate)) return 3
+  return ['owned_by', 'participates_in', 'member_of', 'works_on', 'hosted_on'].includes(edge.predicate) ? 1 : 2
+}
+export function graph(p:Snapshot,args:z.infer<typeof schemas.graph>) {
+  const hits=new Set([...p.nodes.values()].filter(n=>(!args.type || args.type===n.type)&&(!args.query || match(n,args.query))).map(n=>n.ref))
+  const selected=[...p.edges.values()].filter(e=>(!args.state||e.status===args.state) && (!args.scopeRef||args.scopeRef===e.scopeRef) &&
+      (!args.ref||args.ref===e.subject||args.ref===e.object) && (hits.has(e.subject)||hits.has(e.object)||!args.type&&args.query&&normalized(e.summary).includes(normalized(args.query))))
+  selected.sort((a,b) => priority(a)-priority(b) || b.asOf-a.asOf)
+  const result=page(p,'graph',args,selected,edgeKey)
+  const nodeIds=(edges:OntologyEdge[])=>new Set([p.rootRef,...edges.flatMap(e=>[e.subject,e.object])])
+  const nodes=[...nodeIds(result.items)].map(ref=>p.nodes.get(ref)!)
+  return {rootRef:p.rootRef,nodes,edges:result.items,totalEdges:result.total,totalNodes:nodeIds(selected).size,partial:result.partial,nextCursor:result.nextCursor}
+}
+export function explain(p:Snapshot,args:z.infer<typeof schemas.explain>) {
+  const record=p.edges.get(args.recordId)
+  if(!record) throw Error('not_found')
+  if(args.version && args.version!==record.version) throw Error('conflict')
+  const subject=p.nodes.get(record.subject)!
+  const object=p.nodes.get(record.object)!
+  const evidence=(p.evidence.get(record.recordId) ?? [{ref:object.ref,role:'support'}]).map(row=>({...p.nodes.get(row.ref)!,role:row.role}))
+  const uncertainty=record.status==='disputed'?'存在反证，需要复核':record.origin==='declared'?'来自公开声明，未经独立核实':record.status==='stale'?'原依据已变化':undefined
+  return {record,subject,object,evidence,uncertainty}
+}

@@ -84,7 +84,7 @@ test('宿主代交失败后模型修正成功仍保留恢复诊断，不改变�
 
 test('结构错误保留字段路径，不记录未知字段内的敏感值', async () => {
   const f = fixture(); const message = f.send('解释一下'); await until(() => f.turns.length === 1)
-  await expect(f.turns[0].call('router_decide', { decision: { action: 'reply' }, feasibility: 'can', replies: '不能记录的原始回答', 'private-token-should-not-log': 'secret-value-should-not-log' })).rejects.toThrow(/决策参数格式错误/)
+  await expect(f.turns[0].call('router_decide', { decision: { action: 'reply' }, feasibility: 'can', replies: ['不能记录的原始回答', 1], 'private-token-should-not-log': 'secret-value-should-not-log' })).rejects.toThrow(/决策参数格式错误/)
   f.turns[0].finish(); await until(() => f.turns.length === 2); f.turns[1].finish()
   await until(() => f.store.inbox(message.id)?.state === 'failed')
   const [trace] = diagnostics(f.dir)

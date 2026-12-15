@@ -66,8 +66,16 @@ function fixture(idleMs?: number) {
   return { service, store, bot, clients, send, manual: () => { auto = false }, delayClose: (promise: Promise<void>) => { closeGate = promise } }
 }
 
-test('默认常驻保活不设空闲定时器，同 Bot 连续消息复用进程和会话，决策绑定当前输入', async () => {
+test('默认空闲回收启用，短时空闲保留 Router 会话', async () => {
   const f = fixture()
+  const input = f.send()
+  await until(() => f.store.inbox(input.id)?.state === 'routed')
+  await until(() => !![...(f.service as any).routerClients.values()][0]?.idleTimer)
+  expect(f.clients[0].closed).toBe(0)
+})
+
+test('显式常驻不设空闲定时器，同 Bot 连续消息复用进程和会话，决策绑定当前输入', async () => {
+  const f = fixture(0)
   const first = f.send(); await until(() => f.store.inbox(first.id)?.state === 'routed')
   await Bun.sleep(20)
   expect(f.clients[0].closed).toBe(0)

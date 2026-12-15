@@ -159,6 +159,39 @@ test('小经验库提供完整候选，主动搜索可用长期规矩展开查�
   expect(f.store.experienceLibrary.usage('b', receipt.id)).toHaveLength(0)
 })
 
+test('群内复用经验先过滤再分页，同名私有经验独立，撤回来源后不再公开', async () => {
+  const f = fixture(), c = f.store.conversations, library = f.store.experienceLibrary
+  f.store.saveSettings({ ...f.store.settings('b'), communicationMode: 'scoped' })
+  const privateLesson = f.seed()
+  f.service.configureGroupChat({ verifyGroupObservation: () => true, publishActivity: async () => {} })
+  for (const id of ['a', 'b']) f.service.registerConversation('b', { id, botId: 'b', ownerPhoneId: 'owner', kind: 'group', name: id, epoch: 1, revision: 1, active: true, fromSeq: 0, roles: [] })
+  function learn(groupId: string, seq: number, title: string) {
+    const source = f.store.receive({ botId: 'b', groupId, seq, text: title, senderId: 'owner', memberId: 'om', conversationEpoch: 1, createdAt: Date.now() })
+    f.store.markInput(source.id, 'routed', { action: 'reply' })
+    const audience = c.audience('b', 'owner', groupId)
+    c.source({ id: source.id, botId: 'b', version: 1, valid: true, audiences: ['owner', audience], dependencies: [], conversationId: groupId, epoch: 1 })
+    const saved = library.save('b', { requestId: source.id, ...draft(), content: { ...content, title } }, { inboxId: source.id }, id => c.canUse('b', id, audience))
+    c.derive('b', saved.id, [{ id: source.id, version: 1 }])
+    return { ...saved, source }
+  }
+  for (let n = 1; n <= 21; n++) learn('b', n, '其他群' + n)
+  const own = learn('a', 1, content.title)
+  expect(own.id).not.toBe(privateLesson.id)
+  f.service.receive('b', { groupId: 'a', seq: 2, text: '回顾经验', senderId: 'owner', memberId: 'om', author: 'human', sourceMessageRef: 'a:2', createdAt: Date.now() })
+  await until(() => f.routers.length === 1)
+  const router = f.routers[0]
+  expect(router.context.experienceSummaries.map((item: any) => item.id)).toEqual([own.id])
+  const result = await router.call('experience_search', { limit: 1 })
+  expect(result).toMatchObject({ total: 1, mode: 'catalog' })
+  expect(result.nextOffset).toBeUndefined()
+  await expect(router.call('experience_read', { experienceId: privateLesson.id })).rejects.toThrow(/会话/)
+  expect((await router.call('experience_read', { experienceId: own.id })).title).toBe(content.title)
+  c.source({ ...c.policy('b', own.source.id)!, valid: false })
+  expect(library.search('b', {}, id => c.canUse('b', id, 'a@1')).items).toEqual([])
+  await expect(router.call('experience_read', { experienceId: own.id })).rejects.toThrow(/会话|来源/)
+  router.finish()
+})
+
 test('留存经验独立于出处群的成员版本和活跃状态，读取后仍可提交决策', async () => {
   const f = fixture(), c = f.store.conversations
   c.save({ id: 'g', botId: 'b', ownerPhoneId: 'owner', kind: 'group', name: '产品与开发群', epoch: 1, revision: 1, active: true, fromSeq: 0, roles: [] })
@@ -360,11 +393,15 @@ test('返工不发布旧草稿，新增经验版本跟随同一任务的修正�
 
 test('Router 明确更新和停用经验都保留版本，未披露的新版本不能盲改', async () => {
   const f = fixture(); const saved = f.seed()
+  const c = f.store.conversations
+  c.source({ id: saved.id, botId: 'b', version: 1, valid: true, audiences: ['owner', 'team@1'], dependencies: [] })
+  expect(c.canUse('b', saved.id, 'team@1')).toBe(true)
   f.send('补充部署经验并先停用'); await until(() => f.routers.length === 1)
   const turn = f.routers[0]
   await expect(turn.call('experience_state', { requestId: 'blind', id: saved.id, expectedVersion: 5, state: 'retired', reason: '停用' })).rejects.toThrow(/读取|版本/)
   const update = await turn.call('experience_save', { requestId: 'update', id: saved.id, expectedVersion: 1, ...draft(), content: { ...content, steps: ['更新后的步骤'] }, changeSummary: '补充新做法' })
   expect(update.version).toBe(2)
+  expect(c.canUse('b', saved.id, 'team@1')).toBe(false)
   const state = await turn.call('experience_state', { requestId: 'retire', id: saved.id, expectedVersion: 2, state: 'retired', reason: '先停用核对' })
   expect(state.version).toBe(3)
   const history = await turn.call('experience_read', { experienceId: saved.id, section: 'history' })

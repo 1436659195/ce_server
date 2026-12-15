@@ -70,6 +70,7 @@ export class SharingStore {
     // Keep approved historical shares intact across normal group expansion (epoch >= proposal.targetEpoch);
     // only leaving the room or revoking the source/share invalidates them.
     if (!target?.active || target.ownerPhoneId !== proposal.ownerPhoneId || target.epoch < proposal.targetEpoch) throw new Error('分享目标会话或接收对象已变化')
+    if (proposal.state === 'pending' && (target.epoch !== proposal.targetEpoch || !equalRecipients(target.recipientIds, proposal.recipientIds))) throw new Error('分享对象已变化，请重新核对')
     return { source, target }
   }
   private publish(proposal: SharingProposal): void {
@@ -123,7 +124,7 @@ export class SharingStore {
       return next
     }).immediate()
   }
-  read(botId: string, fragmentId: string, audience: SharingAudience): SharedFragment {
+  private approved(botId: string, fragmentId: string) {
     const row = this.db.query("SELECT body FROM sharing_proposals WHERE bot_id=? AND json_extract(body,'$.fragmentId')=?").get(botId, fragmentId) as { body: string } | null
     const proposal = row ? JSON.parse(row.body) as SharingProposal : undefined
     if (!proposal || proposal.state !== 'approved') throw new Error('分享片段不存在或尚未批准')
@@ -134,7 +135,14 @@ export class SharingStore {
       }).immediate()
       throw error
     }
-    if (audience.conversationId !== proposal.targetId || audience.epoch < proposal.targetEpoch) throw new Error('此片段未批准向当前接收对象披露')
+    return proposal
+  }
+  delivered(botId: string, fragmentId: string, conversationId: string) {
+    return this.approved(botId, fragmentId).targetId === conversationId
+  }
+  read(botId: string, fragmentId: string, audience: SharingAudience): SharedFragment {
+    const proposal = this.approved(botId, fragmentId)
+    if (audience.conversationId !== proposal.targetId || audience.epoch < proposal.targetEpoch || !equalRecipients(audience.recipientIds, proposal.recipientIds)) throw new Error('此片段未批准向当前接收对象披露')
     return { id: proposal.fragmentId, version: proposal.revision, text: proposal.text, attachments: structuredClone(proposal.attachments), targetId: proposal.targetId, targetEpoch: proposal.targetEpoch }
   }
   purge(botId: string): void { this.db.query('DELETE FROM sharing_proposals WHERE bot_id=?').run(botId) }

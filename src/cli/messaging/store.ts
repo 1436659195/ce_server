@@ -34,6 +34,7 @@ export class MessengerStore {
       CREATE TABLE IF NOT EXISTS messages(ref TEXT PRIMARY KEY, room_id TEXT NOT NULL, seq INTEGER, ts INTEGER NOT NULL, author_id TEXT NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS messages_room ON messages(room_id,seq,ts);
       CREATE TABLE IF NOT EXISTS account_visibility(account_id TEXT NOT NULL, ref TEXT NOT NULL REFERENCES messages(ref), PRIMARY KEY(account_id,ref));
+      CREATE INDEX IF NOT EXISTS visibility_recent ON account_visibility(account_id);
       CREATE TABLE IF NOT EXISTS legacy_aliases(source_system TEXT NOT NULL, account_id TEXT NOT NULL, room_id TEXT NOT NULL, legacy_id TEXT NOT NULL, ref TEXT NOT NULL REFERENCES messages(ref), PRIMARY KEY(source_system,account_id,room_id,legacy_id));
       CREATE TABLE IF NOT EXISTS read_state(account_id TEXT NOT NULL, ref TEXT NOT NULL REFERENCES messages(ref), reason TEXT NOT NULL, read_at INTEGER NOT NULL, PRIMARY KEY(account_id,ref));
       CREATE TABLE IF NOT EXISTS coverage(id TEXT PRIMARY KEY, account_id TEXT NOT NULL, room_id TEXT NOT NULL, expires_at INTEGER NOT NULL, body TEXT NOT NULL);
@@ -167,6 +168,16 @@ export class MessengerStore {
     this.assertAccount(accountId)
     if (!this.db.query('SELECT 1 FROM account_visibility WHERE account_id=? AND ref=?').get(accountId,ref)) return
     const message = this.message(ref); return message && this.permitted(accountId,message) ? message : undefined
+  }
+  recentVisibleMessages(accountId: string, roomId?: string) {
+    this.assertAccount(accountId)
+    const rows=roomId
+      ? this.db.query<{body:string},[string,string]>(`SELECT m.body FROM messages m JOIN account_visibility v ON m.ref=v.ref
+          WHERE m.room_id=? AND v.account_id=? ORDER BY m.seq DESC,m.ts DESC LIMIT 51`).all(roomId,accountId)
+      : this.db.query<{body:string},[string]>(`SELECT m.body FROM account_visibility v JOIN messages m ON m.ref=v.ref
+          WHERE v.account_id=? ORDER BY v.rowid DESC LIMIT 51`).all(accountId)
+    return {partial:rows.length>50,items:rows.slice(0,50).map(row=>this.codec.decode<MessagingMessage>(row.body))
+      .filter(message=>!message.revokedAt && this.permitted(accountId,message))}
   }
   revokeMessage(ref: string, revokedAt = this.now()): MessengerEvent[] {
     return this.transaction(() => {

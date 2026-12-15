@@ -14,7 +14,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 
 async function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'ce-onboard-')); mkdirSync(join(dir, 'project'))
-  const sent: GroupEnvelope[] = []; const probes: string[] = []; let fail = false
+  const settings: unknown[] = []; const sent: GroupEnvelope[] = []; const probes: string[] = []; let fail = false
   let release: (() => void) | undefined
   let hold = false
   let busy = false; let invalidations = 0
@@ -36,8 +36,8 @@ async function fixture() {
   let closed = false
   const close = async () => { if (closed) return; closed = true; await chat.close(); store.close(); rmSync(dir, { recursive: true, force: true }) }
   cleanup.push(close)
-  await chat.attachBotRuntime({ store, configureGroupCollaboration: () => {}, detachGroupCollaboration: () => {}, registerConversation: (_id: string, conversation: RuntimeConversation) => store.conversations.save(conversation), initializeBot: async (_id: string, _actor: string, profile: string) => {
-    probes.push(profile)
+  await chat.attachBotRuntime({ store, configureGroupChat: () => {}, detachGroupChat: () => {}, configureGroupCollaboration: () => {}, detachGroupCollaboration: () => {}, registerConversation: (_id: string, conversation: RuntimeConversation) => store.conversations.save(conversation), initializeBot: async (_id: string, _actor: string, profile: string, initial?: unknown) => {
+    settings.push(initial); probes.push(profile)
     if (hold) await new Promise<void>(resolve => { release = resolve })
     if (fail) throw new Error('模型账号不可用')
     return { settings: { mode: 'router-worker' } }
@@ -49,7 +49,7 @@ async function fixture() {
     permissions: botPermissionPreset('readonly'), onboarding: { version: 1, creationId: 'create_12345678', directory: '/project',
       identity: { gender: '女', age: 28, avatar: { kind: 'custom', text: '林', color: '#b56146' } },
       guidance: { role: '营销助理', responsibilities: '优化意图识别', scope: '营销项目', exclusions: '不负责上架' } } }
-  return { chat, dir, input, probes, sent, close, state: () => JSON.parse(readFileSync(statePath, 'utf8')),
+  return { chat, dir, input, probes, settings, sent, close, state: () => JSON.parse(readFileSync(statePath, 'utf8')),
     fail: (v: boolean) => { fail = v }, hold: () => { hold = true }, release: () => release?.(), busy: (v: boolean) => { busy = v }, invalidations: () => invalidations,
     holdClose: () => { closeGate = new Promise<void>(resolve => { finishClose = resolve }) }, finishClose: () => finishClose?.() }
 }
@@ -63,6 +63,18 @@ test('目录保存等待旧运行上下文关闭，成功后才能立即接收�
   expect(finished).toBe(false)
   f.finishClose()
   expect(await result).toMatchObject({ ok: true, data: { workDirectory: { path: '/other' } } })
+})
+
+test('重试沿用主人首次提交的引擎和 SOUL，公开岗位不含私有字段', async () => {
+  const f = await fixture()
+  const settings = { routerEngine: 'codex', workerEngine: 'prefer-claude', model: 'router-test', workerModel: 'worker-test', soul: '主人私有设定' } as const
+  f.fail(true)
+  expect((await f.chat.addAgent({ ...f.input, ...settings }, 'owner')).ok).toBe(false)
+  f.fail(false)
+  expect((await f.chat.botOnboardingRetry('小林', 'owner', 'invite')).ok).toBe(true)
+  expect(f.settings).toEqual([settings, settings])
+  expect(f.state().agents['小林'].bot.onboarding.pendingEngines).toBeUndefined()
+  expect(JSON.stringify(f.chat.publicDigitalPersonRole('小林'))).not.toContain(settings.soul)
 })
 
 test('运行时批准的绝对目录在设备范围内校验并持久化，不递归停止确认中的 Router', async () => {

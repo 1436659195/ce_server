@@ -16,6 +16,7 @@ import { EXPERIENCE_USAGE_SCHEMA, type ExperienceReceipt } from './experience-li
 import { WORKER_EXPERIENCE_SCHEMA, EXPERIENCE_LESSON_JSON, NO_LESSON_REASON_JSON, EXPERIENCE_USAGE_JSON, EXPERIENCE_SEARCH_SCHEMA, EXPERIENCE_READ_SCHEMA, EXPERIENCE_ROUTER_SAVE_SCHEMA, EXPERIENCE_STATE_SCHEMA, EXPERIENCE_TOOLS, WORK_READ_EXPERIENCE_TOOL, readExperience } from './experience-tools'
 import { MEMORY_INSTRUCTIONS, MEMORY_REVIEW_INSTRUCTIONS, MEMORY_PROPOSE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_READ_TOOL, memorySummary, memoryVersion, type MemoryAudience } from './memory'
 import type { MemoryReviewCandidate } from './memory-library'
+import { isOntologyRead, ontologyMode, ontologyReview, ontologyTurn, reviewPrompt, reviewTool } from './ontology-tools'
 import { MemoryRetrieval, type MemoryEmbedding } from './memory-retrieval'
 import { caseSummary, groupByCase, selectCases, selectTasks } from './cases'
 import { RemoteShellPool, type RemoteChannel, type RemoteRunResult } from './remote-shell'
@@ -43,10 +44,11 @@ import { type GroupRuntimeHost } from './group-collaboration-runtime'
 import type { GroupCollaborationDelivery, GroupCollaborationPayload, GroupRoomContext, LiveAgentCard } from '../../shared/group-collaboration'
 import type { GroupBlackboardView } from '../../shared/group-blackboard'
 import { authorizeGroupAction, resolveGroupSenderRole, summarizeBotGraphAuthority, type GroupAuthorityContext } from './group-authority'
+import { enginePatch, routerEngine, workerChoices, workerModel, soulInstructions } from './engines'
 import { evaluateGroupWakeSkip, shouldSupersedeActiveTurn, summarizeForGroupBlackboard } from './group-rhythm'
 
 type Authorization = { directory: string; permissions: BotPermissions; revision: number }
-export interface RuntimeClientOptions { cwd: string; accessMode?: WorkerAccessMode; model?: string; effort?: 'low' | 'medium' | 'high'; onToolCall: (call: CodexToolCall) => Promise<unknown> }
+export interface RuntimeClientOptions { platform?: import('./types').RuntimeEngine; cwd: string; accessMode?: WorkerAccessMode; model?: string; effort?: 'low' | 'medium' | 'high'; onToolCall: (call: CodexToolCall) => Promise<unknown> }
 export interface RuntimeClient {
   initialize(): Promise<void>
   startThread(options: { instructions: string; tools: CodexToolSpec[]; ephemeral?: boolean }): Promise<string>
@@ -64,6 +66,7 @@ export interface GroupChatHooks {
 }
 interface Options {
   blobService?: BlobService
+  im?: import('../messaging/engine').MessengerEngine
   communicationHistory?(botId: string, roomId: string, tool: string, args: Record<string, unknown>): Promise<unknown>
   communicationTool?(botId: string, outputRoomId: string, tool: string, args: Record<string, unknown>): Promise<unknown>
   contextAccepted?(botId:string,roomId:string,seqs:number[]):Promise<void>
@@ -332,10 +335,10 @@ export class BotRuntimeService {
       this.store.saveRun(run)
     }
   }
-  private client(role: 'router' | 'worker' | 'memory', bot: RuntimeBot, onToolCall: RuntimeClientOptions['onToolCall']): RuntimeClient {
+  private client(role: 'router' | 'worker' | 'memory', bot: RuntimeBot, onToolCall: RuntimeClientOptions['onToolCall'], settings = this.store.settings(bot.botId), engine = role === 'worker' ? workerChoices(bot, settings)[0] : routerEngine(bot, settings)): RuntimeClient {
     const fullAccess = role === 'worker' && bot.workerAccessMode === 'full-access'
-    const options: RuntimeClientOptions = { cwd: fullAccess ? bot.directory : join(this.opts.rootDir, 'bot-runtime', bot.botId, role), ...(fullAccess ? { accessMode: 'full-access' } : {}), model: this.store.settings(bot.botId).model || undefined, effort: role === 'worker' ? 'high' : 'low', onToolCall }
-    return this.opts.createClient?.(role, options) ?? (bot.platform === 'claude' ? new ClaudeRuntime({ ...options, executable: this.opts.claudeExecutable }) : new CodexAppServer(options))
+    const options: RuntimeClientOptions = { cwd: fullAccess ? bot.directory : join(this.opts.rootDir, 'bot-runtime', bot.botId, role), ...(fullAccess ? { accessMode: 'full-access' } : {}), platform: engine, model: role === 'worker' ? workerModel(bot, settings, engine) : settings.model || undefined, effort: role === 'worker' ? 'high' : 'low', onToolCall }
+    return this.opts.createClient?.(role, options) ?? (engine === 'claude' ? new ClaudeRuntime({ ...options, executable: this.opts.claudeExecutable }) : new CodexAppServer(options))
   }
   private owner(botId: string, actor: string): RuntimeBot {
     const bot = this.opts.getBot(botId)
@@ -915,6 +918,12 @@ export class BotRuntimeService {
       const c = this.conversationScope(bot);
       return this.messageInWindow(c, m);
   }
+  private ontologyMode() { return ontologyMode(this.store) }
+  ontologyControl(botId: string, actor: string, action: string, args: unknown) {
+    const bot = this.owner(botId, actor)
+    if (this.ontologyMode() === 'off' && action !== 'purge') throw Error('disabled')
+    return this.store.ontology.owner({ bot, owner: true, im: this.opts.im }, action, args)
+  }
   view(botId: string, actor: string, conversationId?: string): RuntimeView {
     const bot = this.owner(botId, actor)
     const scope = this.conversationScope(bot, conversationId)
@@ -953,20 +962,23 @@ export class BotRuntimeService {
     const groupGrants = scoped ? this.store.groupGovernance.list(bot.botId).filter(g => g.roomId === scope.id) : this.store.groupGovernance.list(bot.botId)
     const groupNotices = scoped ? this.store.groupGovernance.notices(bot.botId, scope.id).slice(-30) : this.store.groupGovernance.notices(bot.botId).slice(-30)
     const peerApprovals: ReturnType<typeof this.store.groupGovernance.peerApprovals> = []
-    return { protocol: 1, sharings, collaborations, groupGrants, groupNotices, peerApprovals, ...(conversationId ? {conversationId:scope.id,roles:scope.roles} : {}), settings: this.store.settings(bot.botId), proactive: this.store.proactive.view(bot), automations, capabilities: { groupConversations: 1, groupRoles: 1, collaborationApproval:1, proactiveContact: 1, proactiveContactHours: 1, proactiveContactFrequency: 1, automations: 1, memoryManage: 1, experienceToggle: 1, tokenTelemetry: 1, activeInput: true, directoryApproval: !!this.opts.resolveDirectory && !!this.opts.changeDirectory, runtime: bot.platform === 'claude' ? 'Claude Code / CLI 能力检测' : 'Codex app-server / 协议能力检测', ...(bot.workerAccessMode === 'full-access' ? { executionMode: 'full-access' as const, directoryIsolation: 'soft' as const } : {}), limitations: bot.workerAccessMode === 'full-access' ? ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '全权限模式：原生文件工具、Shell 与网络可用', '工作目录软隔离：不得更改目录外文件或破坏系统', '账号与发布权限需按具体任务核实'] : ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '项目命令禁止联网，最长 60 秒', '不具备发布、上架或订票账号工具'] }, cases: scoped ? [] : this.store.queryCases(bot.botId, tasks.map(t => t.caseId)), tasks, inputs: tasks.flatMap(t => this.store.inputs(t.id, 30).filter(i=>!scoped||this.inputInConversation(i,scope.id))), artifacts: this.store.queryArtifacts(bot.botId, { limit: 30 }).filter(a=>tasks.some(t=>t.id===a.taskId)&&(!scoped||this.store.conversations.canUse(bot.botId,a.id,this.store.conversations.audience(bot.botId,actor,scope.id)))).map(({ path: _path, ...a }) => a), operations: this.store.unknownOperations(bot.botId).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)).map(o => ({ id: o.id, taskId: o.taskId, tool: o.tool, state: o.state, summary: `${o.tool}: ${String(o.arguments.path ?? o.arguments.command ?? '').slice(0, 1500)}`, error: o.error, canReconcile: !this.active.has(o.taskId) })), recoveries: tasks.filter(t => runs.some(r => r.taskId === t.id && r.state === 'unknown')).map(t => ({ taskId: t.id, runIds: runs.filter(r => r.taskId === t.id && r.state === 'unknown').map(r => r.id), canReconcile: !this.active.has(t.id) })), failedInputs: this.store.failedInputs(bot.botId).filter(i=>i.groupId===scope.id).map(i => ({ id: i.id, text: i.text.slice(0, 1000), error: i.error, createdAt: i.createdAt })), memory: { active: scoped ? [] : memories.active, suppressed: scoped ? [] : memories.suppressed, review: scoped ? [] : memories.review, failedJobs: scoped ? [] : this.store.failedMemoryJobs(bot.botId), log: scoped ? [] : this.store.memoryLog(bot.botId) }, experiences: scoped ? [] : this.store.recentExperiences(bot.botId), usageSummary: this.store.usageSummary(bot.botId), updatedAt: Date.now() , remoteOps: this.store.remoteOps(bot.botId, 30).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)) }
+    return { protocol: 1, sharings, collaborations, groupGrants, groupNotices, peerApprovals, ...(conversationId ? {conversationId:scope.id,roles:scope.roles} : {}), settings: this.store.settings(bot.botId), proactive: this.store.proactive.view(bot), automations, capabilities: { ...(this.ontologyMode() !== 'off' ? { ontologyProtocol: 1 as const } : {}), engines: 1, soul: 1, groupConversations: 1, groupRoles: 1, collaborationApproval:1, proactiveContact: 1, proactiveContactHours: 1, proactiveContactFrequency: 1, automations: 1, memoryManage: 1, experienceToggle: 1, tokenTelemetry: 1, activeInput: true, directoryApproval: !!this.opts.resolveDirectory && !!this.opts.changeDirectory, runtime: routerEngine(bot, this.store.settings(bot.botId)) === 'claude' ? 'Claude Code / CLI 能力检测' : 'Codex app-server / 协议能力检测', ...(bot.workerAccessMode === 'full-access' ? { executionMode: 'full-access' as const, directoryIsolation: 'soft' as const } : {}), limitations: bot.workerAccessMode === 'full-access' ? ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '全权限模式：原生文件工具、Shell 与网络可用', '工作目录软隔离：不得更改目录外文件或破坏系统', '账号与发布权限需按具体任务核实'] : ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '项目命令禁止联网，最长 60 秒', '不具备发布、上架或订票账号工具'] }, cases: scoped ? [] : this.store.queryCases(bot.botId, tasks.map(t => t.caseId)), tasks, inputs: tasks.flatMap(t => this.store.inputs(t.id, 30).filter(i=>!scoped||this.inputInConversation(i,scope.id))), artifacts: this.store.queryArtifacts(bot.botId, { limit: 30 }).filter(a=>tasks.some(t=>t.id===a.taskId)&&(!scoped||this.store.conversations.canUse(bot.botId,a.id,this.store.conversations.audience(bot.botId,actor,scope.id)))).map(({ path: _path, ...a }) => a), operations: this.store.unknownOperations(bot.botId).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)).map(o => ({ id: o.id, taskId: o.taskId, tool: o.tool, state: o.state, summary: `${o.tool}: ${String(o.arguments.path ?? o.arguments.command ?? '').slice(0, 1500)}`, error: o.error, canReconcile: !this.active.has(o.taskId) })), recoveries: tasks.filter(t => runs.some(r => r.taskId === t.id && r.state === 'unknown')).map(t => ({ taskId: t.id, runIds: runs.filter(r => r.taskId === t.id && r.state === 'unknown').map(r => r.id), canReconcile: !this.active.has(t.id) })), failedInputs: this.store.failedInputs(bot.botId).filter(i=>i.groupId===scope.id).map(i => ({ id: i.id, text: i.text.slice(0, 1000), error: i.error, createdAt: i.createdAt })), memory: { active: scoped ? [] : memories.active, suppressed: scoped ? [] : memories.suppressed, review: scoped ? [] : memories.review, failedJobs: scoped ? [] : this.store.failedMemoryJobs(bot.botId), log: scoped ? [] : this.store.memoryLog(bot.botId) }, experiences: scoped ? [] : this.store.recentExperiences(bot.botId), usageSummary: this.store.usageSummary(bot.botId), updatedAt: Date.now() , remoteOps: this.store.remoteOps(bot.botId, 30).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)) }
   }
   async dropComputer(botId: string, computerId: string): Promise<void> {
     await Promise.all([botId, ...this.store.runs(botId).map(r => r.id)].map(id => this.closeRemoteRun(id, computerId).catch(() => undefined)))
   }
-  async initializeBot(botId: string, actor: string, profile: string): Promise<RuntimeView> {
+  async initializeBot(botId: string, actor: string, profile: string, options: import('./engines').InitialEngines = {}): Promise<RuntimeView> {
     const bot = this.owner(botId, actor)
     if (typeof profile !== 'string' || !profile.trim() || profile.length > 3000) throw new Error('新人指导需为 1 至 3000 字符')
     if (this.configuring.has(bot.botId)) throw new Error('配置正在更新，请等待完成后刷新重试')
     const previous = this.store.settings(bot.botId)
     if (previous.mode === 'router-worker') return this.view(bot.botId, actor)
+    const settings = { ...previous, ...enginePatch(bot, previous, options) }
     this.configuring.add(bot.botId)
     try {
       for (const role of ['router', 'worker'] as const) {
+        const candidates = role === 'worker' ? workerChoices(bot, settings) : [routerEngine(bot, settings)]
+        for (const engine of candidates) {
         if (this.stopped) throw new Error('运行服务已关闭，请重新初始化')
         const nonce = randomUUID()
         let toolChecked = false
@@ -974,24 +986,28 @@ export class BotRuntimeService {
           if (call.tool !== 'ce_runtime_check' || call.arguments.nonce !== nonce) throw new Error('初始化只允许本轮无副作用的连接验证工具')
           toolChecked = true
           return { ready: true, nonce }
-        })
+        }, settings, engine)
         this.initializationClients.set(bot.botId, client)
         let timeout: ReturnType<typeof setTimeout> | undefined
         try {
           const ready = (async () => {
             await client.initialize()
-            const thread = await this.startOwnedThread(bot, client, { instructions: '这是数字人运行环境连接检查。必须调用一次 ce_runtime_check，参数 nonce 使用输入中的原值，收到 ready=true 后回复 READY。不执行项目工作、文件、Shell 或其他工具。', tools: [tool('ce_runtime_check', '无副作用的宿主连接检查，原样提交本轮 nonce。', { nonce: { type: 'string', const: nonce } }, ['nonce'])], ephemeral: true })
+            const thread = await this.startOwnedThread(bot, client, { instructions: '这是数字人运行环境连接检查。必须调用一次 ce_runtime_check，参数 nonce 使用输入中的原值，收到 ready=true 后回复 READY。不执行项目工作、文件、Shell 或其他工具。', tools: [tool('ce_runtime_check', '无副作用的宿主连接检查，原样提交本轮 nonce。', { nonce: { type: 'string', const: nonce } }, ['nonce'])], ephemeral: true }, engine)
             const turn = await client.startTurn(thread, JSON.stringify({ nonce, instruction: '调用 ce_runtime_check 验证工具通道，再回复 READY。' }))
             const result = await turn.done
             if (result.status !== 'completed') throw new Error(result.error?.message ?? '模型未完成连接检查')
             if (!toolChecked) throw new Error('模型已回应，但未完成宿主工具往返检查，数字人尚未启用')
           })()
           await Promise.race([ready, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('模型连接检查超时，请核对登录与网络后重试')), 35_000) })])
-        } catch (error) { throw new Error(`${role === 'router' ? 'Router' : 'Worker'} 初始化失败：${this.error(error)}`) }
+          break
+        } catch (error) {
+          if (engine === candidates.at(-1) || toolChecked) throw new Error(`${role === 'router' ? 'Router' : 'Worker'} 初始化失败：${this.error(error)}`)
+        }
         finally { clearTimeout(timeout); await client.close(); if (this.initializationClients.get(bot.botId) === client) this.initializationClients.delete(bot.botId) }
+        }
       }
       if (this.stopped || this.store.settings(bot.botId).revision !== previous.revision || this.owner(bot.botId, actor).policyRevision !== bot.policyRevision) throw new Error('配置或权限已变化，请刷新后重新初始化')
-      this.store.saveSettings({ ...previous, mode: 'router-worker', profile, revision: previous.revision + 1, error: undefined })
+      this.store.saveSettings({ ...settings, mode: 'router-worker', profile, revision: previous.revision + 1, error: undefined })
       this.tick(); return this.view(bot.botId, actor)
     } finally { this.configuring.delete(bot.botId) }
   }
@@ -1009,16 +1025,30 @@ export class BotRuntimeService {
     try {
     const previous = this.store.settings(bot.botId)
     if (previous.revision !== expectedRevision) throw new Error('配置版本已变化，请刷新后重试')
+    patch = enginePatch(bot, previous, patch)
     if (patch.mode !== undefined && !['disabled', 'router-worker'].includes(patch.mode)) throw new Error('运行模式无效')
     if (patch.communicationMode !== undefined && !['open', 'scoped'].includes(patch.communicationMode)) throw new Error('通信模式无效')
     if (patch.profile !== undefined && (typeof patch.profile !== 'string' || patch.profile.length > 3000)) throw new Error('自我认知最多 3000 字符')
-    if (patch.model !== undefined && (typeof patch.model !== 'string' || !/^[A-Za-z0-9_.:/-]{0,100}$/.test(patch.model))) throw new Error('模型名称无效')
     if (patch.avatarId !== undefined && (typeof patch.avatarId !== 'string' || !/^[A-Za-z0-9_-]{1,40}$/.test(patch.avatarId))) throw new Error('头像编号无效')
     if (patch.scope !== undefined && (typeof patch.scope !== 'string' || patch.scope.length > 1000)) throw new Error('职责范围最多 1000 字符')
     if (patch.exclusions !== undefined && (typeof patch.exclusions !== 'string' || patch.exclusions.length > 1000)) throw new Error('红线限制最多 1000 字符')
-    if (patch.mode === 'router-worker' && previous.mode !== 'router-worker') {
-      const probe = this.client('router', bot, async () => { throw new Error('配置探测不执行工具') })
+    const next = { ...previous, ...patch }
+    const platformChanged = routerEngine(bot, previous) !== routerEngine(bot, next)
+    const routerChanged = platformChanged || previous.model !== next.model
+    const workerChanged = previous.workerEngine !== next.workerEngine || previous.workerModel !== next.workerModel
+    if (next.mode === 'router-worker' && (previous.mode !== 'router-worker' || platformChanged)) {
+      const probe = this.client('router', bot, async () => { throw new Error('配置探测不执行工具') }, next)
       try { await probe.initialize() } finally { await probe.close() }
+    }
+    if (next.mode === 'router-worker' && (previous.workerEngine !== next.workerEngine || previous.mode !== 'router-worker' && !!next.workerEngine)) {
+      let failure: unknown
+      for (const engine of workerChoices(bot, next)) {
+        const probe = this.client('worker', bot, async () => { throw new Error('配置探测不执行工具') }, next, engine)
+        try { await probe.initialize(); failure = undefined; break }
+        catch (error) { failure = error }
+        finally { await probe.close() }
+      }
+      if (failure) throw failure
     }
     if (patch.mode === 'disabled') {
       this.quiescing.set(bot.botId, (this.quiescing.get(bot.botId) ?? 0) + 1)
@@ -1032,7 +1062,7 @@ export class BotRuntimeService {
     if (proactive) this.store.proactive.configure(bot, proactive, this.opts.automationNow?.())
     this.store.saveSettings({ ...current, ...settingsPatch, botId: bot.botId, revision: current.revision + 1, error: undefined })
     this.clearRouteFailures(bot.botId)
-    if (current.model !== patch.model && patch.model !== undefined || current.profile !== patch.profile && patch.profile !== undefined || patch.communicationMode !== undefined && current.communicationMode !== patch.communicationMode) await this.closeRouter(bot.botId)
+    if (routerChanged || workerChanged || current.soul !== next.soul || current.profile !== patch.profile && patch.profile !== undefined || patch.communicationMode !== undefined && current.communicationMode !== patch.communicationMode) await this.closeRouter(bot.botId)
     this.tick(); return this.view(bot.botId, actor)
     } finally { this.configuring.delete(bot.botId); if (holdsQuiescing) this.releaseQuiescing(bot.botId) }
   }
@@ -1208,6 +1238,11 @@ export class BotRuntimeService {
     let message: RuntimeInbox
     try {
       message = this.store.transaction(() => {
+        const target = input.groupAddressing
+        if (conversation.kind === 'group' && input.mentioned === false && target && !target.all &&
+            target.botIds.length > 0 && !target.botIds.includes(bot.botId) && target.quote?.authorBotId !== bot.botId) {
+          return recordInbox([])
+        }
         const attachments = this.files.claim({ ...bot, groupId: input.groupId }, conversation.kind === 'group' ? bot.ownerPhoneId : input.senderId, input.attachments, { allowGroupPeerReuse: input.groupId !== bot.groupId })
         return recordInbox(attachments)
       })
@@ -1393,8 +1428,7 @@ export class BotRuntimeService {
       const bot = this.opts.getBot(botId)
       try {
         const target = this.conversationScope(bot, reply.groupId)
-        this.store.sharing.read(botId, reply.sharingFragmentId!, { conversationId: target.id, epoch: target.epoch, recipientIds: target.recipientIds ?? [] })
-        continue
+        if (this.store.sharing.delivered(botId, reply.sharingFragmentId!, target.id)) continue
       } catch { }
       for (const message of this.store.conversations.messagesForReply(botId, reply.id)) {
         try { await this.opts.revokeGroupMessage(botId, reply.groupId, message.seq); this.revokeMessage(botId, reply.groupId, message.seq, Date.now()) } catch { }
@@ -1457,8 +1491,8 @@ export class BotRuntimeService {
     }
   }
   private routerFingerprint(bot: RuntimeBot): string {
-    const { model, profile, communicationMode } = this.store.settings(bot.botId)
-    return createHash('sha256').update(JSON.stringify({ bot, model, profile, communicationMode })).digest('hex')
+    const { routerEngine, workerEngine, workerModel, model, profile, soul, communicationMode } = this.store.settings(bot.botId)
+    return createHash('sha256').update(JSON.stringify({ bot, routerEngine, workerEngine, workerModel, model, profile, soul, communicationMode })).digest('hex')
   }
   private routerSessionKey(botId: string, groupId: string): string { return `${botId}\0${groupId}` }
   private botRouterSessions(botId: string): RouterSession[] {
@@ -1624,7 +1658,7 @@ export class BotRuntimeService {
           const baseBot = this.opts.getBot(botId)
           const groupId = message?.groupId ?? workerMessage?.groupId ?? automationEvent?.job.groupId ?? baseBot.groupId
           this.conversationScope(baseBot, groupId)
-          const bot:RuntimeBot = {...baseBot,groupId}
+          const bot:RuntimeBot = {...baseBot,groupId,platform:routerEngine(baseBot,this.store.settings(botId))}
           contactBot = bot
           const settings = this.store.settings(botId)
           const allTasks = this.store.tasks(botId).filter(t => this.taskVisible(t, bot.groupId)).map(t=>this.taskView(t,bot.groupId))
@@ -1661,16 +1695,19 @@ export class BotRuntimeService {
           const conversationItems = groupId === baseBot.groupId ? this.store.conversations.list(botId, baseBot.ownerPhoneId).items : []
           const hasGroups = groupId !== baseBot.groupId || conversationItems.some(c => c.kind === 'group')
           const proactiveView = groupId === baseBot.groupId ? this.store.proactive.view(bot, this.opts.automationNow?.()) : undefined
+          const mode = this.ontologyMode()
+          const knowledge = ontologyTurn(this.store, { bot: baseBot, groupId, owner: groupId === baseBot.groupId, im: this.opts.im }, mode, messages)
           const routerSurface: RouterSurfaceOptions = {
+            ontology: mode,
             openCommunication: this.communicationOpen(botId),
             hasMessaging: Boolean(this.opts.communicationTool),
             hasGroups,
             proactiveEnabled: Boolean(proactiveView?.enabled),
             isProactiveTurn: Boolean(proactiveTrigger),
           }
-          const turnInstructions = routerInstructions(routerSurface)
+          const turnInstructions = routerInstructions(routerSurface) + soulInstructions(settings.soul)
           const turnTools = routerTools(routerSurface)
-          const surfaceTag = `${routerSurface.hasMessaging ? 1 : 0}${routerSurface.hasGroups ? 1 : 0}${routerSurface.proactiveEnabled ? 1 : 0}`
+          const surfaceTag = `${routerSurface.hasMessaging ? 1 : 0}${routerSurface.hasGroups ? 1 : 0}${routerSurface.proactiveEnabled ? 1 : 0}:${routerSurface.ontology}`
           const authorityCtx = groupId !== baseBot.groupId ? this.groupAuthorityContext(baseBot, groupId) : undefined
           const groupAuthority = authorityCtx ? {
             ...summarizeBotGraphAuthority(authorityCtx),
@@ -1695,7 +1732,7 @@ export class BotRuntimeService {
               }
             } catch { }
           }
-          const context = routerContext({ conversation:this.conversationScope(baseBot,groupId), groupAuthority, groupGrant, groupBlackboard, conversationDirectory:groupId===baseBot.groupId ? conversationItems.map(c=>({id:c.id,kind:c.kind,name:c.name,lastActivityAt:c.lastActivityAt,incomplete:c.incomplete})) : [], bot, workerScheduling: this.workerScheduling(botId), now: this.opts.automationNow?.(), profileRevision: settings.revision, expression: groupId===baseBot.groupId ? this.store.expression(botId, this.opts.automationNow?.()) : undefined, proactive: proactiveView, proactiveTrigger, existingReminders: proactiveTrigger ? this.store.automations.jobs(botId, 'enabled').slice(0, 100).map(j => ({ id: j.id, name: j.name, payload: j.payload.slice(0, 500), nextAt: j.nextCheckAt })) : undefined, automationEvent, input: message, inputs: messages, workerMessage, workerRequest: workerMessage ? this.workerRequest(workerMessage) : undefined, workerArtifacts: workerMessage?.artifactIds?.flatMap(id => { const a = this.store.artifact(id); return a ? [{ id: a.id, name: a.name ?? a.title, mime: a.mime, size: a.size }] : [] }), workerCaseExperiences, pendingReplies: this.pausedRouterReplies(botId).filter(r=>r.groupId===groupId || groupId===baseBot.groupId && r.openCommunication).map(r => ({ id: r.id, conversationId: r.groupId, text: r.text, attemptedAt: r.attemptedAt })), profile: groupId===baseBot.groupId ? settings.profile : this.conversationScope(baseBot,groupId).roles.filter(r=>r.botId===botId).map(r=>`${r.role}：${r.description}`).join('\n'), messages: recentMessages, cases: visibleCases, tasks: allTasks, artifacts, relatedTaskIds, experienceSummaries: experience.items, operations: this.store.operations().filter(o=>allTasks.some(t=>t.id===o.taskId)&&this.operationVisible(botId,groupId,o)), previousReplies: previousReplies.map(r => ({ text: r.text, createdAt: r.sentAt ?? r.createdAt, taskId: r.taskId, caseId: r.taskId ? this.store.task(r.taskId)?.caseId : undefined })), toolsLocked,
+          const context = routerContext({ conversation:this.conversationScope(baseBot,groupId), groupAuthority, groupGrant, groupBlackboard, conversationDirectory:groupId===baseBot.groupId ? conversationItems.map(c=>({id:c.id,kind:c.kind,name:c.name,lastActivityAt:c.lastActivityAt,incomplete:c.incomplete})) : [], bot, workerScheduling: this.workerScheduling(botId), now: this.opts.automationNow?.(), profileRevision: settings.revision, workerEngine: settings.workerEngine, proactive: proactiveView, proactiveTrigger, existingReminders: proactiveTrigger ? this.store.automations.jobs(botId, 'enabled').slice(0, 100).map(j => ({ id: j.id, name: j.name, payload: j.payload.slice(0, 500), nextAt: j.nextCheckAt })) : undefined, automationEvent, input: message, inputs: messages, workerMessage, workerRequest: workerMessage ? this.workerRequest(workerMessage) : undefined, workerArtifacts: workerMessage?.artifactIds?.flatMap(id => { const a = this.store.artifact(id); return a ? [{ id: a.id, name: a.name ?? a.title, mime: a.mime, size: a.size }] : [] }), workerCaseExperiences, pendingReplies: this.pausedRouterReplies(botId).filter(r=>r.groupId===groupId || groupId===baseBot.groupId && r.openCommunication).map(r => ({ id: r.id, conversationId: r.groupId, text: r.text, attemptedAt: r.attemptedAt })), profile: groupId===baseBot.groupId ? settings.profile : this.conversationScope(baseBot,groupId).roles.filter(r=>r.botId===botId).map(r=>`${r.role}：${r.description}`).join('\n'), messages: recentMessages, cases: visibleCases, tasks: allTasks, artifacts, relatedTaskIds, experienceSummaries: experience.items, operations: this.store.operations().filter(o=>allTasks.some(t=>t.id===o.taskId)&&this.operationVisible(botId,groupId,o)), previousReplies: previousReplies.map(r => ({ text: r.text, createdAt: r.sentAt ?? r.createdAt, taskId: r.taskId, caseId: r.taskId ? this.store.task(r.taskId)?.caseId : undefined })), toolsLocked,
             memories: selection })
           const fingerprint = `${this.routerFingerprint(baseBot)}:${groupId}:${surfaceTag}`
           const effectiveMemories = new Map(
@@ -1772,9 +1809,13 @@ export class BotRuntimeService {
             if (automationEvent && (!this.store.automations.current(automationEvent.occurrence) || !this.automationAuthorized(automationEvent.job))) active.superseded = true
             if (proactiveTrigger && !this.store.proactive.current(bot, proactiveTrigger, this.opts.automationNow?.())) active.superseded = true
             if (active.superseded) return { superseded: true, instruction: '新消息已经到达，此轮未派工也未发送。立即结束本轮，宿主会重新提供完整批次。' }
-            if (proactiveTrigger && !(this.communicationOpen(botId) && isMessagingTool(call.tool)) && !['router_decide', 'memory_search', 'memory_read', 'chat_recent', 'chat_search', 'chat_read', 'case_search', 'task_inspect'].includes(call.tool)) throw new Error('自主联系轮只允许读取相关事实与提交联系决定')
+            if (proactiveTrigger && !isOntologyRead(call.tool) && !(this.communicationOpen(botId) && isMessagingTool(call.tool)) && !['router_decide', 'memory_search', 'memory_read', 'chat_recent', 'chat_search', 'chat_read', 'case_search', 'task_inspect'].includes(call.tool)) throw new Error('自主联系轮只允许读取相关事实与提交联系决定')
             if (committed || committing) throw new Error('本条消息已提交，请结束本轮')
             if(!sourcesCurrent()) throw new Error('本轮已读资料的来源或权限已改变，请重新查询')
+            if (call.tool.startsWith('ontology_')) {
+              this.conversationScope(this.opts.getBot(botId), groupId)
+              return knowledge(call.tool, call.arguments)
+            }
             if (groupId !== baseBot.groupId && (call.tool === 'experience_save' || call.tool === 'experience_state')) throw new Error('群内仅可只读查询经验，修改或新增经验请在主人私聊进行')
             if (isMessagingTool(call.tool)) {
               assertMessagingArguments(call.tool, call.arguments)
@@ -1830,7 +1871,6 @@ export class BotRuntimeService {
                     const outreach = decision.proactive!
                     const outcome = outreach.kind === 'send' ? { ...outreach, reason: outreach.reason ?? (decision.basis || '模型本轮未提供联系理由') } : outreach
                     this.store.proactive.commit(bot, proactiveTrigger, outcome, decision.replies, this.opts.automationNow?.())
-                    if (decision.expression) this.store.saveExpression(botId, decision.expression, this.opts.automationNow?.())
                   })
                   void this.flush(botId)
                 } else receipt = await this.decide(messages, decision, workerMessage, automationEvent,[...session!.sources!].map(([id,version])=>({id,version})))
@@ -2029,7 +2069,7 @@ export class BotRuntimeService {
           if (session.closing || session.active !== active) throw new Error('前台已停止')
           session.turns++; session.contextChars += context.length
           const initialStartedAt = Date.now()
-          trace.request({ threadId: session.threadId, platform: bot.platform, model: settings.model || undefined, effort: 'low', instructions: turnInstructions, tools: turnTools, input: context, inputId: turnSourceId, sessionReused })
+          trace.request({ threadId: session.threadId, platform: bot.platform, model: settings.model || undefined, effort: 'low', instructions: routerInstructions(routerSurface), tools: turnTools, input: context, inputId: turnSourceId, sessionReused })
           active.turn = session.client.startTurn(session.threadId, context, turnSourceId)
           const turn = await active.turn
           trace.accepted({ threadId: turn.threadId, turnId: turn.turnId })
@@ -2074,7 +2114,7 @@ export class BotRuntimeService {
               trace.markNudge()
               session.turns++; session.contextChars += nudge.length
               const nudgeStartedAt = Date.now()
-              trace.request({ threadId: session.threadId!, platform: bot.platform, model: settings.model || undefined, effort: 'low', instructions: turnInstructions, tools: turnTools, input: nudge, inputId: `${turnSourceId}:nudge`, sessionReused: true })
+              trace.request({ threadId: session.threadId!, platform: bot.platform, model: settings.model || undefined, effort: 'low', instructions: routerInstructions(routerSurface), tools: turnTools, input: nudge, inputId: `${turnSourceId}:nudge`, sessionReused: true })
               active.turn = session.client.startTurn(session.threadId!, nudge, `${turnSourceId}:nudge`)
               const nudgeTurn = await active.turn
               trace.accepted({ threadId: nudgeTurn.threadId, turnId: nudgeTurn.turnId })
@@ -2242,7 +2282,6 @@ export class BotRuntimeService {
     this.store.transaction(() => this.store.withReplySources(sourceRefs,() => {
       if (this.stopped || this.quiescing.has(bot.botId) || !this.enabled(bot.botId) || this.opts.getBot(bot.botId).policyRevision !== d.policyRevision) throw new Error('运行模式或权限已改变')
       if (message) this.store.requireBatch(message.id, inputIds)
-      if (d.expression) this.store.saveExpression(botId, d.expression, this.opts.automationNow?.())
       if (d.proactiveControl) {
         const control = d.proactiveControl, source = messages.find(m => m.id === control.sourceInboxId)
         if (!source || source.revokedAt || source.author==='bot' || source.senderId!==bot.ownerPhoneId || !source.text.includes(control.quote)) throw new Error('主动联系设置必须引用当前主人的明确原话')
@@ -2277,7 +2316,9 @@ export class BotRuntimeService {
         }
         const policy = bot.workerAccessMode === 'full-access' ? workerExecutionPolicy(taskDirectory) : undefined
         const mandate: RuntimeTask['mandate'] = { ownerPhoneId: bot.ownerPhoneId, policyRevision: bot.policyRevision, directory: taskDirectory, allowedOps: automationEvent ? (policy ? automationEvent.job.source.mandate.allowedOps : d.allowedOps) : policy ? [...FULL_ACCESS_OPERATIONS] : d.allowedOps, exclusions: [...new Set([...(automationEvent?.job.source.mandate.exclusions ?? []), ...d.exclusions])], mode: d.feasibility === 'assess' ? 'assess' : 'execute', ...(policy ? { executionMode: policy.mode, directoryIsolation: policy.isolation, safetyInstructions: policy.instructions } : {}) }
-        const common = { caseId: d.caseId, caseUpdate: d.caseUpdate, caseDecision: d.caseDecision, newCase: d.newCase, title: d.title, goal: d.goal!, acceptance: d.acceptance, delivery: d.delivery, executionGuidance: d.executionGuidance, mandate, replies: workerMessage ? [] : d.replies, resumeSessionFrom: d.resumeSessionFrom }
+        const configured = this.store.settings(botId).workerEngine
+        if (d.workerEngine && (configured === 'claude' || configured === 'codex') && d.workerEngine !== configured) throw new Error('主人已固定 Worker 引擎为 ' + configured)
+        const common = { suggestedWorkerEngine: d.suggestedWorkerEngine, workerEngine: d.workerEngine, caseId: d.caseId, caseUpdate: d.caseUpdate, caseDecision: d.caseDecision, newCase: d.newCase, title: d.title, goal: d.goal!, acceptance: d.acceptance, delivery: d.delivery, executionGuidance: d.executionGuidance, mandate, replies: workerMessage ? [] : d.replies, resumeSessionFrom: d.resumeSessionFrom }
         if (d.resumeSessionFrom) {
           const source = this.store.task(d.resumeSessionFrom)
           if (!source || source.botId !== botId) throw new Error('要续接的工单不存在')
@@ -2343,6 +2384,7 @@ export class BotRuntimeService {
   private experienceVisibility(botId: string, groupId: string) {
     const bot = this.opts.getBot(botId)
     if (bot.groupId === groupId) return
+    if (this.communicationOpen(botId)) return (id: string) => this.store.conversations.canUse(botId, id, 'owner')
     const audience = this.store.conversations.audience(botId, bot.ownerPhoneId, groupId)
     return (id: string) => this.store.conversations.canUse(botId, id, audience)
   }
@@ -2514,11 +2556,15 @@ export class BotRuntimeService {
         let worker!: ActiveWorker
         const scopedBot: RuntimeBot = effectiveDirectory === bot.directory ? bot : { ...bot, directory: effectiveDirectory, sourceCwd: effectiveDirectory }
         const executionBot=this.taskNativeAllowed(task,bot)?scopedBot:{...scopedBot,workerAccessMode:undefined}
-        const client = this.client('worker', executionBot, call => this.workerTool(worker, call))
+        const settings = this.store.settings(botId)
+        const [engine, fallback] = workerChoices(bot, settings, task.workerEngine, task.suggestedWorkerEngine)
+        run.engine = engine
+        run.model = workerModel(bot, settings, engine)
+        const client = this.client('worker', executionBot, call => this.workerTool(worker, call), settings, engine)
         worker = { run, bot:executionBot, client, writable: true, stopping: false, grants: new Map(), tools: 0, halt: new AbortController() }
-        this.active.set(task.id, worker); this.store.saveRun(run); this.store.updateTask(task.id, { state: 'running', latestRunId: run.id, error: undefined, sessionOrigin: undefined, sessionReason: undefined })
+        this.active.set(task.id, worker); this.store.saveRun(run); this.store.updateTask(task.id, { state: 'running', latestRunId: run.id, executionEngine: engine, error: undefined, sessionOrigin: undefined, sessionReason: undefined })
         this.armWorkerBudget(worker, task)
-        const job = this.runWorker(worker)
+        const job = this.runWorker(worker, settings, fallback)
         this.workerJobs.set(task.id, job)
         void job.then(() => { if (this.workerJobs.get(task.id) === job) this.workerJobs.delete(task.id) }, error => {
           if (this.workerJobs.get(task.id) === job) this.workerJobs.delete(task.id)
@@ -2574,10 +2620,25 @@ export class BotRuntimeService {
     })
     void this.flush(bot.botId)
   }
-  private async runWorker(worker: ActiveWorker): Promise<void> {
-    const { run, bot, client } = worker
+  private async runWorker(worker: ActiveWorker, settings: RuntimeSettings, fallback?: import('./types').RuntimeEngine): Promise<void> {
+    const { run, bot } = worker
     try {
       const task = this.assertActive(worker)
+      if (fallback) {
+        try { await this.waitWorker(worker, worker.client.initialize()) }
+        catch {
+          this.assertActive(worker)
+          await worker.client.close()
+          this.assertActive(worker)
+          if (this.store.settings(bot.botId).revision !== settings.revision) throw new Error('执行配置已更新，请重新启动任务')
+          worker.client = this.client('worker', bot, call => this.workerTool(worker, call), settings, fallback)
+          run.engine = fallback
+          run.model = workerModel(bot, settings, fallback)
+          this.store.saveRun(run)
+          this.store.updateTask(task.id, { executionEngine: fallback })
+        }
+      }
+      const client = worker.client
       const executionPolicy = bot.workerAccessMode === 'full-access' && !task.peer ? workerExecutionPolicy(bot.directory) : undefined
       const remote = bot.computers?.length ? (executionPolicy?[...REMOTE_WORKER_TOOLS,...SCOPED_REMOTE_TOOLS]:SCOPED_REMOTE_TOOLS) : []
       const hasMessaging = Boolean(this.opts.communicationTool)
@@ -2588,7 +2649,7 @@ export class BotRuntimeService {
         return true
       })
       const threadOptions = { instructions: (hasMessaging ? `${messagingInstructions(this.communicationOpen(bot.botId))}\n` : '') + WORKER_INSTRUCTIONS + (executionPolicy ? `\n${executionPolicy.instructions}` : '') + (remote.length ? `\n${REMOTE_COMPUTER_INSTRUCTIONS}` : ''), tools: [...baseWorkerTools.filter(t => !MESSAGING_TOOL_NAME_SET.has(t.name)), ...(hasMessaging ? messagingTools(this.communicationOpen(bot.botId)) : []), ...remote, ...(task.groupId !== bot.groupId ? GROUP_WORKER_TOOLS : [])] }
-      const fingerprint = createHash('sha256').update(JSON.stringify({ audience:run.conversationId, conversationEpoch:this.conversationScope(bot,task.groupId).epoch, owner: bot.ownerPhoneId, directory: bot.directory, policy: bot.policyRevision, model: this.store.settings(bot.botId).model, platform: bot.platform, ...threadOptions, ...(executionPolicy ? { executionMode: executionPolicy.mode } : {}) })).digest('hex')
+      const fingerprint = createHash('sha256').update(JSON.stringify({ audience:run.conversationId, conversationEpoch:this.conversationScope(bot,task.groupId).epoch, owner: bot.ownerPhoneId, directory: bot.directory, policy: bot.policyRevision, model: run.model ?? '', platform: run.engine, ...threadOptions, ...(executionPolicy ? { executionMode: executionPolicy.mode } : {}) })).digest('hex')
       const resetForDirectory = !!task.directoryContinuation && !task.directoryContinuation.sessionRunId
       const sessionTaskId = task.resumeSessionFrom ?? task.id
       const prior = this.store.runs(bot.botId).filter(previous => previous.taskId === sessionTaskId && previous.threadId).at(-1)
@@ -2634,7 +2695,7 @@ export class BotRuntimeService {
         const elapsedSec = Math.max(1, Math.round((Date.now() - turnStartedAt) / 1000))
         if (completed.usage) {
           const prevTok = this.store.task(task.id)?.tokens
-          const modelName = completed.usage.model ?? (this.store.settings(bot.botId).model || bot.platform)
+          const modelName = completed.usage.model ?? (run.model || run.engine || bot.platform)
           const inputTokens = (prevTok?.inputTokens ?? 0) + completed.usage.inputTokens
           const outputTokens = (prevTok?.outputTokens ?? 0) + completed.usage.outputTokens
           const cachedTokens = (prevTok?.cachedTokens ?? 0) + (completed.usage.cachedTokens ?? 0)
@@ -2689,7 +2750,7 @@ export class BotRuntimeService {
         const task = this.store.task(run.taskId)
         if (task && !['completed', 'stopped', 'waiting_user'].includes(task.state)) this.store.transaction(() => {
           this.store.updateTask(task.id, { state: 'failed', error: this.error(error) })
-          const diagnostic = runtimeFailure(bot.platform === 'claude' ? 'Claude Code' : 'Codex', error).message
+          const diagnostic = runtimeFailure(run.engine === 'claude' ? 'Claude Code' : 'Codex', error).message
           this.store.reply({ botId: bot.botId, groupId: run.conversationId??task.groupId, sourceRefs:this.workerSources(worker), inputId: task.originInputId, taskId: task.id, taskRevision: task.revision, runId: run.id,
             author: 'worker', purpose: 'unable', text: `任务未完成：${diagnostic}。卷宗和已有成果已保留。`, key: `${run.id}:failure`, policyRevision: task.mandate.policyRevision })
         })
@@ -3389,10 +3450,10 @@ export class BotRuntimeService {
     })
     await this.stopBot(botId)
   }
-  private async startOwnedThread(bot: RuntimeBot, client: RuntimeClient, options: Parameters<RuntimeClient['startThread']>[0]): Promise<string> {
+  private async startOwnedThread(bot: RuntimeBot, client: RuntimeClient, options: Parameters<RuntimeClient['startThread']>[0], engine = routerEngine(bot, this.store.settings(bot.botId))): Promise<string> {
     const id = await client.startThread(options)
     const sessions = this.store.sessionCleanupLedger(bot.botId)
-    if (!sessions.some(session => session.platform === bot.platform && session.id === id)) this.store.saveSessionCleanupLedger(bot.botId, [...sessions, { platform: bot.platform, id }])
+    if (!sessions.some(session => session.platform === engine && session.id === id)) this.store.saveSessionCleanupLedger(bot.botId, [...sessions, { platform: engine, id }])
     return id
   }
   async purgeBot(botId: string, options: { platform?: string; sessions?: Array<{ platform: string; id: string }>; protectedIds?: string[] } = {}): Promise<void> {
@@ -3403,9 +3464,9 @@ export class BotRuntimeService {
     await Promise.all([botId, ...this.store.runs(botId).map(r => r.id)].map(id => this.closeRemoteRun(id)))
     if (this.store.runs(botId).some(run => run.state !== 'exited')) throw new Error('旧执行停止未确认，请先核对后再永久注销')
     this.memoryRetrieval.invalidate()
-    const threadIds = this.store.runs(botId).flatMap(item => item.threadId ? [item.threadId] : [])
+    const threadIds = this.store.runs(botId).flatMap(item => item.threadId ? [{id:item.threadId,engine:item.engine}] : [])
     const platform = options.platform ?? (threadIds.length ? this.opts.getBot(botId).platform : undefined)
-    const sessions = [...this.store.sessionCleanupLedger(botId), ...(options.sessions ?? []), ...threadIds.map(id => ({ platform: platform ?? '', id }))]
+    const sessions = [...this.store.sessionCleanupLedger(botId), ...(options.sessions ?? []), ...threadIds.map(({id,engine}) => ({ platform: engine ?? platform ?? '', id }))]
     const sharedThreads = this.store.runs().filter(item => item.botId !== botId).flatMap(item => item.threadId ? [item.threadId] : [])
     await (this.opts.purgeSessions ?? purgeBotSessions)(sessions, { protectedIds: [...(options.protectedIds ?? []), ...sharedThreads], onSessionsExpanded: expanded => this.store.saveSessionCleanupLedger(botId, expanded) })
     const root = realpathSync(this.opts.rootDir)
@@ -3714,6 +3775,9 @@ export class BotRuntimeService {
       const visibleTaskIds = new Set(tasks.map(t => t.id))
       const visibleExperience = this.experienceVisibility(botId, bot.groupId)
       const experiences = review ? [] : this.store.experienceLibrary.search(botId, { query: queryText, limit: 20 }, visibleExperience).items
+      const knowledge = review ? undefined : ontologyReview(this.store, { bot: baseBot, owner: !publicMemory, groupId: bot.groupId, im: this.opts.im }, batchId, {
+        messageIds: batch.map(m => m.id), taskIds: directTasks.map(t => t.id), memoryIds: candidates.items.slice(0, 6).map(m => m.id), experienceIds: experiences.slice(0, 4).map(e => e.id)
+      })
       const disclosedExperiences = new Set<string>(experiences.map(e => `${e.id}:${e.version}`))
       for (const t of taskMap.values()) for (const ref of t.experienceRefs ?? []) disclosedExperiences.add(`${ref.experienceId}:${ref.version}`)
       const readExperiences = new Set<string>()
@@ -3781,19 +3845,21 @@ export class BotRuntimeService {
           const changes = call.arguments.changes
           if (!Array.isArray(changes) || changes.length !== review.length || new Set(changes.map(c => c.id)).size !== review.length || changes.some(c => c.action !== 'review' || !review.some(r => r.memory.id === c.id))) throw new Error('只能逐条复核本批记忆')
         } else if (Array.isArray(call.arguments.changes) && call.arguments.changes.some(c => c.action === 'review')) throw new Error('普通记忆提炼不能执行复核')
-        const receipt = this.store.memoryLibrary.write({ ...call.arguments, requestId: batchId }, { ...audience, batch: currentBatch, actor: 'memory' })
+        const { knowledgeCandidates, ...changes } = call.arguments
+        const receipt = this.store.memoryLibrary.write({ ...changes, requestId: batchId }, { ...audience, batch: currentBatch, actor: 'memory' })
         for (const memory of receipt.items) this.store.conversations.derive(botId, memory.id, [...memorySources].filter(([id]) => id !== memory.id).map(([id, version]) => ({ id, version })))
         jobState.committed = true; this.memoryRetrieval.invalidate(); void this.memoryRetrieval.index(audience)
+        if (knowledge && knowledgeCandidates) return { accepted: true, ...receipt, knowledge: knowledge.commit(knowledgeCandidates) }
         return { accepted: true, ...receipt }
       })
       jobState.client = client
       this.memoryClients.set(botId, client)
       const bgExpTools = EXPERIENCE_TOOLS.filter(t => t.name === 'experience_search' || t.name === 'experience_read' || t.name === 'experience_save')
-      const thread = await this.startOwnedThread(bot, client, { instructions: review ? MEMORY_REVIEW_INSTRUCTIONS : MEMORY_INSTRUCTIONS, tools: review ? [MEMORY_SEARCH_TOOL, MEMORY_READ_TOOL, MEMORY_PROPOSE_TOOL] : [MEMORY_SEARCH_TOOL, MEMORY_READ_TOOL, MEMORY_PROPOSE_TOOL, ...bgExpTools], ephemeral: true })
+      const thread = await this.startOwnedThread(bot, client, { instructions: review ? MEMORY_REVIEW_INSTRUCTIONS : MEMORY_INSTRUCTIONS + (knowledge ? reviewPrompt : ''), tools: review ? [MEMORY_SEARCH_TOOL, MEMORY_READ_TOOL, MEMORY_PROPOSE_TOOL] : [MEMORY_SEARCH_TOOL, MEMORY_READ_TOOL, knowledge ? reviewTool : MEMORY_PROPOSE_TOOL, ...bgExpTools], ephemeral: true })
       assertCurrent()
       timeout = setTimeout(() => { void client?.close().catch(() => undefined) }, 90_000)
       const turn = await client.startTurn(thread, JSON.stringify({ batchId: payloadBatchId, revision: candidates.revision, project: bot.directory, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, observedAt: Date.now(),
-        ...(review ? { reviewBatch: review } : {}), recent: publicMemory ? this.store.messages(botId, 30).filter(m => this.messageVisible(bot, m)).slice(-12).map(m => ({ id: m.id, text: m.text.slice(0, 600) })) : this.conversation(botId, 20), batch: batch.map(m => ({ id: m.id, text: m.text, sentAt: m.createdAt })), tasks, candidates, ...(review ? {} : { experiences }) }))
+        ...(knowledge ? { knowledge: knowledge.knowledge } : {}), ...(review ? { reviewBatch: review } : {}), recent: publicMemory ? this.store.messages(botId, 30).filter(m => this.messageVisible(bot, m)).slice(-12).map(m => ({ id: m.id, text: m.text.slice(0, 600) })) : this.conversation(botId, 20), batch: batch.map(m => ({ id: m.id, text: m.text, sentAt: m.createdAt })), tasks, candidates, ...(review ? {} : { experiences }) }))
       const result = await turn.done
       if (jobState.preempted && !jobState.committed) throw new Error('前台新消息优先，后台复盘让路')
       if (result.status !== 'completed' || !jobState.committed) throw new Error(result.error?.message ?? '记忆整理未成功提交判断')
