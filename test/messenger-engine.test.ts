@@ -171,15 +171,23 @@ test('a protocol 2 encrypted application can carry a bounded board snapshot larg
 test('unreadable history is retried separately and does not stall current replies', async () => {
   const f = await topology(2)
   await f.engine.join(f.ctx, { code: f.code })
+  const receive = f.cli.receive!
+  const delayedEpoch = f.engine.identity('account').groups[f.roomId].meta!.keyEpoch! + 1
+  let delayed = 0
+  f.cli.receive = env => {
+    if (env.op === 'group-keyslot' && (env.payload as { keyEpoch: number }).keyEpoch === delayedEpoch) { delayed++; return }
+    receive(env)
+  }
   const rotate = async (id: string) => {
     const binding = f.engine.identity('account').groups[f.roomId], pair = generateKeyPair()
-    const slot = Buffer.concat([pair.publicKey, seal(sharedSecret(pair.privateKey, f.options.publicKey), new Uint8Array(32).fill(8))])
+    const slot = Buffer.concat([pair.publicKey, seal(sharedSecret(pair.privateKey, f.options.publicKey), id === 'initial' ? f.groupKey : new Uint8Array(32).fill(8))])
     const payload = { membershipEpoch: binding.meta!.membershipEpoch, keyEpoch: binding.meta!.keyEpoch! + 1, slots: [{ memberId: binding.memberId, slot: b64(slot) }] }
     expect((await f.request({ op: 'group-key-rotate', groupId: f.roomId, reqId: id, payload })).ok).toBe(true)
     return payload
   }
   const { membershipEpoch, keyEpoch } = await rotate('initial')
-  const payload = { protocol: 2, membershipEpoch, keyEpoch, ct: b64(seal(f.groupKey, new TextEncoder().encode('{}'))), opKey: 'stale-history' }
+  f.engine.setKey(f.roomId, new Uint8Array(32).fill(9), keyEpoch)
+  const payload = { protocol: 2, membershipEpoch, keyEpoch, ct: b64(seal(f.groupKey, new TextEncoder().encode(JSON.stringify({ kind:'text', text:'old reply', sentAt:1 })))), opKey: 'stale-history' }
   expect((await f.request({ op: 'group-post', groupId: f.roomId, reqId: 'old', payload })).ok).toBe(true)
   const send = () => f.engine.send(f.ctx, { roomId: f.roomId, text: 'reply', opKey: 'reply' })
   await expect(send()).rejects.toThrow('invalid_ciphertext')
@@ -188,9 +196,11 @@ test('unreadable history is retried separately and does not stall current replie
   expect(f.engine.store.room(f.roomId)?.incomplete).toBe(true)
   expect(f.engine.store.room(f.roomId)?.gaps).toEqual([{from:1,to:1}])
   expect((await f.engine.read(f.ctx, f.roomId)).items.map(m=>m.text)).toEqual(['reply'])
-  f.engine.setKey(f.roomId, f.groupKey, keyEpoch)
+  expect(delayed).toBeGreaterThan(0)
+  f.cli.receive = receive
   await f.engine.sync(f.ctx, f.roomId)
   expect(f.engine.store.room(f.roomId)?.gaps).toEqual([])
+  expect((await f.engine.read(f.ctx, f.roomId)).items.map(m=>m.text)).toEqual(['old reply','reply'])
 })
 
 test('revoking an application record removes its opaque body from history and durable events', async () => {

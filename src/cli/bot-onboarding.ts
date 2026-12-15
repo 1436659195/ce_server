@@ -10,6 +10,7 @@ export interface DigitalPersonSetup {
   guidance: { role: string; responsibilities: string; scope: string; exclusions: string }
 }
 export interface DigitalPersonState extends DigitalPersonSetup {
+  pendingEngines?: import('./bot-runtime/engines').InitialEngines
   fingerprint: string
   status: 'initializing' | 'failed' | 'ready'
   error?: string

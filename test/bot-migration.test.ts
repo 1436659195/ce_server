@@ -73,6 +73,11 @@ test('two CE hosts move a bot without its execution grants and resume a committe
     a.store.saveMemory({id:'memory',botId,channel:room,senderId:owner,prompt:'周五汇报',tier:'long',status:'active',source:{inboxId:'1',quote:'周五汇报',context:'',sentAt:1},triggers:{count:1},createdAt:1,updatedAt:1})
     a.store.saveExperience({id:'exp',botId,state:'active',object:'任务',goal:'汇报',approach:'整理',detail:'总结',checks:[],verified:true,sourceTaskId:'t',sourceCaseId:'c',uses:0,platform:'codex',toolFingerprint:'f',createdAt:1,updatedAt:1})
     const send={action:'export',botId,migrationId:'id-1',targetCid:'B'}
+    const context={bot:a.chat.runtimeBot(botId),owner:true,im:a.chat.messenger}
+    const anchors=a.store.ontology.anchors(context,{memoryIds:['memory'],experienceIds:['exp']})
+    const memory=anchors.find(n=>n.type==='Memory')!,lesson=anchors.find(n=>n.type==='Experience')!
+    const cognition=a.store.ontology.tool(context,'ontology_upsert',{kind:'Link',subject:lesson.ref,object:anchors.find(n=>n.type==='Capability')!.ref,
+      scopeRef:memory.scopeRef,predicate:'relevant_to',summary:'用这次经验复查',evidence:[{ref:memory.ref,version:memory.version,role:'support'}],requestId:'x',expectedVersion:0}) as {recordId:string}
     await expect(a.call(send,'other')).rejects.toThrow()
     const pending=a.store.receive({botId,groupId:room,seq:1,senderId:owner,memberId:snapshot.members[0].memberId,text:'待处理',createdAt:1})
     await expect(a.call(send)).rejects.toThrow()
@@ -93,6 +98,7 @@ test('two CE hosts move a bot without its execution grants and resume a committe
     await expect(b.call({action:'stage',bundle:{...bundle,migrationId:'other'}})).rejects.toThrow()
     const commit={action:'commit',botId,migrationId}
     await expect(a.call(commit)).rejects.toThrow()
+    await expect(a.call({...commit,staged:{...staged,ontologyProtocol:undefined}})).rejects.toThrow('本体迁移')
     await expect(b.call({action:'activate',receipt:{...bundle,token:'wrong'}})).rejects.toThrow()
     const {receipt}=await a.call({...commit,staged})
     expect((await a.call(commit)).receipt).toEqual(receipt)
@@ -107,6 +113,8 @@ test('two CE hosts move a bot without its execution grants and resume a committe
     expect(b.chat.messenger.store.visibleMessage(botId,'old')?.text).toBe('历史消息')
     expect(b.chat.messenger.store.readState(botId,room).readRefs).toContain('old')
     expect(b.store.experiences(botId)[0]?.detail).toBe('总结')
+    const moved=b.store.ontology.tool({bot:b.chat.runtimeBot(botId),owner:true,im:b.chat.messenger},'ontology_explain',{recordId:cognition.recordId})
+    expect(moved).toMatchObject({record:{summary:'用这次经验复查'}})
     expect(b.chat.messenger.store.setting<boolean>('executor-detached:'+botId)).toBe(true)
     expect(b.chat.runtimeBot(botId).computers).toBeUndefined()
     const after=await b.ce.call('group-sync',{memberId,afterSeq:0},room)

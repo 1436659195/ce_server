@@ -98,6 +98,11 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
         : { ok: false, error: '缺少任务控制参数' }
     },
 
+    'chat.botOntology': async (req, { srcPhone }) => {
+      const q = req as { name?: string; botId?: string; action?: string; args?: unknown }
+      return chatHub.botOntology(q.botId ?? q.name ?? '', srcPhone, q.action ?? '', q.args ?? {})
+    },
+
     'chat.botMemoryControl': async (req, { srcPhone }) => {
       const q = req as { name?: string; botId?: string; control?: RuntimeMemoryControl }
       return q.control

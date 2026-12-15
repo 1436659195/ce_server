@@ -5,7 +5,7 @@ import type { GroupEnvelope, GroupJoinReq, GroupMember, GroupMeta, GroupMetaEven
 import { GROUP_LIMITS, parseMessageQuote, type GroupMessageQuote } from '../../shared/group'
 import type { AccountContext, AckCoverage, InboxQuery, MessagingAccount, MessagingMessage, MessengerEvent, ReadQuery, SearchQuery, SendMessage, SendReceipt, TransportOutbox } from '../../shared/messaging'
 import { isMessagingApplication } from '../../shared/messaging'
-import { extractGroupTextMentions } from '../bot-runtime/group-rhythm'
+import { extractGroupTextMentions } from '../../shared/mentions'
 import { AccountAuthority, createMessagingAccount, type CredentialGrant } from './accounts'
 import { EpochKeySlotProvider, type GroupCryptoProvider } from './crypto-provider'
 import type { MessengerPort } from './port'

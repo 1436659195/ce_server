@@ -74,8 +74,10 @@ test('cancel is persistent, invalidates late results and emits explicit helper c
   let stopped=0;recovered.acceptCancel(f.auth('a','b'),'request',()=>{stopped++});recovered.acceptCancel(f.auth('a','b'),'request',()=>{stopped++})
   expect(stopped).toBe(1)
 })
-test('task changes and deadline expire requests instead of reviving them after restart',()=>{
+test('appends preserve collaboration but stopping work and deadlines expire it after restart',()=>{
   const f=fixture();f.request();f.saveTask({...f.task('task-a')!,revision:2})
+  expect(f.peer.recover()).toEqual([])
+  f.saveTask({...f.task('task-a')!,active:false})
   expect(f.peer.recover()[0]?.state).toBe('cancelled')
   const g=fixture();g.request();g.setNow(601001);expect(g.peer.recover()[0]?.state).toBe('expired')
   expect(()=>g.root()).toThrow(/期限|改变/)

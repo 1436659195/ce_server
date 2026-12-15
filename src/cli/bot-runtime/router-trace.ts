@@ -206,7 +206,6 @@ function summarizeArgs(tool: string, args: Record<string, unknown> | undefined):
     if (Array.isArray(args.cancelReplyIds) && args.cancelReplyIds.length) out.cancelReplyCount = args.cancelReplyIds.length
     if (typeof args.acceptLesson === 'boolean') out.acceptLesson = args.acceptLesson
     if (args.proactive !== undefined) out.hasProactive = true
-    if (args.expression !== undefined) out.hasExpression = true
     return out
   }
   if (tool === 'experience_save') {

@@ -77,6 +77,35 @@ function fixture(options: { tickMs?: number; memoryBatchTurns?: number; memoryBa
 const change = (payload: any, extra: Record<string, unknown> = {}) => ({ action: 'save', tier: 'long', kind: 'preference', topic: '回复长度', prompt: '回复保持简短', core: true, sourceInboxId: payload.batch[0].id, quote: payload.batch[0].text.slice(0, 100), ...extra })
 const command = (payload: any, changes: unknown[]) => ({ requestId: payload.batchId, expectedRevision: payload.revision, changes })
 
+for (const mode of ['off','read','shadow','managed']) test('ontology '+mode+' keeps one background review and independent memory writes', async () => {
+  const old = process.env.CE_ONTOLOGY_MODE
+  process.env.CE_ONTOLOGY_MODE = mode
+  try {
+    const f = fixture({ tickMs: 10 })
+    f.proposals.push(p => {
+      const memory = command(p, [change(p)])
+      if (!p.knowledge) return memory
+      const byType = (type: string) => p.knowledge.find((n: { type: string }) => n.type === type)
+      const msg = byType('Message')
+      const event = { requestId: 'joint', kind: 'Event', predicate: 'participated_in', subject: byType('DigitalPerson').ref, object: msg.ref,
+        scopeRef: msg.scopeRef, expectedVersion: 0, summary: '一起确定首版名称', evidence: [{ref:msg.ref, version:msg.version, role:'support'}] }
+      return { ...memory, knowledgeCandidates: [{ ...event, subject:'unknown' }, event, {invalid:1}] }
+    })
+    const message = f.send('首版就叫小林。以后回复简短。')
+    await until(() => f.turns.length === 1)
+    await f.turns[0].decide({ replies: ['好。'] }); f.turns[0].finish()
+    await until(() => f.store.inbox(message.id)?.memoryJob?.state === 'done')
+    expect(f.memoryPayloads).toHaveLength(1)
+    expect(!!f.memoryPayloads[0].knowledge).toBe(['managed','shadow'].includes(mode))
+    expect(f.store.memories('b').map(m => m.prompt)).toContain('回复保持简短')
+    const graph = f.store.ontology.owner({ bot:f.bot, owner:true },'graph',{})
+    expect(JSON.stringify(graph).includes('一起确定首版名称')).toBe(mode === 'managed')
+  } finally {
+    if (old === undefined) delete process.env.CE_ONTOLOGY_MODE
+    else process.env.CE_ONTOLOGY_MODE = old
+  }
+})
+
 test('ephemeral Router and memory sessions remain in the purge ledger after a runtime restart', async () => {
   const purged: Array<{ platform: string; id: string }> = []
   const f = fixture({ tickMs: 10, purgeSessions: sessions => { purged.push(...sessions) } })

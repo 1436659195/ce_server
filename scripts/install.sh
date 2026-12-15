@@ -41,6 +41,25 @@ PLATFORM=$(detect_platform) || exit 1
 URL="${DOWNLOAD_BASE}/dl/${BINARY_NAME}-${PLATFORM}"
 echo "[install] 平台 ${PLATFORM} → ${URL}"
 
+ce_engine_found=no
+for ce_engine in claude codex; do
+  if command -v "$ce_engine" >/dev/null 2>&1; then
+    echo "[install] 已找到 $ce_engine 命令，登录状态与模型可用性将在创建数字人时验证。"
+    ce_engine_found=yes
+  else
+    echo "[install] 未找到 $ce_engine 命令。"
+  fi
+done
+if [ "$ce_engine_found" = no ]; then
+  echo "[install] 未检测到 Claude Code 和 Codex CLI，暂时可能无法使用 Mori 数字人。可在安装 CE 后再安装任一引擎，仍可接入第三方助手。"
+  printf '[install] 继续安装 CE？[y/N] '
+  ce_continue=$(sh -c 'IFS= read -r ans </dev/tty && printf "%s" "$ans"' 2>/dev/null || printf n)
+  case "$ce_continue" in
+    y|Y|yes|YES|Yes) ;;
+    *) echo "[install] 已取消"; exit 0 ;;
+  esac
+fi
+
 # 检测 python3（软引导）
 if ! command -v python3 >/dev/null 2>&1; then
   echo "[install] 未检测到 python3,请先安装:" >&2

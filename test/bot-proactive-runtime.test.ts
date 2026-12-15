@@ -141,21 +141,20 @@ test('a late delivery receipt clears uncertainty after a new owner conversation'
  await f.turns[3].decide({proactive:{kind:'wait_user',reason:'等待新话题'}});f.turns[3].finish()
 })
 
-test('expression state is accepted with the action, decays and is removed by retirement',async()=>{
+test('natural replies work without independent expression state',async()=>{
  const f=fixture();await f.enable();f.send('今天终于处理完了');await until(()=>f.turns.length===1)
  const expression={emotion:'relieved',intensity:0.8,reason:'这一轮工作完成'}
- await f.turns[0].decide({expression,replies:['终于可以松口气了😮‍💨']});f.turns[0].finish();await until(()=>f.sent.length===1);await f.service.flush('b')
+ await expect(f.turns[0].decide({expression,replies:['好']})).rejects.toThrow()
+ await f.turns[0].decide({replies:['终于可以松口气了😮‍💨']});f.turns[0].finish();await until(()=>f.sent.length===1);await f.service.flush('b')
  f.advance(60*MINUTE);f.send('现在怎么样');await until(()=>f.turns.length===2)
- expect(Object.keys(f.turns[1].context.expression).sort()).toEqual(['emotion','intensity','reason','updatedAt'])
- expect(f.turns[1].context.expression.emotion).toBe('relieved')
- expect(f.turns[1].context.expression.intensity).toBeCloseTo(0.4)
+ expect(f.turns[1].context.expression).toBeUndefined()
  expect(f.turns[1].context.localTime).toContain('Asia/Shanghai')
  expect(f.turns[1].context.roleContext.ref).toMatchObject({kind:'context',id:'b',version:1})
  await expect(f.turns[1].decide({expression:{...expression,intensity:2}})).rejects.toThrow()
  await f.turns[1].decide({replies:['好多啦。']});f.turns[1].finish();await until(()=>f.sent.length===2);await f.service.flush('b')
  f.advance(12*60*MINUTE);f.send('早');await until(()=>f.turns.length===3)
- expect(f.turns[2].context.expression.emotion).toBe('neutral')
- await f.turns[2].decide({expression:{emotion:'curious',intensity:0.5,reason:'想聊新话题'}});f.turns[2].finish();await f.service.flush('b')
+ expect(f.turns[2].context.expression).toBeUndefined()
+ await f.turns[2].decide({replies:['早，今天想聊点什么？']});f.turns[2].finish();await f.service.flush('b')
  await f.service.purgeBot('b')
  const db=new (require('bun:sqlite').Database)(f.store.path)
  try{expect(db.query('SELECT count(*) n FROM controls WHERE bot_id=?').get('b').n).toBe(0)}finally{db.close()}

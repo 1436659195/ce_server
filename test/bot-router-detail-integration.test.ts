@@ -70,6 +70,35 @@ function fixture() {
   return { service, store, sent, threads, turns, rows, send }
 }
 
+test('Router and owner dossier share evidence, corrections and scoped forget', async () => {
+  const f = fixture()
+  const source = f.send('确定小蓝方案为最终方案')
+  await until(() => !!f.turns[0])
+  const first = f.turns[0]
+  expect(f.threads[0].tools.filter(t => t.name.startsWith('ontology_'))).toHaveLength(5)
+  const find = async (query: string) => (await first.call('ontology_search', { query }) as any).items[0]
+  const self = await find('小白白'), message = await find('小蓝方案')
+  const args = { requestId: 'new', expectedVersion: 0, kind: 'Event', predicate: 'participated_in', subject: self.ref, object: message.ref,
+    summary: '主人确认小蓝方案', scopeRef: message.scopeRef, evidence: [{ ref: message.ref, version: message.version, role: 'support' }] }
+  await expect(first.call('ontology_upsert', { ...args, subject: 'invented' })).rejects.toThrow()
+  const { recordId } = await first.call('ontology_upsert', args) as any
+  const owner = (action: string, input: unknown) => f.service.ontologyControl('detail-bot', 'owner', action, input)
+  expect(owner('explain', { recordId })).toMatchObject({ evidence: [expect.objectContaining({ ref: message.ref })] })
+  expect(owner('correct', { requestId: 'fix', recordId, expectedVersion: 1, summary: '确定最终方案为小蓝' })).toMatchObject({ version: 2 })
+  await first.decide('记住了'); first.finish()
+  await until(() => !!f.sent.length)
+  const now = f.send('忘掉刚才对小蓝方案的判断')
+  await until(() => !!f.turns[1])
+  const second = f.turns[1]
+  expect(await second.call('ontology_explain', { recordId })).toMatchObject({ record: { summary: '确定最终方案为小蓝' } })
+  const remove = { requestId: 'remove', recordId, expectedVersion: 2, reason: 'owner_forget' }
+  await expect(second.call('ontology_remove', { ...remove, instructionId: source.id })).rejects.toThrow('owner_required')
+  await second.call('ontology_remove', { ...remove, instructionId: now.id })
+  expect(() => owner('explain', {recordId})).toThrow('not_found')
+  expect(JSON.stringify(owner('graph', {}))).not.toContain('确定最终方案为小蓝')
+  await second.decide('已撤销这条判断，聊天记录仍保留。'); second.finish()
+})
+
 test('detailed Router logs match the actual provider request and committed reply, including a reused session', async () => {
   const f = fixture()
   const first = f.send('待办箱的高度调整了吗')
@@ -78,8 +107,9 @@ test('detailed Router logs match the actual provider request and committed reply
   // The input must already be inspectable while inference is still running.
   const request = f.rows().find(row => row.event === 'request')
   expect(request).toBeDefined()
-  const expectedInstructions = routerInstructions({ hasMessaging: false, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false })
-  const expectedTools = routerTools({ hasMessaging: false, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false })
+  const surface = { ontology: 'managed' as const, hasMessaging: false, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false }
+  const expectedInstructions = routerInstructions(surface)
+  const expectedTools = routerTools(surface)
   expect(request.data.instructions).toBe(f.threads[0].instructions)
   expect(request.data.instructions).toBe(expectedInstructions)
   expect(request.data.instructionsSha256).toBe(createHash('sha256').update(expectedInstructions).digest('hex'))

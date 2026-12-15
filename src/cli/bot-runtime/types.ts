@@ -18,7 +18,13 @@ export type RuntimeUploadRequest =
   | { action: 'finish'; uploadId: string; hash: string }
   | { action: 'cancel'; uploadId: string }
 
+export type RuntimeEngine = 'claude' | 'codex'
+export type WorkerEngine = RuntimeEngine | 'auto' | 'prefer-claude' | 'prefer-codex'
 export interface RuntimeSettings {
+  soul?: string
+  routerEngine?: RuntimeEngine
+  workerEngine?: WorkerEngine
+  workerModel?: string
   communicationMode?: 'open' | 'scoped'
   assistantDetached?: boolean
   botId: string
@@ -34,7 +40,7 @@ export interface RuntimeSettings {
   rounds?: number
 }
 export type RuntimeSettingsPatch = Partial<
-  Pick<RuntimeSettings, 'mode' | 'profile' | 'model' | 'avatarId' | 'scope' | 'exclusions' | 'communicationMode'>
+  Pick<RuntimeSettings, 'soul' | 'routerEngine' | 'workerEngine' | 'workerModel' | 'mode' | 'profile' | 'model' | 'avatarId' | 'scope' | 'exclusions' | 'communicationMode'>
 > & { proactive?: ContactPatch }
 /** Reusable content is separate from the delivery report and belongs to one Bot. */
 export interface ExperienceScope { project?: string; service?: string; os?: string; versionRange?: string | null; version?: string }
@@ -272,6 +278,9 @@ export interface ResultDelivery {
   retryable: boolean
 }
 export interface RuntimeTask {
+  workerEngine?: RuntimeEngine
+  suggestedWorkerEngine?: RuntimeEngine
+  executionEngine?: RuntimeEngine
   /** Computed from durable result replies, independent of execution state. */
   resultDelivery?: ResultDelivery
   /** The immutable real human message which explicitly addressed this Bot for the original work. */
@@ -331,6 +340,8 @@ export interface RuntimeTaskInput {
   attachments?: RuntimeAttachment[]
 }
 export interface RuntimeRun {
+  engine?: RuntimeEngine
+  model?: string
   inputRevision?:number
   sourceRefs?:Array<{id:string;version:number}>
   conversationId?:string
@@ -436,7 +447,7 @@ export interface RuntimeView {
   groupNotices?: import('./group-governance').GroupOwnerNotice[]
   peerApprovals?: import('./group-governance').GroupPeerApproval[]
   roles?: import('./conversations').ConversationRole[]
-  protocol: 1; settings: RuntimeSettings; capabilities: { groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
+  protocol: 1; settings: RuntimeSettings; capabilities: { ontologyProtocol?: 1; engines?: 1; soul?: 1; groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
   proactive?: ContactView
   automations?: RuntimeAutomationItem[]
   cases: RuntimeCase[]; tasks: RuntimeTask[]; inputs: RuntimeTaskInput[]; artifacts: Array<Omit<RuntimeArtifact, 'path'>>
