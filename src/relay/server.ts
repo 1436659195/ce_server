@@ -403,7 +403,23 @@ export function createRelayServer(
     context.role = path === '' || path === '/register' ? 'cli' : path === '/guest' ? 'guest' : 'phone'
     connectionEvent('relay.client_accepted', context)
 
-    if (path === '' || path === '/register') {
+    if (path === '/mobile') {
+      const timer = setTimeout(() => ws.terminate(), 10000)
+      ws.once('close', () => clearTimeout(timer))
+      ws.once('message', data => {
+        clearTimeout(timer)
+        try {
+          const phoneId = hub.joinMobile(ws, data.toString())
+          if (!phoneId) return ws.close(1008, 'invalid mobile proof')
+          wire(ws)
+          ws.send(JSON.stringify({ type: 'joined', phoneId }))
+          hub.mobileReady(ws)
+        } catch {
+          ws.close(1008, 'invalid mobile proof')
+        }
+      })
+      ws.send(JSON.stringify({ type: 'challenge', challenge: hub.mobileChallenge(ws) }))
+    } else if (path === '' || path === '/register') {
       // 注册限流:防匿名 cid 刷。正常 ce 重连复用 cid,远低于上限。
       const ip = req.socket.remoteAddress ?? '?'
       if (!allowRegister(ip)) {

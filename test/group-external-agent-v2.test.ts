@@ -11,7 +11,7 @@ export const seal = (key: Uint8Array, value: unknown) => {
   const n = nacl.randomBytes(24)
   return b64(new Uint8Array([...n, ...nacl.secretbox(new TextEncoder().encode(JSON.stringify(value)), n, key)]))
 }
-export async function externalFixture() {
+export async function externalFixture(direct = false) {
   const dir = mkdtempSync(join(import.meta.dir, '../.tmp-external-'))
   const hub = new Hub(join(dir, 'state.json'), 100, null, join(dir, 'groups.json'))
   const relay = createRelayServer(hub, { guestClientPath: join(import.meta.dir, '../scripts/ce-guest-client.mjs'), hireNaclPath: join(import.meta.dir, '../node_modules/tweetnacl/nacl-fast.min.js'), guestSkillPath: join(import.meta.dir, '../scripts/guest-skill.md') })
@@ -32,7 +32,7 @@ export async function externalFixture() {
     }
     throw new Error('request timed out: ' + op)
   }
-  const { data: { groupId } } = await request('group-create', { meta: { name: '集成群', protocol: 2 }, ownerName: '主人' })
+  const { data: { groupId } } = await request('group-create', { meta: { name: '集成群', protocol: 2, ...(direct ? { kind: 'external-dm' } : {}) }, ownerName: '主人' })
   const issue = async () => (await request('group-agent-code-set', {}, groupId)).data.code
   const api = async (kind: string, body: any) => (await fetch(`${origin}/guest/api/${kind}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json() as Promise<any>
   const snapshot = async () => (await request('group-sync', { afterSeq: 0, markRead: false }, groupId)).data
@@ -55,6 +55,21 @@ export async function externalFixture() {
   }
   return { dir, hub, relay, origin, replies, request, groupId, issue, api, snapshot, rotate, post, key: () => key, close: async () => { await relay.close(); rmSync(dir, { recursive: true, force: true }) } }
 }
+
+test('外部私聊只接受同一助手重连', async () => {
+  const f = await externalFixture(true)
+  try {
+    const pair = { code: await f.issue(), name: '外部', pubKey: b64(nacl.box.keyPair().publicKey) }
+    const joined = await f.api('pair', pair)
+    expect(joined).toMatchObject({ok:true, meta:{kind:'external-dm'}})
+    expect((await f.api('pair', pair)).memberId).toBe(joined.memberId)
+    expect((await f.api('pair', {...pair, pubKey:b64(nacl.box.keyPair().publicKey)})).ok).toBe(false)
+    for (const op of ['group-invite','group-agent-code-set']) expect((await f.request(op, {}, f.groupId)).ok).toBe(false)
+    await f.rotate()
+    await f.post({kind:'text',text:'私聊'})
+    expect((await f.api('sync',{code:pair.code, memberId:joined.memberId})).data.msgs).toHaveLength(1)
+  } finally { await f.close() }
+})
 
 test('v2 HTTP pair fences history, keyslot rotation wakes inbox, atomic kick revokes immediately', async () => {
   const f = await externalFixture()

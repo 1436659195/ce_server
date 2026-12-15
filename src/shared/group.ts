@@ -34,6 +34,7 @@ export type GroupOp =
   | 'group-kick'
   // 手机→relay:签发一次性邀请。payload: {groupId, ttlMs?}。返回 {code, expiresAt}。
   | 'group-invite'
+  | 'group-admission'
   // ce→relay:成员认领邀请(能力证明步:能跑通此调用的才进得来)。payload: GroupJoinReq。
   | 'group-join'
   /** Read only, socket/owner/account scoped recovery of uncertain joins; never returns history or keys. */
@@ -213,6 +214,7 @@ export type GroupPlaintext =
  *  member.pubKey = 成员机身份公钥(b64 X25519):join 后手机把群钥封成密文槽
  *  (group-keyslot-set)经 relay 转交,ce 用身份私钥开槽 —— 群钥全程不经 relay 明文。 */
 export interface GroupJoinReq {
+  admissionId?: string
   memberInvite?: boolean;
   direct?: boolean;
   inviteCode: string;
@@ -293,6 +295,7 @@ export interface GroupBotPurgeReq {
 /** group-invite 的应答(限次邀请:默认 10 用/24h —— 同机多个 agent 可共用一条 setup 消息)。
  *  用完/过期即焚。 */
 export interface GroupInvite {
+  review?: { id: string; inviter: string; name: string; approved: boolean; byCode: boolean }
   direct?: true;
   memberInvite?: true;
   invitedPhoneId?: string;

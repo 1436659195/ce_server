@@ -124,7 +124,7 @@ export class RelayMessagingEventsController {
    case 'group-control-bootstrap':{await owns();const state=p.state as RoomControlState,known=this.options.ctx.roomState?.(roomId);if(state.ownerId!==ownerId||state.roomId!==roomId||known&&(JSON.stringify([...known.members].sort())!==JSON.stringify([...state.members].sort())||known.ownerId!==state.ownerId))throw new Error('forbidden');const next=await this.bindMemberOwners(state,known);await this.options.ctx.onControlCommitted?.(next);return this.control.createRoom(owner(),next,String(p.opId))}
    case 'group-control-commit':{await owns();const current=await this.control.room(roomId),next=await this.bindMemberOwners(p.next,current);await this.options.ctx.onControlCommitted?.(next);return this.control.commitRoom(owner(),{opId:String(p.opId),roomId,expectedVersion:Number(p.expectedVersion),next})}
    case 'group-control-leave':{
-    if(Object.keys(p).some(key=>!['accountId','expectedVersion','opId','requestAuth'].includes(key))||typeof p.accountId!=='string'||!p.accountId||typeof p.opId!=='string'||!p.opId||p.opId.length>256||!Number.isSafeInteger(p.expectedVersion)||p.expectedVersion<1)throw new Error('invalid_self_leave')
+    if(Object.keys(p).some(key=>!['accountId','expectedVersion','opId','requestAuth','retired'].includes(key))||typeof p.accountId!=='string'||!p.accountId||typeof p.opId!=='string'||!p.opId||p.opId.length>256||!Number.isSafeInteger(p.expectedVersion)||p.expectedVersion<1)throw new Error('invalid_self_leave')
     const committed=await this.control.roomCommit(roomId),room=committed?.state
     if(!room)throw new Error('room_control_required')
     // Never use socket membership as a substitute for possession of this account's key.
@@ -138,6 +138,7 @@ export class RelayMessagingEventsController {
     const memberOwners={...room.memberOwners as Record<string,string>},memberProfiles={...room.memberProfiles as Record<string,unknown>}
     delete memberOwners[p.accountId];delete memberProfiles[p.accountId]
     const next={...room,version:room.version+1,membershipEpoch:room.membershipEpoch+1,members:room.members.filter(id=>id!==p.accountId),memberOwners,...(room.memberProfiles?{memberProfiles}:{}),keyRotationRequired:true}
+    if (p.retired === true && !profile?.human) Object.assign(next, { retiredMembers: [...new Set([...(room.retiredMembers as string[] ?? []), p.accountId])] })
     const opId=`self_leave_${createHash('sha256').update(JSON.stringify([roomId,p.accountId,p.opId])).digest('hex')}`
     const result=await this.control.commitRoom(room.ownerId,{opId,roomId,expectedVersion:p.expectedVersion,next})
     await this.options.ctx.onControlCommitted?.(result.state)

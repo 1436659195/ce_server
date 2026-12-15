@@ -58,8 +58,13 @@ test('two relays learn only accepted member invitations and restore both directi
       expect((await guest.call('group-sync', {}, room)).ok).toBe(false)
       expect(host.hub.groups!.hasVisitor(room, guest.id)).toBe(false)
       expect(guest.hub.groups!.learnedRooms(guest.id, host.id)).toEqual([])
-      expect((await enter(invite)).ok).toBe(true)
-      expect((await enter(invite)).ok).toBe(true)
+      expect((await enter(invite)).data.pending).toBe(true)
+      expect(guest.hub.groups!.learnedRooms(guest.id, host.id)).toEqual([])
+      const reviewId = (await host.call('group-admission', { action: 'list' })).data.items[0].id
+      await host.call('group-admission', { action: 'approve', reviewId }, room)
+      const pending = (await guest.call('group-admission', { action: 'list', domain: host.id })).data.items[0]
+      expect((await guest.call('group-join', { memberInvite: true, inviteCode: pending.code, admissionId: pending.id, member })).ok).toBe(true)
+      expect((await enter(pending.code)).ok).toBe(true)
       expect(guest.hub.groups!.learnedRooms(guest.id, host.id)).toEqual([room])
       expect(host.hub.groups!.hasVisitor(room, guest.id)).toBe(true)
     }
@@ -79,6 +84,33 @@ test('two relays learn only accepted member invitations and restore both directi
     rmSync(dir, {recursive:true, force:true})
   }
 }, 15000)
+
+test('a remote friend can close an encrypted direct room and sync its final state', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'direct-relay-'))
+  const key = randomBytes(32).toString('base64')
+  const host = await relay(dir, 'A'), guest = await relay(dir, 'B')
+  try {
+    host.hub.configureFederation({ domain: host.id, peers: [{ domain: guest.id, key, autoJoin: true }] })
+    guest.hub.configureFederation({ domain: guest.id, peers: [{ domain: host.id, key, url: host.url, autoJoin: true }] })
+    const room = (await host.call('group-create', {
+      meta: { name: crypto.randomUUID(), protocol: 2, kind: 'person-dm' }, ownerName: '甲',
+    })).data.groupId
+    const invite = { memberInvite: true, direct: true }
+    const inviteCode = (await host.call('group-invite', invite, room)).data.code
+    const member = { name: '乙', protocol: 2, pubKey: randomBytes(32).toString('base64') }
+    expect((await guest.call('group-join', { ...invite, inviteCode, member })).ok).toBe(true)
+    expect((await guest.call('group-direct-close', {}, room)).ok).toBe(true)
+    for (const user of [host, guest]) {
+      const sync = await user.call('group-sync', { markRead: false }, room)
+      expect(sync.data.meta).toMatchObject({ kind: 'person-dm', directClosed: true })
+      expect(sync.data.members).toHaveLength(2)
+    }
+  } finally {
+    await guest.close()
+    await host.close()
+    rmSync(dir, {recursive:true, force:true})
+  }
+})
 
 test('federation defaults off, restricts rooms and retains the previous routes after a bad reload', () => {
   const dir = mkdtempSync(join(tmpdir(), 'relay-federation-'))
