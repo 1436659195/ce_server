@@ -9,7 +9,16 @@ import { CodexToolOutput, type CodexActiveTurn, type CodexToolCall, type CodexTo
 import type { WorkerAccessMode } from './worker-policy'
 import { cliVersion, compatibilityKey, rememberCompatible, requireCliOptions, RuntimeCompatibilityError, runtimeFailure, wasCompatible } from './compatibility'
 
+function claudeFailure(message: Extract<SDKMessage, { type: 'result' }>) {
+  if (message.subtype !== 'success') return runtimeFailure('Claude Code', message.errors?.join('\n'))
+  const status = message.api_error_status
+  if (status === 403) return runtimeFailure('Claude Code', '', 'Claude Code 请求被拒绝，请核对模型访问权限')
+  if (status === 404) return runtimeFailure('Claude Code', '', 'Claude Code 找不到模型或接口，请核对模型名称和服务地址')
+  return runtimeFailure('Claude Code', status === 401 || status === 429 ? String(status) : message.result)
+}
+
 interface Options {
+  guest?: boolean
   cwd: string; model?: string; effort?: 'low' | 'medium' | 'high'; executable?: string
   accessMode?: WorkerAccessMode
   onToolCall(call: CodexToolCall): Promise<unknown>
@@ -177,7 +186,7 @@ export class ClaudeRuntime {
       this.conversation = (this.options.query ?? query)({ prompt: this.inputs, options: {
         cwd: this.options.cwd, pathToClaudeCodeExecutable: this.executable, abortController: this.abort,
         ...(fullAccess ? { tools: { type: 'preset' as const, preset: 'claude_code' as const }, settingSources: ['user', 'project', 'local'] as SDKOptions['settingSources'], sandbox: { enabled: false } }
-          : { tools: [], allowedTools: [], settingSources: [], strictMcpConfig: true, skills: [], agents: {}, plugins: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} } }),
+          : { tools: [], allowedTools: [], settingSources: !this.options.guest && process.env.CE_CLAUDE_USER_SETTINGS === '1' ? ['user'] : [], strictMcpConfig: true, skills: [], agents: {}, plugins: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} } }),
         mcpServers: { ce_runtime: createSdkMcpServer({ name: 'ce_runtime', version: '1', tools }) },
         canUseTool: async (name, input) => this.initVerified && (fullAccess || allowed.has(name)) && !!this.active && !this.closing && !this.active.interrupted
           ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '数字人只能使用当前宿主明确授权的工具' },
@@ -208,7 +217,7 @@ export class ClaudeRuntime {
         if (message.type === 'user' && message.uuid) this.active?.pendingInputs.delete(message.uuid)
         if (message.type === 'result') {
           if (!this.initVerified) {
-            if (message.subtype !== 'success' || message.is_error) throw runtimeFailure('Claude Code', 'errors' in message ? message.errors.join('\n') : '')
+            if (message.subtype !== 'success' || message.is_error) throw claudeFailure(message)
             throw new RuntimeCompatibilityError(`Claude Code ${this.version} 缺少经过验证的初始化信息，未接受本轮结果`)
           }
           this.finishResult(message)
@@ -251,8 +260,7 @@ export class ClaudeRuntime {
           }
         : undefined
     turn.resolve({ id: turn.id, status: turn.interrupted ? 'interrupted' : failed ? 'failed' : 'completed',
-      ...(failed ? { error: { message: runtimeFailure('Claude Code', 'errors' in message ? message.errors.join('\n') : '').message } } : {}),
-      ...(message.subtype === 'success' ? { items: [{ type: 'agentMessage', text: message.result }] } : {}),
+      ...(failed ? { error: { message: claudeFailure(message).message } } : { items: [{ type: 'agentMessage', text: message.result }] }),
       ...(usage ? { usage } : {}) })
   }
   private fail(error: Error): void { clearTimeout(this.initTimer); this.initVerified = false; this.failure ??= error; const turn = this.active; this.active = undefined; turn?.reject(error); this.inputs.end(); this.conversation?.close() }

@@ -52,6 +52,30 @@ export class MessengerStore {
   private put(table: string, id: string, value: unknown): void { this.db.query(`INSERT INTO ${table}(id,body) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(id, this.codec.encode(value)) }
   upsertAccount(account: MessagingAccount): MessagingAccount { if (!account.id || !account.name) throw new Error('invalid_account'); this.put('accounts', account.id, account); return structuredClone(account) }
   account(id: string): MessagingAccount | undefined { return this.get('accounts', id) }
+  purgeClosedAccount(id: string, dm?: string): void {
+    this.transaction(() => {
+      const account = this.account(id)
+      if (!account) return
+      if (!account.disabled) throw new Error('account_still_active')
+      const remove = this.db.query('DELETE FROM settings WHERE id=?')
+      for (const key of ['bindings','device-keys','join-intents','account-purge','event-floor']) remove.run(`${key}:${id}`)
+      for (const {room_id} of this.db.query('SELECT room_id FROM memberships WHERE account_id=?').all(id) as {room_id:string}[]) {
+        for (const key of ['device-authorization','leave-intent','read-pending']) remove.run(`${key}:${id}:${room_id}`)
+      }
+      for (const table of ['coverage','event_log','transport_outbox','read_state','legacy_aliases','account_visibility','memberships']) {
+        this.db.query(`DELETE FROM ${table} WHERE account_id=?`).run(id)
+      }
+      if (dm && !this.db.query('SELECT 1 FROM memberships WHERE room_id=?').get(dm)) {
+        this.db.query('DELETE FROM messages WHERE room_id=? AND NOT EXISTS (SELECT 1 FROM account_visibility WHERE ref=messages.ref)').run(dm)
+        if (!this.db.query('SELECT 1 FROM messages WHERE room_id=?').get(dm)) {
+          this.db.query('DELETE FROM rooms WHERE id=?').run(dm)
+          for (const key of ['keys','signed-room','signed-gaps']) remove.run(`${key}:${dm}`)
+          this.saveSetting(`legacy-closed-room:${dm}`, true)
+        }
+      }
+      this.upsertAccount({ id, ownerId: account.ownerId, name: id, createdAt: 0, disabled: true })
+    })
+  }
   accounts(): MessagingAccount[] { return (this.db.query('SELECT body FROM accounts ORDER BY rowid').all() as Array<{ body: string }>).map(r => this.codec.decode<MessagingAccount>(r.body)) }
   private assertAccount(id: string): MessagingAccount { const account = this.account(id); if (!account || account.disabled) throw new Error('account_unavailable'); return account }
   upsertRoom(room: MessagingRoom): MessagingRoom { if (!room.id || !room.name) throw new Error('invalid_room'); this.put('rooms', room.id, room); return structuredClone(room) }
@@ -294,5 +318,23 @@ export class MessengerStore {
   saveMigrationCheckpoint(checkpoint: MigrationCheckpoint): void { this.put('migration_checkpoints',checkpoint.id,checkpoint) }
   setting<T>(id: string): T | undefined { return this.get('settings',id) }
   saveSetting(id: string, value: unknown): void { this.put('settings',id,value) }
+  transferHistory(accountId: string, roomId: string) {
+    this.assertAccount(accountId)
+    const rows = this.db.query<{ref:string;reason:ReadReason|null},string[]>(
+      'SELECT v.ref,r.reason FROM account_visibility v JOIN messages m ON v.ref=m.ref LEFT JOIN read_state r ON v.ref=r.ref AND v.account_id=r.account_id WHERE v.account_id=? AND m.room_id=? ORDER BY m.rowid'
+    ).all(accountId,roomId)
+    return rows.flatMap(({ref,reason}) => {
+      const message = this.visibleMessage(accountId,ref)
+      return message ? [{message,reason}] : []
+    })
+  }
+
+  restoreHistory(accountId: string, roomId: string, history: ReturnType<MessengerStore['transferHistory']>) {
+    for (const {message,reason} of history) {
+      if (message.roomId !== roomId) throw Error('迁移消息不属于本会话')
+      this.putMessage(message,{accountIds:[accountId]})
+      if (reason) this.db.query('INSERT OR IGNORE INTO read_state(account_id,ref,reason,read_at) VALUES(?,?,?,?)').run(accountId,message.ref,reason,this.now())
+    }
+  }
   createRef(): string { return `msg_${randomUUID()}` }
 }

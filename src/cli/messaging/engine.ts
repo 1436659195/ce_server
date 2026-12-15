@@ -15,7 +15,7 @@ import { verifyDeviceAuthorization,verifyMessagingEvent,verifyMessagingRequest,s
 import { mergeMessagingSyncResults,type MessagingRelayPool } from './relay-pool'
 import {createKeyPackage,acceptOfflineInvite,type OfflineInvite,type KeyPackageLite} from '../../shared/key-packages'
 
-export interface MessagingRoomBinding { memberId: string; groupName: string; meta?: GroupMeta; members?: GroupMember[]; syncSeq?: number; messengerApiVersion?: number; active?: boolean;signedOnly?:boolean }
+export interface MessagingRoomBinding { memberId: string; groupName: string; meta?: GroupMeta; members?: GroupMember[]; syncSeq?: number; baseSeq?: number; messengerApiVersion?: number; active?: boolean;signedOnly?:boolean }
 export interface MessagingIdentity { account: MessagingAccount; groups: Record<string, MessagingRoomBinding> }
 export interface MessengerEngineOptions {
   cid: string; privateKey: Uint8Array; publicKey: Uint8Array; directory: string
@@ -117,6 +117,10 @@ export class MessengerEngine implements MessengerPort {
     const member = binding.members?.find(m => m.memberId === binding.memberId)
     this.store.setMembership({ accountId, roomId, memberId: binding.memberId, active: binding.active !== false,keyEpoch:binding.meta?.keyEpoch, fromSeq: member?.historyFromSeq ?? 0, windows: member?.membershipWindows?.map(w => ({ fromSeq: w.fromSeq, toSeq: w.toSeq })) })
     this.store.upsertRoom({ ...this.store.room(roomId), id: roomId, name: binding.meta?.name || binding.groupName || this.store.room(roomId)?.name || roomId })
+  }
+  importBinding(accountId: string, roomId: string, binding: MessagingRoomBinding) {
+    if (this.store.setting(`signed-room:${roomId}`)) throw Error('签名会话不支持迁移')
+    this.bind(accountId,roomId,binding)
   }
   setKey(roomId: string, key: Uint8Array | string, epoch?: number): void {
     const bytes = typeof key === 'string' ? Buffer.from(key, 'base64') : key
@@ -233,6 +237,10 @@ export class MessengerEngine implements MessengerPort {
     const authorMember=accounts.flatMap(account=>this.identity(account.id).groups[roomId]?.members??[]).find(member=>member.memberId===wire.from.memberId)
     const sentAt='sentAt'in plaintext&&typeof plaintext.sentAt==='number'&&Number.isFinite(plaintext.sentAt)?plaintext.sentAt:wire.ts
     const message: MessagingMessage = { ref, roomId, seq: wire.seq, timestamp: sentAt, authorAccountId: author?.id ?? wire.from.botId ?? (wire.from.human?authorMember?.phoneId:undefined) ?? wire.from.memberId, authorMemberId: wire.from.memberId, authorName: wire.from.name, text: plaintext.text, ...(quote ? { quote } : {}), ...('application' in plaintext && isMessagingApplication(plaintext.application) ? { application: plaintext.application } : {}), ...(attachments ? { attachments } : {}), ...(wire.opKey ? { opKey: wire.opKey } : {}), ...(encryptedReplyTo ? {replyTo:encryptedReplyTo} : wire.replyTo ? { replyTo: `${roomId}:${wire.replyTo}` } : {}), ...(encryptedMentions.length ? {mentions:encryptedMentions} : wire.mentions?.length ? { mentions: wire.mentions } : {}), ...(wire.keyEpoch !== undefined ? { keyEpoch: wire.keyEpoch } : {}), transport: wire }
+    if (wire.from.human && !authorMember) {
+      const prior = this.store.message(ref)
+      if (prior?.authorMemberId === wire.from.memberId && (prior.transport as GroupStoredMsg | undefined)?.ct === wire.ct) message.authorAccountId = prior.authorAccountId
+    }
     const linked = accounts.find(account => this.store.resolveAlias({ sourceSystem: 'relay', accountId: account.id, roomId, legacyId: `${roomId}:${wire.seq}` })) ?? accounts[0]
     const reconciled = this.store.reconcileLegacyMessage(linked.id, roomId, wire.seq, message, { accountIds: accounts.map(a => a.id), aliases: accounts.flatMap(account => [{ sourceSystem: 'relay', accountId: account.id, roomId, legacyId: `${roomId}:${wire.seq}` }, { sourceSystem: 'app', accountId: account.id, roomId, legacyId: `seq_${wire.seq}` }]) })
     this.publish(reconciled.events)
@@ -294,6 +302,7 @@ export class MessengerEngine implements MessengerPort {
   }
   private async leaveRoom(accountId: string, roomId: string): Promise<void> {
     const binding = this.binding(accountId, roomId)
+    const retirement = this.store.setting(`account-purge:${accountId}`) ? { retired: true } : {}
     let committed = this.store.setting<{ state: SignedRoomState; controlIndex: number }>(`signed-room:${roomId}`)
     if (binding.signedOnly || committed) {
       const intentKey = `leave-intent:${accountId}:${roomId}`
@@ -315,7 +324,8 @@ export class MessengerEngine implements MessengerPort {
         this.store.saveSetting(intentKey, intent)
       }
       if (intent.memberId !== binding.memberId) throw new Error('leave_identity_conflict')
-      let result = await this.requestAs(accountId, 'group-control-leave', roomId, { accountId: intent.memberId, expectedVersion: intent.expectedVersion, opId: intent.opId })
+      const leave = (i: SignedLeaveIntent) => this.requestAs(accountId, 'group-control-leave', roomId, { accountId: i.memberId, expectedVersion: i.expectedVersion, opId: i.opId, ...retirement })
+      let result = await leave(intent)
       if (!result.ok && result.error?.code === 'control_version_conflict') {
         committed = this.result(await this.requestAs(accountId, 'group-control-get', roomId, { accountId: binding.memberId }))
         if (!committed?.state) throw new Error('signed_control_state_missing')
@@ -325,7 +335,7 @@ export class MessengerEngine implements MessengerPort {
         // The old version can no longer commit; its operation ID must not name this mutation.
         intent = { ...intent, opId: `leave_${randomBytes(16).toString('hex')}`, expectedVersion: committed.state.version }
         this.store.transaction(() => { this.store.saveSetting(`signed-room:${roomId}`, committed); this.store.saveSetting(intentKey, intent) })
-        result = await this.requestAs(accountId, 'group-control-leave', roomId, { accountId: intent.memberId, expectedVersion: intent.expectedVersion, opId: intent.opId })
+        result = await leave(intent)
       }
       const left = this.result(result) as { state: SignedRoomState; controlIndex: number }
       if (!left.state || left.state.members.includes(binding.memberId)) throw new Error('self_leave_unconfirmed')
@@ -336,7 +346,7 @@ export class MessengerEngine implements MessengerPort {
       })
       return
     }
-    const result = await this.request('group-leave', roomId, { memberId: binding.memberId })
+    const result = await this.request('group-leave', roomId, { memberId: binding.memberId, ...retirement })
     if (!result.ok && !['not_member', 'no_group'].includes(result.error?.code ?? '')) this.result(result)
     this.bind(accountId, roomId, { ...binding, active: false })
   }
@@ -405,6 +415,7 @@ export class MessengerEngine implements MessengerPort {
     if (binding.active === false) return
     if(binding.signedOnly||this.options.relayPool?.supportsRequests&&this.store.setting(`signed-room:${roomId}`)){await this.syncSignedRoom(accountId,roomId);await this.flushReadReceipts(accountId,roomId);return}
     const knownGaps=this.store.room(roomId)?.gaps??[]
+    const gaps: Array<{from:number;to?:number}> = []
     let afterSeq = Math.min(binding.syncSeq??0,...knownGaps.map(g=>Math.max(0,g.from-1))), high: number | undefined,eventProtocol=false
     do {
       const data = this.result(await this.request('group-sync', roomId, { groupId: roomId, memberId: binding.memberId, afterSeq, limit: 200, markRead: false, readMode: 'explicit', storageVersion: 1 })) as { msgs: GroupStoredMsg[]; seq: number; baseSeq?: number; historyIncomplete?: boolean; gaps?:Array<{from:number;to?:number}>;meta: GroupMeta; members: GroupMember[]; messengerApiVersion?: number;messagingEventVersion?:number }
@@ -415,16 +426,23 @@ export class MessengerEngine implements MessengerPort {
         if (capabilities.ok) this.announcedCapabilities.add(capabilityKey)
       }
       high ??= data.seq
-      this.bind(accountId, roomId, { ...binding, meta: data.meta, members: data.members, messengerApiVersion: data.messengerApiVersion })
+      this.bind(accountId, roomId, { ...binding, meta: data.meta, members: data.members, baseSeq: data.baseSeq, messengerApiVersion: data.messengerApiVersion })
       const oldRoom = this.store.room(roomId)!
-      if (data.historyIncomplete && (data.baseSeq ?? 1) > Math.max(1, this.store.membership(accountId, roomId)?.fromSeq ?? 1)) this.store.upsertRoom({ ...oldRoom, incomplete: true, gaps: [{ from: afterSeq + 1, to: data.baseSeq! - 1 }] })
+      if (data.gaps?.length) gaps.push(...data.gaps)
+      else if (data.historyIncomplete && data.baseSeq && data.baseSeq > Math.max(afterSeq + 1, this.store.membership(accountId, roomId)?.fromSeq ?? 1)) gaps.push({ from: afterSeq + 1, to: data.baseSeq - 1 })
       for (const message of data.msgs.filter(m => m.seq <= high!)) {
-        // Missing keys stop the cursor: a later key delivery must be able to replay the message.
-        if (!message.revokedAt) { try { this.key(roomId, message.keyEpoch) } catch { throw new Error('key_unavailable') } }
-        if (!this.ingest(roomId, message)) throw new Error('invalid_ciphertext')
+        if (!this.ingest(roomId, message)) {
+          if (!message.keyEpoch || message.keyEpoch >= (data.meta.keyEpoch ?? 0)) {
+            this.key(roomId, message.keyEpoch)
+            throw new Error('invalid_ciphertext')
+          }
+          const prior = gaps.at(-1)
+          if (prior && prior.to === message.seq - 1) prior.to = message.seq
+          else gaps.push({ from: message.seq, to: message.seq })
+        }
         afterSeq = Math.max(afterSeq, message.seq)
       }
-      if(data.gaps?.length)this.store.upsertRoom({...this.store.room(roomId)!,incomplete:true,gaps:data.gaps})
+      if(gaps.length)this.store.upsertRoom({...oldRoom,incomplete:true,gaps})
       else if(!data.historyIncomplete&&afterSeq>=high!)this.store.upsertRoom({...this.store.room(roomId)!,incomplete:false,gaps:[]})
       binding = this.binding(accountId, roomId)
       this.bind(accountId, roomId, { ...binding, syncSeq: afterSeq })
@@ -529,13 +547,13 @@ export class MessengerEngine implements MessengerPort {
       this.store.saveSetting(key, pending)
       return state
     })
-    try { await this.flushReadReceipts(ctx.accountId, coverage.roomId) } catch { /* local receipt is durable and retried after sync */ }
+    await this.flushReadReceipts(ctx.accountId, coverage.roomId)
     return state
   }
   private async flushReadReceipts(accountId: string, roomId: string): Promise<void> {
     const key = `read-pending:${accountId}:${roomId}`, active = this.readFlushing.get(key)
     if (active) return active
-    const promise = this.drainReadReceipts(accountId, roomId, key)
+    const promise = this.drainReadReceipts(accountId, roomId, key).catch(() => {})
     this.readFlushing.set(key, promise)
     try { await promise } finally { this.readFlushing.delete(key) }
   }
@@ -548,7 +566,11 @@ export class MessengerEngine implements MessengerPort {
       const item = pending.find(p=>p.eventIds?.length||binding.messengerApiVersion===1)
       if(!item)break
       if(item.eventIds?.length)this.result(await this.requestAs(accountId,'group-event-ack',roomId,{accountId:binding.memberId,eventIds:item.eventIds,reason:item.reason??'context_read'}))
-      else this.result(await this.request('group-ack', roomId, { groupId: roomId, memberId: binding.memberId, readMode: 'explicit', upToSeq: 0, seqs: item.seqs, reason: item.reason ?? 'context_read' }))
+      else {
+        const first = Math.max(binding.baseSeq ?? 1, this.store.membership(accountId, roomId)?.fromSeq ?? 1)
+        const seqs = item.seqs.filter(seq => seq >= first)
+        if (seqs.length) this.result(await this.request('group-ack', roomId, { groupId: roomId, memberId: binding.memberId, readMode: 'explicit', upToSeq: 0, seqs, reason: item.reason ?? 'context_read' }))
+      }
       this.store.transaction(() => {
         const current = this.store.setting<typeof pending>(key) ?? []
         const index=current.findIndex(p=>p.id===item.id);if(index>=0)current.splice(index,1)

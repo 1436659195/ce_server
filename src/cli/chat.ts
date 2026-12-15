@@ -10,6 +10,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs'
 import { join, resolve, relative, isAbsolute, sep } from 'node:path'
 import { open, seal } from '../shared/crypto'
+import { answerGuest } from './hire-answer'
 import {
   GROUP_LIMITS,
   type GroupEnvelope,
@@ -45,6 +46,7 @@ import type { SignedMessagingEvent } from '../shared/messaging-event'
 
 import { deliverAccountMessage } from './bot-runtime/chat-delivery'
 import { messagingActions, revokeExecutorCredentials } from './messaging/local-api'
+import { migrateBot, type MigrationRequest } from './bot-migration'
 
 type BotMemberIdentity = GroupMember
 type BotPolicyResult = { ok: boolean; data?: BotPolicyInfo; error?: string }
@@ -97,7 +99,8 @@ interface BotRetirement {
 type BotExecutionSession = { platform: string; id: string }
 type BotRetireResult = { ok: boolean; data?: { retired: true; purged?: true; dmGroupId?: string; dmMemberId?: string }; error?: string }
 
-interface AgentRec {
+export interface AgentRec {
+  importedBy?: string
   /** 新 BOT 与来源 Agent 的运行上下文分离；legacy join 不设置此标记。 */
   bot?: { id?: string; sourceSessionId: string; executionSessions?: BotExecutionSession[]; computers?: StoredRemoteComputer[]; dmGroupId?: string; policy?: StoredBotPolicy; onboarding?: DigitalPersonState; retirement?: BotRetirement }
   platform?: string
@@ -145,6 +148,7 @@ export interface HireRec {
   accountedRuns: number
   /** Token 配额无法可靠计量时暂停，避免代理省略 usage 导致无限执行。 */
   meteringUnavailable?: boolean
+  lastGuestSeq?: number
   /** 超额/到期提示上次发出的时间(6h 一条,防刷屏)。 */
   noticeAt?: number
 }
@@ -166,6 +170,7 @@ export interface ChatMsg {
 const RPC_TIMEOUT_MS = 10_000
 
 export interface ChatHubOpts {
+  answerGuest?: typeof answerGuest
   messagingHost?: MessagingHost
   primaryRelayUrl?: string
   /** 本机被控机标识(identity.cid;join 时作 member.machineId,relay 鉴权依据)。 */
@@ -248,6 +253,7 @@ export interface GroupAgentRunner {
 }
 
 export class ChatHub {
+  private guestQuestions = new Map<string, AbortController>()
   readonly communication: MessagingHost
   get messenger() { return this.communication.engine }
   get attachmentTransport() { return this.communication.attachmentTransport }
@@ -262,6 +268,25 @@ export class ChatHub {
   private unsubscribeCommunication?: () => void
   private unsubscribeControl?: () => void
   private runtime?: BotRuntimeService
+  private readonly moving = new Set<string>()
+  async botMigrate(request: MigrationRequest, owner: string) {
+    const botId = (request?.action==='stage' ? request.bundle?.botId : request?.action==='activate' ? request.receipt?.botId : request?.botId) ?? ''
+    if (this.moving.has(botId)) return {ok:false,error:'迁移处理中，请稍后重试'}
+    this.moving.add(botId)
+    try {
+      if (!owner) throw Error('需要已认证手机')
+      if (request.action === 'identity') return {ok:true,data:{cid:this.opts.cid}}
+      if (!this.runtime) throw Error('数字人服务未启用')
+      const data = await migrateBot(request, {
+        owner, cid:this.opts.cid, pubKey:Buffer.from(this.opts.pubKey).toString('base64'),
+        runtime:this.runtime, im:this.messenger, agents:this.state.agents,
+        save:() => this.save(true), path:join(this.opts.statePath,'..','migrated'),
+        busy: id => this.executorUnbindings.has(id) || Object.values(this.state.hires).some(h=>h.botId===id),
+      })
+      return {ok:true,data}
+    } catch (error) { return {ok:false,error:(error as Error).message} }
+    finally { this.moving.delete(botId) }
+  }
   private remoteApprovals?:RemoteApprovalStore
   private state: ChatState = { v: 1, keys: {}, agents: {}, hires: {} }
   /** reqId → 等待中的应答(群操作是 relay req/resp,与 RPCReq 同款关联法)。 */
@@ -310,7 +335,7 @@ export class ChatHub {
 
   digitalPersonActive(id: string): boolean {
     const rec = this.resolveBot(id)
-    return !!rec?.bot && !rec.bot.retirement && (!rec.bot.onboarding || rec.bot.onboarding.status === 'ready') && !this.executorUnbindings.has(id)
+    return !!rec?.bot && !rec.bot.retirement && (!rec.bot.onboarding || rec.bot.onboarding.status === 'ready') && !this.executorUnbindings.has(id) && !this.messenger.store.setting(`move-frozen:${rec.bot.id}`)
   }
 
   /** 本机权威 Bot 信息；显示名仅用于首次定位，持久 ID 不随名字改变。 */
@@ -319,6 +344,7 @@ export class ChatHub {
     if (!entry) throw new Error('找不到本地 Bot')
     const [name, rec] = entry; const policy = rec.bot?.policy
     if (!rec.bot || rec.bot.retirement || !policy || !rec.cwd) throw new Error('Bot 未配置 owner 权限或已注销')
+    if (this.messenger.store.setting(`move-frozen:${rec.bot.id}`)) throw Error('数字人已迁移或正在迁移')
     if (!rec.bot.id) { rec.bot.id = randomUUID(); this.save(true) }
     return { botId: rec.bot.id, name, groupId: rec.bot.dmGroupId ?? Object.keys(this.groupsOf(rec))[0], ownerPhoneId: policy.ownerPhoneId, sourceCwd: rec.cwd, directory: resolveBotDirectory(rec.cwd, policy.permissions), permissions: fullAccessPermissions(policy.permissions), policyRevision: policy.revision, commandSandbox: false, workerAccessMode: 'full-access', platform: rec.platform ?? 'claude' , ...(rec.bot.computers?.length ? { computers: rec.bot.computers.map(c => ({ ...(c.collaboration ? { collaboration: c.collaboration } : {}), id: c.id, label: c.label, directory: c.directory, directoryAbs: c.directoryAbs, ...(c.platform ? { platform: c.platform } : {}) })) } : {}) }
   }
@@ -604,8 +630,14 @@ export class ChatHub {
     this.unsubscribeCommunication = this.messenger.subscribe(event => {
       if (event.kind !== 'message' || !event.messageRef) return
       const rec = this.resolveBot(event.accountId)
-      if (!rec || rec.bot || this.replayingHistory) return
+      if (!rec || this.replayingHistory) return
       const message = this.messenger.store.visibleMessage(event.accountId, event.messageRef)
+      if (rec.bot) {
+        if (message && this.state.hires[message.roomId]?.botId === event.accountId) {
+          void this.guestQuestion(event.accountId, message).catch(() => {})
+        }
+        return
+      }
       if (message) {
         if (message.attachments?.some(isBlindAttachment)) void this.communication.prepareIncomingAttachments(event.accountId, message.roomId, message).then(prepared => { if (!this.messenger.store.visibleMessage(event.accountId, message.ref)?.revokedAt) this.deliverMessagingAccount(event.accountId, prepared) }).catch(() => {})
         else this.deliverMessagingAccount(event.accountId, message)
@@ -961,11 +993,59 @@ export class ChatHub {
   // ─── 雇佣网关(2026-11-19):配额闸 + 计量(ce 是唯一执行点,relay 只展示)────────────
 
   /** 雇佣配额闸:投递前查账。返回 null=放行;字符串=拒因(顺带发房间 system 提示)。 */
+  private async guestQuestion(id: string, message: MessagingMessage) {
+    const room = message.roomId, hire = this.state.hires[room]
+    const wire = message.transport as GroupStoredMsg | undefined
+    if (!hire || hire.botId !== id || !wire?.from?.human || !wire.from.guest || !message.text.trim() || message.application || message.revokedAt) return
+    if (!Number.isSafeInteger(wire.seq) || wire.seq <= (hire.lastGuestSeq ?? 0)) return
+    const rec = this.state.agents[hire.agent]
+    const binding = this.messenger.identity(id).groups[room]
+    if (!binding?.meta?.createdBy || binding.meta.protocol === 2 || binding.meta.createdBy !== rec?.bot?.policy?.ownerPhoneId) return
+    const active = () => this.state.hires[room] === hire && rec?.bot?.id === id && this.digitalPersonActive(id)
+      && this.runtime?.store.settings(id).mode === 'router-worker' && !this.messenger.store.setting(`executor-detached:${id}`)
+      && this.messenger.store.membership(id, room)?.active
+      && this.messenger.store.visibleMessage(id, message.ref)?.text === message.text
+    if (!active()) return
+    const reply = async (text: string) => {
+      if (active()) await this.opSend(hire.agent, rec, { groupId: room, text: text.slice(0, GROUP_LIMITS.plaintextMaxChars), opKey: 'guest_' + message.ref })
+    }
+    if (this.guestQuestions.has(room)) return reply('上一条消息仍在处理中，请稍后再发。')
+    const denied = this.hireGate(hire)
+    if (denied) return reply(denied)
+    const platform = rec.platform
+    if (platform !== 'codex' && platform !== 'claude') return reply('当前模型暂不支持临时问答')
+    const controller = new AbortController()
+    this.guestQuestions.set(room, controller)
+    const limit = Math.min(120000, (hire.quota.expiresAt ?? Infinity) - Date.now())
+    const timer = setTimeout(() => controller.abort(), limit)
+    try {
+      hire.lastGuestSeq = wire.seq
+      hire.used.runs++
+      hire.meteringUnavailable = true
+      this.save(true)
+      const result = await (this.opts.answerGuest ?? answerGuest)({
+        text: message.text, signal: controller.signal, platform, executable: this.opts.botCliPaths?.[platform],
+      }).catch(() => undefined)
+      if (this.state.hires[room] !== hire) return
+      const tokens = result?.tokens
+      if (tokens && Number.isSafeInteger(tokens) && tokens > 0) {
+        hire.used.tokens += tokens
+        delete hire.meteringUnavailable
+      }
+      this.save(true)
+      if (controller.signal.aborted || hire.quota.expiresAt && Date.now() >= hire.quota.expiresAt) return
+      await reply(result?.text || '临时问答暂时不可用，请联系分享人检查模型和额度。')
+    } finally {
+      clearTimeout(timer)
+      this.guestQuestions.delete(room)
+    }
+  }
+
   private hireGate(h: HireRec): string | null {
     this.accountTwinUsage(h)
     if (h.meteringUnavailable) return '模型未返回用量，租赁已暂停，请联系主人检查模型服务'
     const q = h.quota
-    if (q.expiresAt && Date.now() > q.expiresAt) return '雇佣已到期,请联系主人续期'
+    if (q.expiresAt && Date.now() >= q.expiresAt) return '雇佣已到期,请联系主人续期'
     if (q.maxTokens && h.used.tokens >= q.maxTokens) return '雇佣额度已用完,请联系主人续期'
     if (q.maxRuns && h.used.runs >= q.maxRuns) return '雇佣额度已用完,请联系主人续期'
     return null
@@ -1046,6 +1126,7 @@ export class ChatHub {
       }
     }
     if (ev.event === 'dissolved') {
+      this.guestQuestions.get(ev.groupId)?.abort()
       delete this.state.keys[ev.groupId]
       delete this.state.epochKeys?.[ev.groupId]
       delete this.state.keyEpochs?.[ev.groupId]
@@ -1466,7 +1547,14 @@ export class ChatHub {
     await this.runtime.purgeBot(rec.bot.id, { platform: rec.platform === 'codex' ? 'codex' : 'claude', sessions: rec.bot.executionSessions, protectedIds })
     rmSync(join(legacyRoot, createHash('sha256').update(name).digest('hex').slice(0, 24)), { recursive: true, force: true })
     const dm = retirement.dmGroupId ?? rec.bot.dmGroupId
-    if (dm && !Object.values(this.state.agents).some(other => dm in other.groups)) delete this.state.keys[dm]
+    const privateRoom = dm && !Object.values(this.state.agents).some(other => dm in other.groups) ? dm : undefined
+    this.messenger.store.purgeClosedAccount(rec.bot.id, privateRoom)
+    if (privateRoom) {
+      this.communication.blobStore.purgePrivateUploads(rec.bot.id, privateRoom, paths => this.communication.blobs.gcUnreferencedPaths(paths))
+      delete this.state.keys[privateRoom]
+      delete this.state.epochKeys?.[privateRoom]
+      delete this.state.keyEpochs?.[privateRoom]
+    }
     // 保留授权/幂等所需的最小凭据，来源、权限、远程票据、个性设置全部清除。
     const tombstone: AgentRec = { joinedAt: 0, groups: {}, bot: { id: rec.bot.id, sourceSessionId: '', retirement: { ...retirement, purgedAt: Date.now() } } }
     this.state.agents[name] = tombstone
@@ -1474,10 +1562,11 @@ export class ChatHub {
   }
 
   /** 先持久停止，再逐个退出。失败仍保持停止，创建者可安全重试剩余成员。 */
-  async botRetire(name: string, actorPhoneId: string, purge = false): Promise<BotRetireResult> {
+  async botRetire(name: string, actorPhoneId: string, purge = false, expectedId?: string): Promise<BotRetireResult> {
     try {
       const rec = this.state.agents[name]
       if (!actorPhoneId || !rec?.bot || !await this.canAdoptBot(name, rec, actorPhoneId)) throw new Error('只有已认证的数字员工创建者可以注销')
+      if (this.state.agents[name] !== rec || expectedId !== undefined && expectedId !== rec.bot.id) throw new Error('数字人身份已变更，请刷新后重试')
       // canAdoptBot 可能等待中继快照，必须在 await 后重新检查所有权。
       if (rec.bot.retirement && rec.bot.retirement.ownerPhoneId !== actorPhoneId || rec.bot.policy && rec.bot.policy.ownerPhoneId !== actorPhoneId) throw new Error('数字员工创建者不匹配')
       const pending = this.botRetiring.get(name)
@@ -1502,6 +1591,7 @@ export class ChatHub {
         await this.addAgentPending.get(name)?.catch(() => undefined)
         await Promise.allSettled([...(this.botJoining.get(name) ?? [])])
         const accountId = rec.bot!.id!
+        if (purge) this.messenger.store.saveSetting(`account-purge:${accountId}`, true)
         const account = this.messenger.store.account(accountId)
         // Completed historical retirements already committed their leaves. All other
         // closures use the communication authority, including signed groups/retries.
@@ -1541,6 +1631,7 @@ export class ChatHub {
   }
 
   private async addAgentInner(p: Parameters<ChatHub['addAgent']>[0], actorPhoneId?: string): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    if (this.messenger.store.setting(`move-name:${p.name}`)) return {ok:false,error:'同名数字人正在迁移中'}
     if (!p.code || !p.name || p.name !== p.name.trim() || p.name.length > 60 || /[\r\n\0]/.test(p.name)) return { ok: false, error: 'addAgent 需要有效的 code/name' }
     if (this.state.agents[p.name]?.bot?.retirement) return { ok: false, error: '此数字员工已停止或注销，请使用新名称创建' }
     const platform = p.platform ?? 'claude'
@@ -1683,6 +1774,7 @@ export class ChatHub {
   }
 
   async close(): Promise<void> {
+    for (const controller of this.guestQuestions.values()) controller.abort()
     clearInterval(this.syncTimer); clearTimeout(this.initialSyncTimer)
     await this.messagingBridge?.close()
     this.unsubscribeCommunication?.(); this.unsubscribeControl?.()
@@ -1721,7 +1813,7 @@ export class ChatHub {
     const previous = this.state.hires[p.groupId]
     if (!previous) return { ok: true }
     delete this.state.hires[p.groupId]
-    try { this.save(true); return { ok: true } }
+    try { this.save(true); this.guestQuestions.get(p.groupId)?.abort(); return { ok: true } }
     catch (error) {
       this.state.hires[p.groupId] = previous
       return { ok: false, error: (error as Error).message }

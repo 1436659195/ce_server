@@ -1446,6 +1446,8 @@ async function main(): Promise<void> {
             } catch (error) {
               resp = { ok: false, error: (error as Error).message }
             }
+          } else if (req.op === 'listTerminals' && req.probeOnly === true) {
+            resp = { ok: true }
           } else if (req.op === 'listTerminals') {
             // 转发 GET /api/terminals 拿「Jupyter 上所有终端」+ 用 ce 的 terms map 标 managed。
             // 手机「+」面板显示全部;杀 app 重开自动恢复只挑 managed(= ce 经手过的),零回归。

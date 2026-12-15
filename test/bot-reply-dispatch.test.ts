@@ -11,6 +11,18 @@ import type { ChatHistoryPage } from '../src/cli/bot-runtime/history'
 
 const cleanups: Array<() => Promise<void>> = []
 
+test('a failed group reply does not stall private replies or reorder the group', async () => {
+  const attempts: string[] = []
+  const f = fixture(async r => { attempts.push(r.text); if (r.groupId === 'g') throw Error('offline') })
+  f.store.conversations.save({id:'g',botId:'bot',ownerPhoneId:'owner',kind:'group',name:'群',epoch:4,revision:1,active:true,fromSeq:1,roles:[]})
+  f.enqueue('first', { groupId: 'g', openCommunication: true })
+  f.enqueue('second', { groupId: 'g', openCommunication: true })
+  f.enqueue('private', { openCommunication: true })
+  await f.runtime.flush('bot')
+  expect(attempts).toEqual(['first', 'private'])
+  expect(f.store.pendingReplies('bot').map(r => r.text)).toEqual(['first', 'second'])
+})
+
 test('a retry never revives a result explicitly withdrawn by the Router',async()=>{
  let offline=true;const f=fixture(async()=>{if(offline)throw Error('offline')})
  const {task,input}=f.task();f.store.cancelReplies('bot')

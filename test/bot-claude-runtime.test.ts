@@ -144,6 +144,43 @@ test('CC without initialization metadata cannot execute host tools or accept a c
  await client.close()
 })
 
+test('CC 可按主机配置启用用户设置并保持受控工具范围', async () => {
+ const previous=process.env.CE_CLAUDE_USER_SETTINGS
+ try {
+  process.env.CE_CLAUDE_USER_SETTINGS='1'
+  const f=fixture()
+  const thread=await f.runtime.startThread({instructions:'host',tools:[]})
+  const turn=await f.runtime.startTurn(thread,'hello')
+  await until(()=>f.inputs.length===1)
+  f.events.push(result(thread))
+  expect((await turn.done).status).toBe('completed')
+  const {settingSources,tools,strictMcpConfig,settings}=f.options
+  expect({settingSources,tools,strictMcpConfig,settings}).toMatchObject({settingSources:['user'],tools:[],strictMcpConfig:true,settings:{disableAllHooks:true}})
+ } finally {
+  if(previous===undefined) delete process.env.CE_CLAUDE_USER_SETTINGS
+  else process.env.CE_CLAUDE_USER_SETTINGS=previous
+ }
+})
+
+test('CC 初始化前能识别 result 中的登录错误',async()=>{
+ const f=fixture(undefined,undefined,false)
+ const thread=await f.runtime.startThread({instructions:'host',tools:[]})
+ const turn=await f.runtime.startTurn(thread,'hello')
+ f.events.push({type:'result',subtype:'success',session_id:thread,is_error:true,result:'Not logged in · Please run /login'} as SDKMessage)
+ await expect(turn.done).rejects.toThrow(/登录/)
+})
+
+test('CC 按 API 状态码诊断，失败内容不能进入回答',async()=>{
+ const f=fixture()
+ const thread=await f.runtime.startThread({instructions:'host',tools:[]})
+ const turn=await f.runtime.startTurn(thread,'hello')
+ f.events.push({type:'result',subtype:'success',session_id:thread,is_error:true,api_error_status:429,result:'private-test-data'} as SDKMessage)
+ const failed=await turn.done
+ expect(failed.error?.message).toMatch(/额度|受限/)
+ expect(failed.items).toBeUndefined()
+ expect(JSON.stringify(failed)).not.toContain('private-test-data')
+})
+
 test('CC authentication failure before system init reports login rather than incompatible metadata', async () => {
  const f=fixture(undefined,undefined,false);const thread=await f.runtime.startThread({instructions:'host',tools:[]});const turn=await f.runtime.startTurn(thread,'hello')
  f.events.push({...result(thread,'error_during_execution'),errors:['401 authentication failed secret=private-test-key']} as unknown as SDKMessage)

@@ -218,6 +218,8 @@ export class BotRuntimeService {
   private groupChat?: GroupChatHooks
   private groupActivitySync?: Promise<void>
   private groupActivityDirty = false
+  private syncedActivityRevision = -1
+  private activityCheckAt = 0
   private readonly groupActivityVersions = new Map<string, string>()
   readonly automations: AutomationScheduler
   readonly store: BotRuntimeStore
@@ -562,7 +564,7 @@ export class BotRuntimeService {
       return proposal;
   }
   async refreshComputers(botId: string): Promise<void> {
-      for (const task of this.store.tasks(botId).filter(t => t.peer && t.state === 'running')) {
+      for (const task of this.store.queryTasks(botId, { state: 'running' }).filter(t => t.peer)) {
           await this.stopTask(botId, task.id, '协作工具已更新，等待旧执行真实退出后在原任务续办', true);
           const current = this.store.task(task.id);
           if (current?.state === 'stopped' && this.taskExecutionCurrent(current))
@@ -865,12 +867,12 @@ export class BotRuntimeService {
     return reply.state !== 'cancelled' || reply.deliveryBlocked === true || reply.cancelReason === '回复引用的来源已失效或无权读取'
   }
   private resultReplies(task: RuntimeTask, groupId: string): RuntimeReply[] {
-    return this.store.replies(task.botId).filter(r => r.author === 'router' && r.purpose === 'result' && r.taskId === task.id && r.groupId === groupId && r.taskRevision === task.revision && !r.supersededBy && this.recoverableResult(r))
+    return this.store.replies(task.botId, task.id).filter(r => r.author === 'router' && r.purpose === 'result' && r.groupId === groupId && r.taskRevision === task.revision && !r.supersededBy && this.recoverableResult(r))
   }
   private resultDelivery(task: RuntimeTask, groupId: string): import('./types').ResultDelivery {
     const replies = this.resultReplies(task, groupId)
     if (!replies.length) {
-      const source = this.store.replies(task.botId).findLast(r => r.author === 'worker' && r.purpose === 'result' && r.taskId === task.id && r.groupId === groupId && r.taskRevision === task.revision)
+      const source = this.store.replies(task.botId, task.id).findLast(r => r.author === 'worker' && r.purpose === 'result' && r.groupId === groupId && r.taskRevision === task.revision)
       if (source?.state === 'cancelled') return { state: 'blocked', reason: source.cancelReason ?? '结果来源已失效', retryable: false }
       if (source?.state === 'routed') return { state: 'blocked', reason: '结果未保留可发送正文，需前台重新整理', retryable: false }
       if (source?.routingError) return { state: 'blocked', reason: '结果整理受阻，等待前台重试', retryable: true }
@@ -1041,13 +1043,17 @@ export class BotRuntimeService {
   }
   configureGroupChat(hooks: GroupChatHooks): void {
     this.groupChat = hooks
+    this.syncedActivityRevision = -1
     this.stopLegacyGroupWork()
   }
-  private syncGroupActivities(): Promise<void> {
+  private syncGroupActivities(poll = false): Promise<void> {
+    const revision = this.store.activityRevision
+    if (poll && revision === this.syncedActivityRevision && Date.now() < this.activityCheckAt) return Promise.resolve()
     if (this.groupActivitySync) { this.groupActivityDirty = true; return this.groupActivitySync }
     const hooks=this.groupChat
     if (!hooks || this.stopped) return Promise.resolve()
     const sync=Promise.resolve().then(async()=>{
+      let retry = false
       for (const task of this.store.tasks()) {
         try {
           const bot=this.opts.getBot(task.botId), roomId=task.groupId
@@ -1058,7 +1064,7 @@ export class BotRuntimeService {
           const epoch=this.store.conversations.get(task.botId,roomId)?.epoch
           const previous=!publicContent?this.store.groupBlackboard.activities(roomId,epoch).find(entry=>entry.botId===task.botId&&entry.taskId===task.id&&entry.sourceMessageRef===source.sourceMessageRef):undefined
           if(!publicContent&&!previous)continue
-          const sent=this.store.sentReplies(task.botId).filter(reply=>reply.groupId===roomId&&reply.taskId===task.id&&reply.taskRevision===task.revision&&reply.conversationEpoch===epoch&&this.store.conversations.canUse(task.botId,reply.id,this.store.conversations.audience(task.botId,bot.ownerPhoneId,roomId)))
+          const sent=this.store.sentReplies(task.botId, task.id).filter(reply=>reply.groupId===roomId&&reply.taskRevision===task.revision&&reply.conversationEpoch===epoch&&this.store.conversations.canUse(task.botId,reply.id,this.store.conversations.audience(task.botId,bot.ownerPhoneId,roomId)))
           const question=task.question&&sent.findLast(reply=>reply.purpose==='question'&&reply.questionId===task.question!.id)
           const questionRef=question&&this.store.messagingSourceRef(task.botId,question.id)
           const result=sent.findLast(reply=>reply.purpose==='result')
@@ -1089,7 +1095,11 @@ export class BotRuntimeService {
           if(this.groupActivityVersions.get(key)===version)continue
           await hooks.publishActivity(task.botId,roomId,draft)
           if(this.groupChat===hooks)this.groupActivityVersions.set(key,version)
-        } catch { }
+        } catch { retry = true }
+      }
+      if (this.groupChat === hooks) {
+        this.syncedActivityRevision = retry ? -1 : revision
+        this.activityCheckAt = Date.now() + 60_000
       }
     }).finally(async()=>{
       if(this.groupActivitySync===sync)this.groupActivitySync=undefined
@@ -1379,7 +1389,7 @@ export class BotRuntimeService {
   private sharingMaintenance?: Promise<void>
   private async sweepSharedDeliveries(): Promise<void> {
     if (!this.opts.revokeGroupMessage) return
-    for (const botId of this.store.enabledBots()) for (const reply of this.store.sentReplies(botId).filter(item => item.sharingFragmentId)) {
+    for (const botId of this.store.enabledBots()) for (const reply of this.store.sharedReplies(botId)) {
       const bot = this.opts.getBot(botId)
       try {
         const target = this.conversationScope(bot, reply.groupId)
@@ -1415,7 +1425,7 @@ export class BotRuntimeService {
     return running.finally(()=>{if(this.contextReadFlush===running)this.contextReadFlush=undefined})
   }
   private tick(): void {
-    void this.syncGroupActivities()
+    void this.syncGroupActivities(true)
     void this.flushContextReads()
     if (!this.sharingMaintenance && !this.stopped) this.sharingMaintenance = this.sweepSharedDeliveries().catch(() => undefined).finally(() => { this.sharingMaintenance = undefined })
     void this.peerTransport.tick().catch(()=>undefined)
@@ -1424,7 +1434,7 @@ export class BotRuntimeService {
     if (this.stopped) return
     this.pollProactive()
     void this.pollAutomations().catch(error => { for (const botId of this.store.enabledBots()) this.store.saveSettings({ ...this.store.settings(botId), error: `事件调度：${this.error(error)}` }) })
-    for (const op of this.store.operations().filter(o => o.state === 'pending_approval' && (o.expiresAt ?? 0) <= Date.now())) this.store.saveOperation({ ...op, state: 'failed', error: '审批已过期，操作未执行' })
+    for (const op of this.store.pendingApprovals().filter(o => (o.expiresAt ?? 0) <= Date.now())) this.store.saveOperation({ ...op, state: 'failed', error: '审批已过期，操作未执行' })
     for (const botId of this.store.enabledBots()) {
       for (const step of [() => this.resumeAfterStop(botId), () => this.nudgeFollowups(botId), () => this.sweepMemories(botId), () => this.runMemoryJobs(botId), () => { void this.route(botId) }, () => { void this.pump(botId) }, () => { void this.flush(botId) }]) this.isolated(botId, step)
     }
@@ -1435,7 +1445,7 @@ export class BotRuntimeService {
   }
   private resumeAfterStop(botId: string): void {
     if (this.stopped || this.quiescing.has(botId) || !this.enabled(botId)) return
-    for (const task of this.store.tasks(botId)) {
+    for (const task of this.store.resumeTasks(botId)) {
       const intent = task.resumeIntent
       if (!intent) continue
       if (['stopped', 'failed'].includes(task.state)) {
@@ -2456,7 +2466,7 @@ export class BotRuntimeService {
     try { return await Promise.race([promise.then(() => 'done' as const, () => 'failed' as const), timeout]) } finally { clearTimeout(timer) }
   }
   private queuedTasks(botId: string): RuntimeTask[] {
-    return this.store.tasks(botId).filter(t => t.state === 'queued')
+    return this.store.queryTasks(botId, { state: 'queued' })
       .sort((a, b) => (a.queuedAt ?? a.createdAt) - (b.queuedAt ?? b.createdAt))
   }
   private workerScheduling(botId: string) {
@@ -3469,7 +3479,7 @@ export class BotRuntimeService {
     const now = Date.now()
     const lastOwner = Math.max(0, ...this.store.messages(botId, 1).map(m => m.receivedAt ?? m.createdAt))
     let nudged = false
-    for (const task of this.store.tasks(botId)) {
+    for (const task of this.store.queryTasks(botId, { state: 'running' })) {
       const followup = task.followup
       if (!followup || task.state !== 'running' || followup.askCount >= 2 || now - Math.max(lastOwner, followup.askedAt) < (this.opts.followupQuietMs ?? FOLLOWUP_QUIET_MS)) continue
       this.store.transaction(() => {
@@ -3480,7 +3490,7 @@ export class BotRuntimeService {
     }
     if (nudged) void this.flush(botId)
   }
-  private nextReply(botId: string): RuntimeReply | undefined {
+  private nextReply(botId: string, blocked?: Set<string>): RuntimeReply | undefined {
     const pending = this.store.pendingReplies(botId).filter(reply => {
       const stale = this.replyStaleReason(reply)
       if (stale === undefined) return true
@@ -3507,7 +3517,7 @@ export class BotRuntimeService {
     const priority = (reply: RuntimeReply) => reply.attemptedAt !== undefined ? -1
       : !reply.sourceReplyId ? 3 : reply.purpose === 'question' ? 0 : reply.purpose === 'answer' ? 1 : reply.purpose === 'result' ? 2 : 3
     const ready = eligible.filter(reply => {
-      if (!this.maySend(reply)) return false
+      if (blocked?.has(reply.groupId) || !this.maySend(reply)) return false
       if (reply.author === 'router' && hasNewInput && (reply.attemptedAt === undefined || reply.openCommunication && !this.store.pendingInbox(botId).some(input => input.id === reply.inputId))) return false
       if (!reply.replyGroupId || !reply.bubbleIndex || reply.attemptedAt !== undefined) return true
       const earlier = this.store.replies(botId).filter(r => r.replyGroupId === reply.replyGroupId && (r.bubbleIndex ?? 0) < reply.bubbleIndex!)
@@ -3534,33 +3544,31 @@ export class BotRuntimeService {
     }
     if (this.sending.has(botId)) return this.sending.get(botId)!
     if (this.stopped || this.quiescing.has(botId) || !this.enabled(botId)) return Promise.resolve()
-    const drain = Promise.resolve().then(() => this.drainReplies(botId)).finally(() => {
+    const blocked = new Set<string>()
+    const drain = Promise.resolve().then(() => this.drainReplies(botId, blocked)).finally(() => {
       this.sending.delete(botId)
       if (!this.stopped && !this.quiescing.has(botId) && this.enabled(botId)) {
-        const next = this.nextReply(botId)
+        const next = this.nextReply(botId, blocked)
         if (next && next.attemptedAt === undefined) void this.flush(botId)
       }
     })
     this.sending.set(botId, drain)
     return drain
   }
-  private async drainReplies(botId: string): Promise<void> {
-    let attempted: RuntimeReply | undefined
-    try {
-      while (!this.stopped && !this.quiescing.has(botId) && this.enabled(botId)) {
-        const reply = this.nextReply(botId)
-        if (!reply) break
-        attempted = reply
+  private async drainReplies(botId: string, blocked: Set<string>): Promise<void> {
+    while (!this.stopped && !this.quiescing.has(botId) && this.enabled(botId)) {
+      const reply = this.nextReply(botId, blocked)
+      if (!reply) break
+      try {
         this.store.proactive.attempt(reply, this.opts.automationNow?.())
         this.store.markReplyAttempted(reply.id)
         await this.opts.sendReply(reply); this.store.markReplySent(reply.id)
         void this.syncGroupActivities()
         this.store.proactive.sent(this.opts.getBot(botId), reply, this.opts.automationNow?.())
-      }
-    } catch (error) {
-      if (attempted) {
-        this.store.markReplyDeliveryError(attempted.id, error instanceof Error ? error.message : 'send_failed')
-        this.store.proactive.uncertain(attempted, this.opts.automationNow?.())
+      } catch (error) {
+        blocked.add(reply.groupId)
+        this.store.markReplyDeliveryError(reply.id, error instanceof Error ? error.message : 'send_failed')
+        this.store.proactive.uncertain(reply, this.opts.automationNow?.())
         void this.syncGroupActivities()
       }
     }

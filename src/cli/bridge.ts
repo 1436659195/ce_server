@@ -31,6 +31,7 @@ export interface JupyterClient {
 
 /** 手机发来的 RPC 请求(明文 JSON,解密后)。op 为 string 以兜住未知操作。 */
 export interface RpcRequest {
+  probeOnly?: boolean
   op: string // 'listDir'|'readFile'|'readFileRange'|'createTerminal'|'createDir'|'deleteFile'|'renameFile'|'saveFile'|'uploadBegin'|'uploadChunk'|'uploadEnd'|'uploadAbort'(后四者 main.ts 拦截到 uploads.ts,不走 Jupyter;或未知)
   path?: string
   cwd?: string
