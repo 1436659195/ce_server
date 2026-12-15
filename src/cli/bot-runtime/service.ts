@@ -3490,7 +3490,7 @@ export class BotRuntimeService {
     }
     if (nudged) void this.flush(botId)
   }
-  private nextReply(botId: string): RuntimeReply | undefined {
+  private nextReply(botId: string, blocked?: Set<string>): RuntimeReply | undefined {
     const pending = this.store.pendingReplies(botId).filter(reply => {
       const stale = this.replyStaleReason(reply)
       if (stale === undefined) return true
@@ -3517,7 +3517,7 @@ export class BotRuntimeService {
     const priority = (reply: RuntimeReply) => reply.attemptedAt !== undefined ? -1
       : !reply.sourceReplyId ? 3 : reply.purpose === 'question' ? 0 : reply.purpose === 'answer' ? 1 : reply.purpose === 'result' ? 2 : 3
     const ready = eligible.filter(reply => {
-      if (!this.maySend(reply)) return false
+      if (blocked?.has(reply.groupId) || !this.maySend(reply)) return false
       if (reply.author === 'router' && hasNewInput && (reply.attemptedAt === undefined || reply.openCommunication && !this.store.pendingInbox(botId).some(input => input.id === reply.inputId))) return false
       if (!reply.replyGroupId || !reply.bubbleIndex || reply.attemptedAt !== undefined) return true
       const earlier = this.store.replies(botId).filter(r => r.replyGroupId === reply.replyGroupId && (r.bubbleIndex ?? 0) < reply.bubbleIndex!)
@@ -3544,33 +3544,31 @@ export class BotRuntimeService {
     }
     if (this.sending.has(botId)) return this.sending.get(botId)!
     if (this.stopped || this.quiescing.has(botId) || !this.enabled(botId)) return Promise.resolve()
-    const drain = Promise.resolve().then(() => this.drainReplies(botId)).finally(() => {
+    const blocked = new Set<string>()
+    const drain = Promise.resolve().then(() => this.drainReplies(botId, blocked)).finally(() => {
       this.sending.delete(botId)
       if (!this.stopped && !this.quiescing.has(botId) && this.enabled(botId)) {
-        const next = this.nextReply(botId)
+        const next = this.nextReply(botId, blocked)
         if (next && next.attemptedAt === undefined) void this.flush(botId)
       }
     })
     this.sending.set(botId, drain)
     return drain
   }
-  private async drainReplies(botId: string): Promise<void> {
-    let attempted: RuntimeReply | undefined
-    try {
-      while (!this.stopped && !this.quiescing.has(botId) && this.enabled(botId)) {
-        const reply = this.nextReply(botId)
-        if (!reply) break
-        attempted = reply
+  private async drainReplies(botId: string, blocked: Set<string>): Promise<void> {
+    while (!this.stopped && !this.quiescing.has(botId) && this.enabled(botId)) {
+      const reply = this.nextReply(botId, blocked)
+      if (!reply) break
+      try {
         this.store.proactive.attempt(reply, this.opts.automationNow?.())
         this.store.markReplyAttempted(reply.id)
         await this.opts.sendReply(reply); this.store.markReplySent(reply.id)
         void this.syncGroupActivities()
         this.store.proactive.sent(this.opts.getBot(botId), reply, this.opts.automationNow?.())
-      }
-    } catch (error) {
-      if (attempted) {
-        this.store.markReplyDeliveryError(attempted.id, error instanceof Error ? error.message : 'send_failed')
-        this.store.proactive.uncertain(attempted, this.opts.automationNow?.())
+      } catch (error) {
+        blocked.add(reply.groupId)
+        this.store.markReplyDeliveryError(reply.id, error instanceof Error ? error.message : 'send_failed')
+        this.store.proactive.uncertain(reply, this.opts.automationNow?.())
         void this.syncGroupActivities()
       }
     }

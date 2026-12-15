@@ -65,6 +65,7 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
       return chatHub.addAgent({ ...q, code: q.code ?? '', name: q.name ?? '' }, srcPhone)
     },
 
+    'chat.botMigrate': (req, { srcPhone }) => chatHub.botMigrate(req as unknown as Parameters<ChatHub['botMigrate']>[0], srcPhone),
     'chat.botRuntime': async (req, { srcPhone }) => {
       const q = req as { name?: string; botId?: string; conversationId?: string }
       return chatHub.botRuntime(q.botId ?? q.name ?? '', srcPhone, q.conversationId)
@@ -154,6 +155,12 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
     'chat.botDirectory': async (req, { srcPhone }) => {
       const q = req as { name?: string; expectedRevision?: number; directory?: unknown }
       return chatHub.botDirectory(q.name ?? '', srcPhone, q.expectedRevision ?? -1, q.directory)
+    },
+
+    'chat.botDelete': async (req, { srcPhone }) => {
+      const { name, botId } = req as { name?: string; botId?: string }
+      if (!name || !botId) return { ok: false, error: '缺少数字人身份' }
+      return chatHub.botRetire(name, srcPhone, true, botId)
     },
 
     'chat.botRetire': async (req, { srcPhone }) => {

@@ -103,6 +103,7 @@ export class DigitalPersonMessagingBridge {
     this.adapter = new MessagingRuntimeAdapter({ engine: this.engine, runtimeStore: runtime.store,
       enabled: id => this.enabled(id),
       dispatch: async (id, message, event) => {
+        if (this.guestRoom(id, message.roomId)) return
         if (event.kind === 'revoked') { await this.revokeInput(id, message); return }
         this.refreshMembership(id, message.roomId)
         const prepared = await this.options.host.prepareIncomingAttachments(id, message.roomId, message)
@@ -138,12 +139,18 @@ export class DigitalPersonMessagingBridge {
 
   /** Only authenticated IM bindings decide whether the person still belongs to a room. */
   refreshMembership(accountId: string, roomId: string): void {
+    if (this.guestRoom(accountId, roomId)) return
     try { this.registerMembership(accountId, roomId) }
     catch (error) {
       const previous = this.service.store.conversations.get(accountId, roomId)
       if (previous?.active) this.service.registerConversation(accountId, { ...previous, active: false })
       throw error
     }
+  }
+  private guestRoom(id: string, room: string) {
+    const binding = this.engine.identity(id).groups[room]
+    return binding?.meta && binding.meta.protocol !== 2 && binding.members?.some(m => m.guest && m.human)
+      && room !== this.options.getBot(id).groupId
   }
   private registerMembership(accountId: string, roomId: string): void {
     const runtime = this.service, bot = this.options.getBot(accountId), identity = this.engine.identity(accountId), binding = identity.groups[roomId]

@@ -25,6 +25,7 @@ export type GroupOp =
   // 手机→relay:建群。payload: {meta: GroupMeta}。建群者(手机)自动成为 human 成员。
   // 群钥不进此帧(不经 relay);建群后手机经隧道 RPC chat.setKey 下发给各成员机。
   | 'group-create'
+  | 'group-direct-close'
   /** Owner-only opaque role document and versioned encrypted group-key rotation (protocol 2). */
   | 'group-role-set'
   | 'group-key-rotate'
@@ -61,6 +62,7 @@ export type GroupOp =
   // payload: {groupId}。返回 {code, createdAt}。一码一座:首个 pair 绑定成员身份,同码重连即重绑。
   // 再调一次 = 追加新码(旧码不受影响;撤销用 group-agent-code-revoke)。
   | 'group-agent-code-set'
+  | 'group-bot-transfer'
   // 手机→relay:群主撤销外部 agent 接入码并移除绑定成员，保留历史。
   // payload: {groupId, code}。重复撤销幂等返回 {revoked:true}。
   | 'group-agent-code-revoke'
@@ -92,6 +94,7 @@ export interface GroupEnvelope {
 // ─── 群元数据与成员(relay 明文可见的路由元数据)──────────────────────────────
 
 export interface GroupMeta {
+  retiredMembers?: string[];
   storageMode?: 'custody-v1';
   /** Opt-in only. Legacy rooms retain protocol 1 behavior. Versions below are relay authoritative. */
   protocol?: 2;
@@ -110,7 +113,8 @@ export interface GroupMeta {
   rules?: string;
   /** 房间形态标(明文路由元数据,与群名同级取舍;relay 不解释)。'hire' = 雇佣房间
    *  (2026-11-19 雇佣网关:手机按此渲染徽标,ce 按此挂配额闸,手册按此切第四档纪律)。 */
-  kind?: 'hire';
+  kind?: 'hire' | 'external-dm' | 'person-dm';
+  directClosed?: boolean;
   createdAt: number;
   createdBy: string; // 建群者 phoneId
 }
@@ -209,6 +213,8 @@ export type GroupPlaintext =
  *  member.pubKey = 成员机身份公钥(b64 X25519):join 后手机把群钥封成密文槽
  *  (group-keyslot-set)经 relay 转交,ce 用身份私钥开槽 —— 群钥全程不经 relay 明文。 */
 export interface GroupJoinReq {
+  memberInvite?: boolean;
+  direct?: boolean;
   inviteCode: string;
   member: { name: string; platform?: string; machineId?: string; cwd?: string; pubKey?: string; botId?: string; ownerPhoneId?: string; protocol?: 2 };
   /** 认领同名旧身份(会话死后的 reclaim):沿用旧 memberId 与 readUpTo。
@@ -273,6 +279,7 @@ export interface GroupAckReq {
 
 /** group-leave 的 payload。memberId 语义同 GroupPostReq;手机端省略。 */
 export interface GroupLeaveReq {
+  retired?: boolean;
   groupId: string;
   memberId?: string;
 }
@@ -286,6 +293,7 @@ export interface GroupBotPurgeReq {
 /** group-invite 的应答(限次邀请:默认 10 用/24h —— 同机多个 agent 可共用一条 setup 消息)。
  *  用完/过期即焚。 */
 export interface GroupInvite {
+  direct?: true;
   memberInvite?: true;
   invitedPhoneId?: string;
   code: string; // 'XXXX-XXXX'
@@ -328,8 +336,19 @@ export interface GroupKickReq {
   roleSlots?: Array<{ memberId: string; roleCt: string; expectedRevision: number }>;
 }
 
+export interface BotTransfer {
+  phase: 'stage' | 'commit'
+  owner: string
+  botId: string
+  sourceCid: string
+  targetCid: string
+  targetKey: string
+  digest: string
+  rooms: Array<{ id: string; memberId: string; epoch?: number }>
+}
+
 export interface GroupMetaEvent {
-  event: 'member-joined' | 'member-left' | 'dissolved' | 'role-updated' | 'key-rotated' | 'commanders-updated' | 'read-updated' | 'offline-buffer-updated';
+  event: 'member-joined' | 'member-left' | 'dissolved' | 'role-updated' | 'key-rotated' | 'commanders-updated' | 'read-updated' | 'offline-buffer-updated' | 'direct-closed';
   offlineBuffer?: import('./custody').OfflineRoomState;
   meta?: GroupMeta;
   groupId: string;
