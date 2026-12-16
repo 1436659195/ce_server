@@ -11,7 +11,7 @@ import { RouterDiagnostics } from './router-diagnostics'
 import { RouterTrace, type RouterTriggerKind } from './router-trace'
 import { purgeBotSessions } from './session-cleanup'
 import { artifactReference, attachmentMime, attachmentName, ATTACHMENT_MAX_BYTES, BotAttachmentFiles } from './attachments'
-import { activeOperationStatus, bindCaseSummaries, bindRouterDecision, boundedText, isControlUtterance, proactiveInstructions, routerContext, routerInstructions, routerMenu, REMOTE_COMPUTER_INSTRUCTIONS, tool, WORKER_INSTRUCTIONS, type RouterBindings, type RouterDecision, type RouterSurfaceOptions } from './router'
+import { activeOperationStatus, bindCaseSummaries, bindRouterDecision, boundedText, isControlUtterance, proactiveInstructions, routerContext, routerInstructions, routerMenu, workerReflection, REMOTE_COMPUTER_INSTRUCTIONS, tool, WORKER_INSTRUCTIONS, type RouterBindings, type RouterDecision, type RouterSurfaceOptions } from './router'
 import { EXPERIENCE_USAGE_SCHEMA, type ExperienceReceipt } from './experience-library'
 import { WORKER_EXPERIENCE_SCHEMA, EXPERIENCE_LESSON_JSON, NO_LESSON_REASON_JSON, EXPERIENCE_USAGE_JSON, EXPERIENCE_SEARCH_SCHEMA, EXPERIENCE_READ_SCHEMA, EXPERIENCE_ROUTER_SAVE_SCHEMA, EXPERIENCE_STATE_SCHEMA, EXPERIENCE_TOOLS, WORK_READ_EXPERIENCE_TOOL, readExperience } from './experience-tools'
 import { MEMORY_INSTRUCTIONS, MEMORY_REVIEW_INSTRUCTIONS, MEMORY_PROPOSE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_READ_TOOL, memorySummary, memoryVersion, type MemoryAudience } from './memory'
@@ -123,7 +123,7 @@ export const ROUTER_QUIET_MS = 400
 export const ROUTER_MAX_WAIT_MS = 2_500
 export const RESUME_INTENT_MS = 60_000
 const RESUME_TIMEOUT = '等待停止超时，未能自动恢复；请再说一次继续'
-const ROUTER_UNDECIDED_NUDGE = '上一轮已经结束，但没有成功提交有效的 router_decide 决策；宿主不会把未经提交的正文发给用户。请现在提交一次 router_decide：要回话就把刚才想说的话写进 replies，不必回话就提交空数组；带 Worker 结果时照常关联结果并回应文件交付。'
+const ROUTER_UNDECIDED_NUDGE = '上一轮已经结束，但没有成功提交有效的 router_decide 决策；宿主不会把未经提交的正文发给用户。请现在提交一次 router_decide：要回话就把刚才想说的话写进 replies，有 reflection 时必须反馈判断和下一步，其他轮次无需回话可提交空数组。带 Worker 结果时照常关联结果并回应文件交付。'
 function lastAgentText(turn: CodexTurn): string {
   const last = [...(turn.items ?? [])].reverse().find(item => item.type === 'agentMessage')
   return typeof last?.text === 'string' ? last.text.trim() : ''
@@ -1705,10 +1705,13 @@ export class BotRuntimeService {
           if (sessionChoice) relatedTaskIds.unshift(sessionChoice.taskId)
           const visibleTasks = selectTasks(allTasks, relatedTaskIds)
           const audience = this.memoryAudience(bot)
-          const task = relatedTaskIds.map(id => allTasks.find(t => t.id === id)).find(t => t !== undefined)
+          const workerTask = workerMessage && allTasks.find(t => t.id === workerMessage.taskId)
+          const workerRequest = workerMessage && this.workerRequest(bot, workerMessage, workerTask)
+          const reflection = workerReflection(workerMessage, workerTask)
+          const task = workerTask ?? relatedTaskIds.map(id => allTasks.find(t => t.id === id)).find(t => t !== undefined)
           const memoryAudience = { ...audience, taskId: task?.id, caseId: task?.caseId }
-          const userText = messages.map(m => m.text).join('\n').trim()
-          const memoryQuery = [userText, ...recentMessages.slice(-3).map(m => m.text.slice(0, 200)), task?.goal, task?.summary.slice(0, 400), automationEvent?.job.name].filter(Boolean).join('\n').slice(0, 2000)
+          const focus = [reflection && workerMessage?.text.slice(0, 600), ...messages.map(m => m.text), reflection && workerRequest?.slice(0, 400)].filter(Boolean).join('\n').trim()
+          const memoryQuery = [focus, ...recentMessages.slice(-3).map(m => m.text.slice(0, 200)), task?.goal, task?.summary.slice(0, 400), automationEvent?.job.name].filter(Boolean).join('\n').slice(0, 2000)
           const selection = await this.memoryRetrieval.disclose(memoryAudience, memoryQuery)
           const memoryVisible = this.store.conversations.checkSources(botId, 'owner')
           const visibleMemory = (m: {id:string}) => {
@@ -1725,14 +1728,13 @@ export class BotRuntimeService {
           selection.long=selection.long.filter(visibleMemory);selection.mid=selection.mid.filter(visibleMemory)
           const relatedRules = selection.long.filter(m => !m.core)
           const explicitTasks = new Set([...messages.flatMap(m => m.targetTaskId ? [m.targetTaskId] : []), ...(workerMessage?.taskId ? [workerMessage.taskId] : []), ...(automationEvent?.job.source.taskId ? [automationEvent.job.source.taskId] : [])])
-          const query = [userText, ...relatedRules.map(m => m.prompt), ...allTasks.filter(t => explicitTasks.has(t.id)).map(t => t.goal), automationEvent?.job.name ?? ''].join('\n').slice(0, 2000)
+          const query = [focus, ...relatedRules.map(m => m.prompt), ...allTasks.filter(t => explicitTasks.has(t.id)).map(t => t.goal), automationEvent?.job.name ?? ''].join('\n').slice(0, 2000)
           const visibleExperience = this.experienceVisibility(botId, groupId)
           const experience = this.store.experienceLibrary.search(botId, { query }, visibleExperience)
           const disclosedExperiences = new Set(experience.items.map(e => `${e.id}:${e.version}`))
           for (const task of visibleTasks) for (const ref of task.experienceRefs ?? []) disclosedExperiences.add(`${ref.experienceId}:${ref.version}`)
-          const bindings: RouterBindings = { policyRevision: bot.policyRevision, resultTaskId: workerMessage?.purpose === 'result' ? workerMessage.taskId : undefined, currentInputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, workerSource: { worker: !!workerMessage, files: !!workerMessage?.artifactIds?.length },
+          const bindings: RouterBindings = { reflection, policyRevision: bot.policyRevision, resultTaskId: workerMessage?.purpose === 'result' ? workerMessage.taskId : undefined, currentInputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, workerSource: { worker: !!workerMessage, files: !!workerMessage?.artifactIds?.length },
             tasks: new Map(visibleTasks.map(t => [t.id, { revision: t.revision, questionId: t.question?.id, caseId: t.caseId }])), cases: new Map() }
-          const workerTask = workerMessage?.taskId ? this.store.task(workerMessage.taskId) : undefined
           const workerCaseExperiences = workerMessage?.lesson && workerTask?.caseId ? this.store.experienceLibrary.listByCase(botId, workerTask.caseId, visibleExperience) : []
           const conversationItems = groupId === baseBot.groupId ? this.store.conversations.list(botId, baseBot.ownerPhoneId).items : []
           const hasGroups = groupId !== baseBot.groupId || conversationItems.some(c => c.kind === 'group')
@@ -1774,7 +1776,7 @@ export class BotRuntimeService {
               }
             } catch { }
           }
-          const context = routerContext({ conversation:this.conversationScope(baseBot,groupId), groupAuthority, groupGrant, groupBlackboard, conversationDirectory:groupId===baseBot.groupId ? conversationItems.map(c=>({id:c.id,kind:c.kind,name:c.name,lastActivityAt:c.lastActivityAt,incomplete:c.incomplete})) : [], bot, workerScheduling: this.workerScheduling(botId), now: this.opts.automationNow?.(), profileRevision: settings.revision, workerEngine: settings.workerEngine, workerProfiles: settings.workerProfiles, proactive: proactiveView, proactiveTrigger, existingReminders: proactiveTrigger ? this.store.automations.jobs(botId, 'enabled').slice(0, 100).map(j => ({ id: j.id, name: j.name, payload: j.payload.slice(0, 500), nextAt: j.nextCheckAt })) : undefined, automationEvent, input: message, inputs: messages, workerMessage, workerRequest: workerMessage ? this.workerRequest(workerMessage) : undefined, workerArtifacts: workerMessage?.artifactIds?.flatMap(id => { const a = this.store.artifact(id); return a ? [{ id: a.id, name: a.name ?? a.title, mime: a.mime, size: a.size }] : [] }), workerCaseExperiences, pendingReplies: this.pausedRouterReplies(botId).filter(r=>r.groupId===groupId || groupId===baseBot.groupId && r.openCommunication).map(r => ({ id: r.id, conversationId: r.groupId, text: r.text, attemptedAt: r.attemptedAt })), profile: groupId===baseBot.groupId ? settings.profile : this.conversationScope(baseBot,groupId).roles.filter(r=>r.botId===botId).map(r=>`${r.role}：${r.description}`).join('\n'), messages: recentMessages, cases: groupId === baseBot.groupId ? this.store.cases(botId) : [], tasks: allTasks, artifacts, relatedTaskIds, experienceSummaries: experience.items, operations: this.store.activeOperations(botId).filter(o=>visibleTaskIds.has(o.taskId)&&this.operationVisible(botId,groupId,o)), previousReplies: previousReplies.map(r => ({ text: r.text, createdAt: r.sentAt ?? r.createdAt, taskId: r.taskId, caseId: r.taskId ? this.store.task(r.taskId)?.caseId : undefined })), toolsLocked,
+          const context = routerContext({ conversation:this.conversationScope(baseBot,groupId), groupAuthority, groupGrant, groupBlackboard, conversationDirectory:groupId===baseBot.groupId ? conversationItems.map(c=>({id:c.id,kind:c.kind,name:c.name,lastActivityAt:c.lastActivityAt,incomplete:c.incomplete})) : [], bot, workerScheduling: this.workerScheduling(botId), now: this.opts.automationNow?.(), profileRevision: settings.revision, workerEngine: settings.workerEngine, workerProfiles: settings.workerProfiles, proactive: proactiveView, proactiveTrigger, existingReminders: proactiveTrigger ? this.store.automations.jobs(botId, 'enabled').slice(0, 100).map(j => ({ id: j.id, name: j.name, payload: j.payload.slice(0, 500), nextAt: j.nextCheckAt })) : undefined, automationEvent, input: message, inputs: messages, workerMessage, workerRequest, workerArtifacts: workerMessage?.artifactIds?.flatMap(id => { const a = this.store.artifact(id); return a ? [{ id: a.id, name: a.name ?? a.title, mime: a.mime, size: a.size }] : [] }), workerCaseExperiences, pendingReplies: this.pausedRouterReplies(botId).filter(r=>r.groupId===groupId || groupId===baseBot.groupId && r.openCommunication).map(r => ({ id: r.id, conversationId: r.groupId, text: r.text, attemptedAt: r.attemptedAt })), profile: groupId===baseBot.groupId ? settings.profile : this.conversationScope(baseBot,groupId).roles.filter(r=>r.botId===botId).map(r=>`${r.role}：${r.description}`).join('\n'), messages: recentMessages, cases: groupId === baseBot.groupId ? this.store.cases(botId) : [], tasks: allTasks, artifacts, relatedTaskIds, experienceSummaries: experience.items, operations: this.store.activeOperations(botId).filter(o=>visibleTaskIds.has(o.taskId)&&this.operationVisible(botId,groupId,o)), previousReplies: previousReplies.map(r => ({ text: r.text, createdAt: r.sentAt ?? r.createdAt, taskId: r.taskId, caseId: r.taskId ? this.store.task(r.taskId)?.caseId : undefined })), toolsLocked,
             memories: selection, sessionChoice, sessionHint: t => sessionHint(this.store, t, groupId) }, bindings)
           const fingerprint = `${this.routerFingerprint(baseBot)}:${groupId}:${surfaceTag}`
           const effectiveMemories = new Map(
@@ -2369,11 +2371,18 @@ export class BotRuntimeService {
     if (action !== 'list') this.store.saveSessionState(botId, 'choice', { choice })
     return { items, choice }
   }
-  private workerRequest(reply: RuntimeReply): string {
-    const task = reply.taskId ? this.store.task(reply.taskId) : undefined
-    const input = task ? this.store.inputs(task.id).find(i => i.inboxId === reply.inputId) : undefined
-    if (input) return input.text.slice(0, 1600)
-    return task?.goal.slice(0, 1600) ?? (reply.inputId ? this.store.inbox(reply.inputId)?.text.slice(0, 1600) : '') ?? ''
+  private workerRequest(bot: RuntimeBot, reply: RuntimeReply, task?: RuntimeTask): string {
+    const inputs = task ? this.store.inputs(task.id) : []
+    const linked = reply.purpose === 'answer' && inputs.find(i => i.inboxId === reply.inputId)
+    const ids = linked ? linked.inboxIds ?? [linked.inboxId] : [
+      ...(task?.originInputIds ?? [task?.originInputId ?? reply.inputId]),
+      ...inputs.filter(i => i.kind !== 'ask_worker').flatMap(i => i.inboxIds ?? [i.inboxId]),
+    ]
+    const text = [...new Set(ids)].flatMap(id => {
+      const m = id && this.store.inbox(id)
+      return m && this.messageVisible(bot, m) ? [m.text] : []
+    }).join('\n')
+    return text.length <= 1600 ? text : text.slice(0, 800) + '\n…\n' + text.slice(-797)
   }
   private nextWorkerReply(botId: string, groupId?: string): RuntimeReply | undefined {
     const pending = this.store.pendingReplies(botId).filter(r => {
@@ -2404,7 +2413,7 @@ export class BotRuntimeService {
     if (d.workerReplyId !== workerMessage?.id) throw new Error('必须准确关联本轮Worker结果workerReplyId')
     if (message && workerMessage && !d.workerReplyIndexes) throw new Error('混合处理用户输入和Worker结果时，必须用workerReplyIndexes注明每个气泡的归属')
     if (!workerMessage && d.workerReplyIndexes?.length) throw new Error('本轮没有待处理的Worker结果，不能关联workerReplyIndexes')
-    if (workerMessage && !message && d.action !== 'revise') d = { ...d, workerReplyIndexes: d.replies.map((_, i) => i) }
+    if (workerMessage && !message && d.action === 'reply') d = { ...d, workerReplyIndexes: d.replies.map((_, i) => i) }
     const selfAnswer = !message && !automationEvent && d.action === 'answer' && workerMessage?.purpose === 'question'
     if (!message && !automationEvent && d.action !== 'reply' && d.action !== 'revise' && !selfAnswer) throw new Error('内部Worker结果不能代替用户发起新任务或控制操作')
     if (automationEvent) {
