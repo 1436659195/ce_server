@@ -71,6 +71,7 @@ test('Worker内部原文不能直发，必须经同一个Router生成对外回�
   await until(()=>f.turns.length===1)
   expect(f.turns[0].context.workerMessage).toMatchObject({id:source.id,text:source.text})
   expect(f.turns[0].context.currentMessages).toEqual([])
+  expect(f.turns[0].context.reflection).toBeUndefined()
   await f.turns[0].decide({workerReplyId:source.id,replies:['示例引擎负责理解用户的话，示例控制台是使用它的管理平台。']});f.turns[0].finish()
   await until(()=>f.sent.length===1)
   expect(f.sent[0]).toMatchObject({author:'router',sourceReplyId:source.id,taskId:f.task.id,purpose:'answer',inputId:f.origin.id})
@@ -96,6 +97,7 @@ test('执行失败必须由前台明确告知，不能静默丢弃',async()=>{
   const f=fixture();f.store.updateTask(f.task.id,{state:'failed'})
   const source=f.output('任务未完成：会话恢复失败。',{purpose:'unable'})
   await f.service.flush('b');await until(()=>f.turns.length===1)
+  expect(f.turns[0].context.reflection).toContain('Report the failure')
   await expect(f.turns[0].decide({workerReplyId:source.id,replies:[],basis:'无需告知'})).rejects.toThrow(/失败/)
   await f.turns[0].decide({workerReplyId:source.id,replies:['任务未完成，会话恢复失败。']});f.turns[0].finish()
   await until(()=>f.sent.length===1)
@@ -227,6 +229,41 @@ test('合并处理新指令时，若会吞掉附件必须回滚工单与原输�
   expect(f.store.replies('b').find(r=>r.id===source.id)?.state).toBe('pending')
 })
 
+test('同轮新任务的接话不能代替已有任务的交付反馈',async()=>{
+  const f=fixture(),source=f.output('已核对两者的关系。',{purpose:'result'})
+  f.send('另外调查一下产品 B');await until(()=>f.turns.length===1)
+  const start={action:'start',delivery:'chat',newCase:{title:'产品 B',object:'产品 B',goal:'调查'},goal:'调查产品 B',allowedOps:['read']}
+  const turn=f.turns[0]
+  await expect(turn.decide({...start,replies:['我来查 B。'],workerReplyIndexes:[],basis:'先处理新需求'})).rejects.toThrow(/workerReplyIndexes/)
+  expect(f.store.task(f.task.id)?.review?.state).toBe('pending')
+  await turn.decide({...start,replies:['控制台调用了引擎。','我来查 B。'],workerReplyIndexes:[0]});turn.finish()
+  await until(()=>f.sent.length===2)
+  expect(f.sent.map(r=>r.sourceReplyId)).toEqual([source.id,undefined])
+})
+
+test('长需求保留原话和最新限制，进度追问只随对应的回答返回',async()=>{
+  const f=fixture()
+  const add=(seq:number,text:string,kind:'append'|'ask_worker')=>{
+    const input=f.store.receive({...f.origin,seq,text})
+    return f.store.acceptInput({inputId:input.id,taskId:f.task.id,expectedRevision:seq-1,kind,replies:[]})
+  }
+  add(2,'资料'.repeat(1000)+'仅分析，不改文件。','append')
+  const status=add(3,'现在查到哪里了？','ask_worker')
+  f.output('正在核对资料。',{inputId:status.inboxId})
+  await f.service.flush('b');await until(()=>f.turns.length===1)
+  expect(f.turns[0].context.workerMessage.request).toBe(status.text)
+  await f.turns[0].decide({replies:['我还在核对资料。']});f.turns[0].finish()
+  f.output('已核对。',{purpose:'result'})
+  await f.service.flush('b');await until(()=>f.turns.length===2)
+  const {request}=f.turns[1].context.workerMessage
+  expect(request).toHaveLength(1600)
+  expect(request.startsWith(f.origin.text)).toBe(true)
+  expect(request.endsWith('仅分析，不改文件。')).toBe(true)
+  await expect(f.turns[1].decide({replies:[],basis:'已经报告过进度'})).rejects.toThrow(/反思/)
+  await f.turns[1].decide({replies:['已核实两者关系，没有改动文件。']});f.turns[1].finish()
+  await until(()=>f.sent.length===2)
+})
+
 test('新话不能取消尚未送出的执行失败提示',async()=>{
   const f=fixture();f.store.updateTask(f.task.id,{state:'failed'})
   const source=f.output('任务未完成。',{purpose:'unable'})
@@ -283,8 +320,13 @@ test('Router可在无新用户消息时返工当前交付，保留原目标并�
   await f.service.flush('b');await until(()=>f.turns.length===1)
   const feedback='补充示例引擎与示例控制台的关系，并说明依据。'
   const executionGuidance='引用资料时保留原始引文；不要把内部资料标识当作面向用户的结论。'
-  await f.turns[0].decide({action:'revise',taskId:f.task.id,feedback,executionGuidance,delivery:'files',replies:[]});f.turns[0].finish()
-  await until(()=>f.workerContexts.length===1)
+  expect(f.turns[0].context.reflection).toContain('Before delivery')
+  const revise={action:'revise',taskId:f.task.id,feedback,executionGuidance,delivery:'files'}
+  await expect(f.turns[0].decide({...revise,replies:[]})).rejects.toThrow(/反思/)
+  expect(f.store.task(f.task.id)?.review?.state).toBe('pending')
+  const progress='目前只核实了引擎的定义，我再查一下它和控制台的关系。'
+  await f.turns[0].decide({...revise,replies:[progress]});f.turns[0].finish()
+  await until(()=>f.workerContexts.length===1 && f.sent.length>0)
   const task=f.store.task(f.task.id)!
   expect(f.store.tasks('b')).toHaveLength(1)
   expect(f.store.cases('b')).toHaveLength(1)
@@ -293,7 +335,7 @@ test('Router可在无新用户消息时返工当前交付，保留原目标并�
   expect(f.store.inputs(task.id)[0]).toMatchObject({kind:'correction',text:feedback,executionGuidance,revision:2,inboxId:`review:${source.id}`})
   expect(f.workerContexts[0].pendingInputs[0]).toMatchObject({text:feedback,executionGuidance,revision:2})
   expect(f.store.messages('b')).toHaveLength(1)
-  expect(f.sent).toEqual([])
+  expect(f.sent.map(r=>r.text)).toEqual([progress])
 })
 
 test('普通Worker回答不具有交付返工资格，Router不能把它当自主派工入口',async()=>{
@@ -472,6 +514,37 @@ test('长卷宗仍可完整查询累计范围，辅助信息不会占满单次�
   expect(JSON.stringify(results).length).toBeLessThanOrEqual(4000)
 })
 
+test.each([undefined,true] as const)('非阻塞提问不触发反思，跟进提醒 %s',async followupReminder=>{
+  const f=fixture()
+  const followup={questionId:'follow',text:'方便时补一下报告受众。',askedAt:Date.now(),askCount:1}
+  f.store.updateTask(f.task.id,{followup})
+  f.output(followup.text,{purpose:'question',questionId:followup.questionId,followupReminder})
+  await f.service.flush('b');await until(()=>f.turns.length===1)
+  expect(f.turns[0].context.reflection).toBeUndefined()
+  await f.turns[0].decide({replies:followupReminder?[]:[followup.text],basis:'同一问题只问一次'});f.turns[0].finish()
+})
+
+test('Router 代答后继续原任务，只向用户发送阻塞进展',async()=>{
+  const f=fixture()
+  const amendment=f.store.receive({...f.origin,seq:2,text:'也可以核对本地记录。'})
+  f.store.acceptInput({inputId:amendment.id,taskId:f.task.id,expectedRevision:1,kind:'append',replies:[]})
+  const question={id:'q',text:'现场两次超时，先核对本地记录吗？',options:[],createdAt:Date.now()}
+  f.store.updateTask(f.task.id,{state:'waiting_user',question})
+  f.output(question.text,{purpose:'question',questionId:question.id})
+  await f.service.flush('b');await until(()=>f.turns.length===1)
+  expect(f.turns[0].context.reflection).toContain('When blocked')
+  expect(f.turns[0].context.workerMessage.request).toBe([f.origin.text,amendment.text].join('\n'))
+  const answer={action:'answer',taskId:f.task.id,answer:'按原要求先核对本地记录。'}
+  await expect(f.turns[0].decide({...answer,replies:[]})).rejects.toThrow(/反思/)
+  expect(f.store.task(f.task.id)?.state).toBe('waiting_user')
+  const progress='现场暂时连不上，我先核对本地记录。'
+  await f.turns[0].decide({...answer,replies:[progress]})
+  f.turns[0].finish()
+  await until(()=>f.workerContexts.length===1 && f.sent.length>0)
+  expect(f.sent.map(r=>r.text)).toEqual([progress])
+  expect(f.workerContexts[0].task.id).toBe(f.task.id)
+})
+
 test('Worker提出普通信息缺口时，前台可直接依据已有事实自动代答并续跑，每工单最多2次且不能代答目录变更',async()=>{
   const f=fixture()
   const ask=(qid:string,text:string,directoryChange?:{fromDirectory:string;toDirectory:string;policyRevision:number})=>{
@@ -480,34 +553,32 @@ test('Worker提出普通信息缺口时，前台可直接依据已有事实自�
   }
   const q1=ask('q-login','停在登录页，需要测试站点账号密码。')
   await f.service.flush('b');await until(()=>f.turns.length===1)
-  // 无答复依据时拒绝；普通 append 仍然拦截
-  await expect(f.turns[0].decide({action:'append',taskId:f.task.id,replies:[]})).rejects.toThrow(/不能代替用户/)
-  await expect(f.turns[0].decide({action:'answer',taskId:f.task.id,replies:[]})).rejects.toThrow(/已有事实依据/)
-  // 带上已有凭据代答：静默不打扰用户，原任务恢复排队并把答案交给 Worker
-  await f.turns[0].decide({action:'answer',taskId:f.task.id,answer:'使用主人先前提供的测试账号 test-user / pass-123 登录 https://demo.local/v2。',replies:[]});f.turns[0].finish()
-  await until(()=>f.workerContexts.length===1)
-  expect(f.sent).toHaveLength(0)
+  await expect(f.turns[0].decide({action:'append',taskId:f.task.id,replies:['我再查一下。']})).rejects.toThrow(/不能代替用户/)
+  await expect(f.turns[0].decide({action:'answer',taskId:f.task.id,replies:['我再查一下。']})).rejects.toThrow(/已有事实依据/)
+  await f.turns[0].decide({action:'answer',taskId:f.task.id,answer:'使用主人先前提供的测试账号 test-user / pass-123 登录 https://demo.local/v2。',replies:['我找到了测试站点的登录信息，继续核对。']});f.turns[0].finish()
+  await until(()=>f.workerContexts.length===1 && f.sent.length===1)
+  expect(f.sent[0].text).toBe('我找到了测试站点的登录信息，继续核对。')
   expect(f.store.inputs(f.task.id).at(-1)).toMatchObject({kind:'answer',text:'使用主人先前提供的测试账号 test-user / pass-123 登录 https://demo.local/v2。'})
 
   // 第 2 次代答仍允许（经 executionGuidance 也可提交；原 Worker 仍在活则直接切回 running 并送达）
   const q2=ask('q-entry','要看哪个具体入口？')
   await f.service.flush('b');await until(()=>f.turns.length===2)
-  await f.turns[1].decide({action:'answer',taskId:f.task.id,executionGuidance:'进入人工调优工作台页面并只读截图。',replies:[]});f.turns[1].finish()
+  await f.turns[1].decide({action:'answer',taskId:f.task.id,executionGuidance:'进入人工调优工作台页面并只读截图。',replies:['入口已确认，我继续核对页面。']});f.turns[1].finish()
   await until(()=>f.store.task(f.task.id)?.state==='running')
   expect(f.store.inputs(f.task.id).filter(i=>i.inboxId.startsWith('router-answer:'))).toHaveLength(2)
 
   // 第 3 次触达上限，必须问主人
   const q3=ask('q-third','还需要确认是否要导出日志？')
   await f.service.flush('b');await until(()=>f.turns.length===3)
-  await expect(f.turns[2].decide({action:'answer',taskId:f.task.id,answer:'不需要导出。',replies:[]})).rejects.toThrow(/上限/)
+  await expect(f.turns[2].decide({action:'answer',taskId:f.task.id,answer:'不需要导出。',replies:['不需要导出。']})).rejects.toThrow(/上限/)
   await f.turns[2].decide({workerReplyId:q3.id,replies:['需要你确认一下是否导出日志。']});f.turns[2].finish()
-  await until(()=>f.sent.length===1)
+  await until(()=>f.sent.length===3)
 
   // 目录变更审批绝不允许前台代答
   const qDir=ask('q-dir','需要修改目录外文件。',{fromDirectory:'/a',toDirectory:'/b',policyRevision:1})
   await f.service.flush('b');await until(()=>f.turns.length===4)
-  await expect(f.turns[3].decide({action:'answer',taskId:f.task.id,answer:'同意改目录。',replies:[]})).rejects.toThrow(/目录变更申请必须由主人明确确认/)
+  await expect(f.turns[3].decide({action:'answer',taskId:f.task.id,answer:'同意改目录。',replies:['同意改目录。']})).rejects.toThrow(/目录变更申请必须由主人明确确认/)
   await f.turns[3].decide({workerReplyId:qDir.id,replies:['需要你确认把目录改到 /b。']});f.turns[3].finish()
-  await until(()=>f.sent.length===2)
+  await until(()=>f.sent.length===4)
   void q1; void q2
 })

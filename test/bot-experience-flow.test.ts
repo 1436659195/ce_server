@@ -107,7 +107,7 @@ test('Router 发现经验漏项时通过原工单返工补草稿，验收后才�
   const f = fixture(); await startTask(f)
   await finishTask(f, { noLessonReason: '只是完成了维护检查。' })
   const original = f.store.tasks('b')[0]
-  await f.routers[1].call('router_decide', routerCall({ action: 'revise', taskId: original.id, feedback: '本次已验证动态获取端口的方法，请补充适用条件、步骤与检查依据作为经验草稿，不重复执行维护。', replies: [] }))
+  await f.routers[1].call('router_decide', routerCall({ action: 'revise', taskId: original.id, feedback: '本次已验证动态获取端口的方法，请补充适用条件、步骤与检查依据作为经验草稿，不重复执行维护。', replies: ['检查已完成，我再补充方法的适用条件。'] }))
   f.routers[1].finish(); f.workers[0].finish()
   await until(() => f.workers.length === 2)
   expect(f.store.tasks('b')).toHaveLength(1)
@@ -120,6 +120,7 @@ test('Router 发现经验漏项时通过原工单返工补草稿，验收后才�
   await worker.call('work_report', { summary: '已依据原任务的验证结果补充经验', resolutions: [{ inputId: correction.id, resolution: '已补充适用条件、步骤和依据' }] })
   await worker.call('work_finish', { revision: 2, text: '检查完成，已补充可复用方法草稿。', artifactIds: [], checks: ['端口及连接状态已在原任务核实'], lesson: draft() })
   await until(() => f.routers.length === 3)
+  expect(f.routers[2].context.workerMessage.request).toBe('服务对齐')
   expect(f.routers[2].context.workerMessage.lesson.content.title).toBe(content.title)
   expect(f.routers[2].context.workerMessage.noLessonReason).toBeUndefined()
   const receipt = await f.routers[2].call('router_decide', routerCall({ action: 'reply', replies: ['检查完成。'], acceptLesson: true }))
@@ -360,9 +361,37 @@ test('经验草稿更新冲突可放弃草稿并重试验收，不丢交付结�
   expect(f.store.experienceLibrary.get('b', saved.id)?.steps).toEqual(['另一次修正'])
 })
 
-test('大经验库用本轮命中的长期约定展开检索，不混入无关规矩', async () => {
+function keywordFixture() {
   const f = fixture(); const source = f.source()
   for (let i = 0; i < 22; i++) f.store.experienceLibrary.save('b', { requestId: `noise-${i}`, ...draft(), content: { ...content, title: `库存分析${i}`, object: 'inventory', goal: '库存核对', applicability: '库存统计', steps: ['核对库存'], pitfalls: [], verification: [] } }, { inboxId: source.id })
+  return { f, source }
+}
+
+test('Worker 的阻塞症状触发记忆和经验检索，代答携带具体做法继续原任务', async () => {
+  const { f, source } = keywordFixture()
+  const prompt = '归档副本每天更新，核对前先检查日期'
+  f.store.saveMemory({ id: 'archive', botId: 'b', channel: 'dm', senderId: 'owner', tier: 'long', status: 'active', prompt, appliesTo: 'archive', source: { inboxId: source.id, quote: prompt, context: '', sentAt: 1 }, triggers: { count: 0 }, createdAt: 1, updatedAt: 1 })
+  const saved = f.store.experienceLibrary.save('b', { requestId: 'fallback', ...draft(), content: { ...content, title: 'syncdelay', object: 'backup', goal: 'verify', applicability: 'syncdelay', pitfalls: [], steps: ['比较快照日期'], detail: '' } }, { inboxId: source.id })
+  f.store.markInput(source.id, 'routed', { action: 'reply' })
+  const worker = await startTask(f)
+  expect(f.routers[0].context.reflection).toBeUndefined()
+  expect(f.routers[0].context.memories.long).toEqual([])
+  expect(f.routers[0].context.experienceSummaries.some((e: any) => e.id === saved.id)).toBe(false)
+  await worker.call('work_ask_user', { text: 'archive 出现 syncdelay，如何核对数据？' })
+  await until(() => f.routers.length === 2)
+  const turn = f.routers[1], taskId = f.store.tasks('b')[0].id
+  expect(turn.context.memories.long[0].id).toBe('archive')
+  expect(turn.context.experienceSummaries).toContainEqual(expect.objectContaining({ id: saved.id }))
+  const executionGuidance = '归档每天更新，先比较快照日期，过期则不能用于验证。'
+  const experienceRefs = [{ experienceId: saved.id, version: 1 }]
+  await turn.call('router_decide', { ...routerCall({ action: 'answer', taskId, executionGuidance, experienceRefs, replies: ['同步有延迟，我先确认归档日期。'] }), memoryIds: ['archive'] })
+  expect(f.store.inputs(taskId).at(-1)).toMatchObject({ executionGuidance, experienceRefs })
+  turn.finish()
+  worker.finish()
+})
+
+test('大经验库用本轮命中的长期约定展开检索，不混入无关规矩', async () => {
+  const { f, source } = keywordFixture()
   const target = f.store.experienceLibrary.save('b', { requestId: 'target', ...draft(), content: { ...content, title: 'daemon replacement restart', object: 'daemon', goal: 'deployment', applicability: 'deployment', steps: ['restart daemon'], pitfalls: [], verification: [] } }, { inboxId: source.id })
   const unrelated = f.store.experienceLibrary.save('b', { requestId: 'unrelated', ...draft(), content: { ...content, title: '天气提醒', object: '天气', goal: '预报', applicability: '查询天气', steps: ['查询预报'], pitfalls: [], verification: [] } }, { inboxId: source.id })
   for (const [id, prompt, appliesTo] of [['rule', '服务对齐指 daemon replacement restart deployment', '服务对齐'], ['weather', '天气查询需要获取天气预报', '天气查询']]) f.store.saveMemory({ id, botId: 'b', channel: 'dm', senderId: 'owner', tier: 'long', status: 'active', prompt, appliesTo, source: { inboxId: source.id, quote: prompt, context: '', sentAt: 1 }, triggers: { count: 0 }, createdAt: 1, updatedAt: 1 })
@@ -379,7 +408,7 @@ test('返工不发布旧草稿，新增经验版本跟随同一任务的修正�
   await startTask(f, [{ experienceId: old.id, version: 1 }]); const taskId = f.store.tasks('b')[0].id
   await finishTask(f, { lesson: { ...draft(), content: { ...content, title: '未通过的旧草稿' } } })
   const refs = [{ experienceId: added.id, version: 1 }]
-  await f.routers[1].call('router_decide', routerCall({ action: 'revise', taskId, feedback: '缺少连接状态核对', executionGuidance: '根据重启验收经验补充验证', experienceRefs: refs, replies: [], acceptLesson: false }))
+  await f.routers[1].call('router_decide', routerCall({ action: 'revise', taskId, feedback: '缺少连接状态核对', executionGuidance: '根据重启验收经验补充验证', experienceRefs: refs, replies: ['还缺连接状态的验证，我继续核对。'], acceptLesson: false }))
   f.routers[1].finish(); f.workers[0].finish(); await until(() => f.workers.length === 2)
   expect(f.store.tasks('b')).toHaveLength(1)
   expect(f.store.experiences('b')).toHaveLength(2)
