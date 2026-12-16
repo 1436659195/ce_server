@@ -23,6 +23,7 @@ function gate() {
 }
 interface FixtureOptions {
   workerResultDecisions?: Array<Record<string, unknown>>
+  routerFinal?: () => Promise<CodexTurn['items']>
   finishBeforeTurnReturn?: boolean
   fullAccess?: boolean
   accessDelayMs?: number
@@ -86,7 +87,7 @@ function fixture(decisions: Array<Record<string, unknown>>, optionsOrDelay: Fixt
             const done = Promise.resolve().then(async () => {
               if (context.currentMessages.length) await options.routerReads?.(call)
               if (decision) await call('router_decide', routerCall({ feasibility: 'can', ...decision, ...(context.workerMessage ? { workerReplyId: context.workerMessage.id, ...(context.currentMessages.length ? { workerReplyIndexes: decision.action === 'answer' ? [] : [0] } : {}) } : {}) }))
-              return { id: 'turn-router', status: 'completed' }
+              return { id: 'turn-router', status: 'completed', items: context.currentMessages.length ? await options.routerFinal?.() : undefined }
             })
             return { threadId, turnId: 'turn-router', done }
           }
@@ -129,6 +130,74 @@ async function finishSession(f: ReturnType<typeof fixture>, usage?: CodexTurn['u
   await waitFor(() => f.store.lastThread(task.id)?.state === 'exited')
   return task
 }
+
+test('主人私聊派工后最后一句可见正文只送达一次，随后仍收到结果', async () => {
+  const text = '我去对一下原始材料，查清了告诉你。'
+  const f = fixture([{ ...start, replies: [] }], { routerFinal: async () => [{ type: 'agentMessage', phase: 'final_answer', text }] })
+  const input = f.send(1, '帮我核对材料')
+  await waitFor(() => f.started() === 1)
+  const task = await finishSession(f)
+  await waitFor(() => f.sent.includes('旧结果仅用于测试'))
+  expect(f.sent).toEqual([text, '旧结果仅用于测试'])
+  expect(f.store.sentReplies(f.bot.botId)[0]).toMatchObject({ purpose: 'ack', taskId: task.id, inputId: input.id, taskRevision: 1 })
+})
+
+test('先接话再派工不重复，恢复原工单可独立接话', async () => {
+  const decisions: Record<string, unknown>[] = [{ ...start, replies: [] }]
+  let first = true
+  const f = fixture(decisions, {
+    routerReads: async call => {
+      if (first) await call('messages', { action: 'reply_now', params: { text: '我先核对。' } })
+    },
+    routerFinal: async () => [{ type: 'agentMessage', text: first ? '已开始。' : '我接着核对。' }],
+  })
+  f.send(1, '核对材料')
+  await waitFor(() => f.started() === 1)
+  const task = f.store.tasks()[0]
+  await f.service.control(f.bot.botId, 'owner', { action: 'stop', taskId: task.id, expectedRevision: 1, requestId: 'stop' })
+  await waitFor(() => f.store.task(task.id)?.state === 'stopped')
+  first = false
+  decisions.push({ action: 'resume', taskId: task.id, replies: [] })
+  f.send(2, '继续')
+  await waitFor(() => f.started() === 2)
+  expect(f.sent).toEqual(['我先核对。', '我接着核对。'])
+  expect(f.store.sentReplies(f.bot.botId).at(-1)).toMatchObject({ taskId: task.id, taskRevision: 2 })
+})
+
+test('静默派工、已接话、工具输出和非最终正文都不补发', async () => {
+  const final = { type: 'agentMessage', text: '稍后告诉你。' }
+  for (const [decision, item, expected] of [
+    [{ replies: [], ownerRequestedSilence: true }, final, []],
+    [{ ownerRequestedSilence: true }, final, []],
+    [{}, final, [start.replyText]],
+    [{ replies: [] }, { ...final, text: '{"accepted":true}' }, []],
+    [{ replies: [] }, { ...final, phase: 'commentary' }, []],
+    [{ replies: [] }, { type: 'reasoning', text: '内部信息' }, []],
+  ] as const) {
+    const f = fixture([{ ...start, ...decision }], { routerFinal: async () => [item] })
+    f.send(1, '核对材料')
+    await waitFor(() => f.started() === 1)
+    await finishSession(f)
+    await waitFor(() => f.sent.includes('旧结果仅用于测试'))
+    expect(f.sent).toEqual([...expected, '旧结果仅用于测试'])
+  }
+})
+
+test('结果已到或主人改口时不补发上一轮接话', async () => {
+  for (const newer of [false, true]) {
+    const hold = gate()
+    const f = fixture([{ ...start, replies: [] }, { action: 'reply', replies: ['新话题'] }], {
+      routerFinal: async () => { await hold.promise; return [{ type: 'agentMessage', text: '我先核对。' }] },
+    })
+    f.send(1, '核对材料')
+    await waitFor(() => f.started() === 1)
+    if (newer) f.send(2, '换个话题')
+    else await finishSession(f)
+    hold.release()
+    await waitFor(() => f.sent.length > 0)
+    expect(f.sent).toEqual([newer ? '新话题' : '旧结果仅用于测试'])
+  }
+})
 
 test('跨工单优先选择原模型，独立分支按配置分开，引用原工作时回到正确的 Session', async () => {
   const decisions: Record<string, unknown>[] = [{ ...start, workerProfileId: 'deep' }]
