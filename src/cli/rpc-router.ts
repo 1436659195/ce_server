@@ -11,6 +11,7 @@ import type {
   RuntimeUploadRequest,
 } from './bot-runtime/types'
 import type { RemoteApproval } from './bot-runtime/remote-approval'
+import { engineCatalog } from './bot-runtime/engine-catalog'
 
 export interface RpcDispatchContext {
   srcPhone: string
@@ -21,6 +22,7 @@ export type RpcHandler = (req: RpcRequest, ctx: RpcDispatchContext) => Promise<R
 export interface DomainRpcDeps {
   chatHub: ChatHub
   hostMetrics: HostMetricsSampler
+  claudeExecutable?: string
 }
 
 /**
@@ -30,6 +32,7 @@ export interface DomainRpcDeps {
  */
 export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ctx: RpcDispatchContext) => Promise<RpcResponse | null> {
   const { chatHub, hostMetrics } = deps
+  const engines = engineCatalog({ claude: deps.claudeExecutable })
 
   const table: Record<string, RpcHandler> = {
     'host.metrics': async () => {
@@ -47,6 +50,8 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
     },
 
     'chat.roster': async () => ({ ok: true, data: await chatHub.roster() }),
+
+    'chat.botEngines': async (_, { srcPhone }) => srcPhone ? { ok: true, data: await engines() } : { ok: false, error: '请先连接设备' },
 
     'chat.hireSetup': async (req, { srcPhone }) => {
       const q = req as Partial<Parameters<ChatHub['hireSetup']>[0]>

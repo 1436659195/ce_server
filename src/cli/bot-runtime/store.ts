@@ -535,7 +535,7 @@ export class BotRuntimeStore {
     const texts = replies.map(t => t.trim())
     for (const [index, text] of texts.entries()) this.reply({ ...p, ...(index ? { artifactIds: undefined } : {}), text, format, key: index ? `${p.key}:${index}` : p.key, replyGroupId: p.key, bubbleIndex: index })
   }
-  acceptWork(p: { suggestedWorkerEngine?: RuntimeTask['suggestedWorkerEngine']; workerEngine?: RuntimeTask['workerEngine']; inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string; resumeSessionFrom?: string }): RuntimeTask {
+  acceptWork(p: { workerProfileId?: string; suggestedWorkerEngine?: RuntimeTask['suggestedWorkerEngine']; workerEngine?: RuntimeTask['workerEngine']; inputId: string; inputIds?: string[]; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replyText?: string; replies?: string[]; sourceInputIds?: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string; resumeSessionFrom?: string }): RuntimeTask {
     return this.transaction(() => {
       const batch = this.requireBatch(p.inputId, p.inputIds); const input = batch.at(-1)!
       const conversation = this.conversations.get(input.botId,input.groupId)
@@ -556,6 +556,7 @@ export class BotRuntimeStore {
       task.delivery = p.delivery
       if (p.resumeSessionFrom) task.resumeSessionFrom = p.resumeSessionFrom
       task.executionGuidance = p.executionGuidance
+      task.workerProfileId = p.workerProfileId
       task.workerEngine = p.workerEngine
       task.suggestedWorkerEngine = p.suggestedWorkerEngine
       task.caseDecision = p.caseDecision
@@ -586,7 +587,7 @@ export class BotRuntimeStore {
       return task
     })
   }
-  acceptAutomationWork(p: { occurrenceId: string; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replies: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string }): RuntimeTask {
+  acceptAutomationWork(p: { workerProfileId?: string; occurrenceId: string; caseId?: string; caseUpdate?: RuntimeCaseUpdate; caseDecision?: RuntimeCaseDecision; newCase?: { title: string; object: string; goal: string }; title?: string; goal: string; acceptance: string[]; mandate: RuntimeMandate; replies: string[]; delivery?: RuntimeTask['delivery']; executionGuidance?: string }): RuntimeTask {
     return this.transaction(() => {
       const occurrence = this.automations.occurrence(p.occurrenceId)
       if (!occurrence || occurrence.state !== 'routing' || !this.automations.current(occurrence)) throw new Error('事件触发已消费或状态失效')
@@ -601,7 +602,7 @@ export class BotRuntimeStore {
       if (dossier) dossier = this.updateCase(job.botId, dossier.id, p.caseUpdate)
       if (!dossier) { dossier = { ...p.newCase!, id: id('case'), botId: job.botId, summary: '', revision: 1, aliases: [], createdAt: Date.now(), updatedAt: Date.now() }; this.saveCase(dossier) }
       const task: RuntimeTask = { id: id('task'), botId: job.botId, caseId: dossier.id, originInputId: source.inputIds.at(-1)!, originInputIds: source.inputIds,
-        automationOccurrenceId: occurrence.id, attachmentInputIds: inputs.filter(m => m.attachments?.length).map(m => m.id), groupId: job.groupId, requesterMemberId: source.memberId, ...(p.title ? { title: p.title } : {}), goal: p.goal, acceptance: p.acceptance,
+        automationOccurrenceId: occurrence.id, workerProfileId: p.workerProfileId, attachmentInputIds: inputs.filter(m => m.attachments?.length).map(m => m.id), groupId: job.groupId, requesterMemberId: source.memberId, ...(p.title ? { title: p.title } : {}), goal: p.goal, acceptance: p.acceptance,
         mandate: structuredClone(p.mandate), state: 'queued', queuedAt: this.nextQueueTime(job.botId), revision: 1, summary: '', createdAt: Date.now(), updatedAt: Date.now(), delivery: p.delivery, executionGuidance: p.executionGuidance, caseDecision: p.caseDecision }
       this.put('tasks', task)
       this.automations.transition(occurrence.id, 'working', Date.now(), { taskId: task.id })
