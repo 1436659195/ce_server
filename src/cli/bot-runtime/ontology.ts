@@ -170,6 +170,7 @@ export class Ontology {
       if(hidden.has(r.id))continue
       const endpoints=[r.subject,r.object_ref,r.scope_ref].every(ref=>p.nodes.has(ref))
       const proofs=p.evidence.get(r.id) ?? []
+      if(p.covered.has(r.subject)||proofs.some(e=>p.covered.has(e.ref)))continue
       const active=r.state==='active'||r.state==='disputed'
       if(active && (!endpoints || !proofs.length || proofs.some(e=>p.nodes.get(e.ref)?.version!==e.version || !p.proofs.has(e.ref)))) {
         if(ctx.owner)this.stale(r)
@@ -180,15 +181,15 @@ export class Ontology {
     }
     return p
   }
-  tool(ctx:OntologyContext,name:string,args:unknown) {
+  tool(ctx:OntologyContext,name:string,args:unknown,budget?:number) {
     if(!Object.hasOwn(ontologySchemas,name)) throw Error('invalid_request')
-    return this.handle(ctx,name.slice(9),args,false)
+    return this.handle(ctx,name.slice(9),args,false,budget)
   }
   owner(ctx:OntologyContext,action:string,args:unknown) {
     if(!ctx.owner) throw Error('not_authorized')
     return this.handle(ctx,action,args,true)
   }
-  private handle(ctx:OntologyContext,action:string,args:unknown,owner:boolean){
+  private handle(ctx:OntologyContext,action:string,args:unknown,owner:boolean,budget?:number){
     if(!this.available) throw Error('disabled')
     if(!Object.hasOwn(schemas,action)) throw Error('invalid_request')
     if(action==='graph'||action==='query'||action==='search'||action==='explain'){
@@ -196,8 +197,8 @@ export class Ontology {
       const p=this.db.transaction(()=>this.snapshot(ctx,history))()
       switch(action) {
         case 'graph':return graph(p,parse(schemas.graph,args))
-        case 'search':return search(p,parse(schemas.search,args))
-        case 'query':return query(p,parse(schemas.query,args))
+        case 'search':return search(p,parse(schemas.search,args),budget)
+        case 'query':return query(p,parse(schemas.query,args),budget)
         case 'explain':return explain(p,parse(schemas.explain,args))
       }
     }

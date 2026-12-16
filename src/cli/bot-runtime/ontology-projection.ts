@@ -238,9 +238,13 @@ export function projectOntology(store:BotRuntimeStore, ctx:OntologyContext, anch
     edge(peer,'collaborated_on',ref,'协作参与者',room,p.createdAt)
     if(p.state==='completed') proof(ref,[peer,rootRef],task)
   }
-  for(const m of review?selected(review.memoryIds,id=>store.memory(id)):store.memories(botId)) {
+  const memories=review?selected(review.memoryIds,id=>store.memory(id)):store.memories(botId)
+  const covered=new Set<string>()
+  const {hidden}=store.memoryLibrary.resolve(undefined,now,review&&memories.length?store.memories(botId):memories)
+  for(const m of memories) {
     const room=rooms.get(m.channel)
     if(!room || !store.memoryLibrary.alive(m,now))continue
+    if(hidden.has(m.id)){covered.add(ontologyRef(botId,'Memory',m.id));continue}
     const input=store.inbox(m.source.inboxId)
     if(broad) {
       if(m.senderId!==ownerPhoneId || input && !addInput(input,m.source.quote))continue
@@ -266,6 +270,6 @@ export function projectOntology(store:BotRuntimeStore, ctx:OntologyContext, anch
     if(e.scope?.project) edge(ref,'about',project(e.scope.project,e.scope.project),'项目经验',room,e.updatedAt)
     proof(ref,[rootRef],source ?? ref)
   }
-  return {rootRef,nodes,edges,scopes,subjects,proofs,independent,terms,partial,inputRefs,rooms}
+  return {rootRef,nodes,edges,scopes,subjects,proofs,independent,terms,partial,inputRefs,rooms,covered}
 }
 export type Projection = ReturnType<typeof projectOntology>

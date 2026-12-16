@@ -78,14 +78,21 @@ export class MemoryRetrieval {
     const retrieval: MemoryRetrievalStatus = { mode: vector ? 'hybrid' : 'keyword', ...(warning ? { warning } : {}) }
     return { ranked, retrieval }
   }
-  private inherit(ranked: Array<{ memory: RuntimeMemory; score: number }>) {
+  private inherit(ranked: Array<{ memory: RuntimeMemory; score: number }>, sources: Map<string,string[]>) {
     const byId = new Map(ranked.map(r => [r.memory.id, r]))
-    const inherited = (id: string, seen = new Set<string>()): { score: number; resident: boolean } => {
+    const scores = new Map<string, { score: number; resident: boolean }>()
+    const inherited = (id: string) => {
+      const cached = scores.get(id)
+      if (cached) return cached
       const r = byId.get(id)
-      if (!r || seen.has(id)) return { score: 0, resident: false }
-      seen.add(id)
-      const parents = r.memory.appliesTo ? [] : (r.memory.overrides ?? []).map(id => inherited(id, new Set(seen)))
-      return { score: Math.max(r.score, ...parents.map(p => p.score)), resident: r.memory.core === true && r.memory.tier === 'long' && !r.memory.appliesTo && !Object.keys(r.memory.scope ?? {}).length || parents.some(p => p.resident) }
+      const value = { score: r?.score ?? 0, resident: r?.memory.core === true && r.memory.tier === 'long' && !r.memory.appliesTo && !Object.keys(r.memory.scope ?? {}).length }
+      scores.set(id, value)
+      for (const source of sources.get(id) ?? []) {
+        const parent = inherited(source)
+        value.score = Math.max(value.score, parent.score)
+        value.resident ||= parent.resident
+      }
+      return value
     }
     return ranked.map(r => ({ memory: r.memory, ...inherited(r.memory.id) }))
   }
@@ -100,12 +107,14 @@ export class MemoryRetrieval {
     const revision = this.library.revision(a)
     if (expectedRevision && expectedRevision !== revision) throw new Error('记忆库已变化，请从第一页重新查询')
     const candidates = new Set(this.library.candidates(a, now).map(m => m.id))
-    const records = this.library.all(a).filter(m => (q.history || (q.topic ? candidates.has(m.id) : this.library.alive(m, now))) && (q.topic ? m.topic === q.topic.normalize('NFKC').toLowerCase() : true)
+    const all = this.library.all(a)
+    const records = all.filter(m => (q.history || (q.topic ? candidates.has(m.id) : this.library.alive(m, now))) && (q.topic ? m.topic === q.topic.normalize('NFKC').toLowerCase() : true)
       && (q.scope ? scopeMatches(q.scope, m.scope) : q.topic ? true : scopeMatches(m.scope, a))
       && (q.from === undefined || m.createdAt >= q.from) && (q.to === undefined || m.createdAt <= q.to))
     const { ranked, retrieval } = this.rank(a, records, query, vector)
-    const effective = new Set(this.library.effective(a, now).map(m => m.id))
-    const resolved = q.history || q.topic ? ranked : this.inherit(ranked).filter(r => effective.has(r.memory.id))
+    const current = this.library.resolve(a, now, all)
+    const effective = new Set(current.effective.map(m => m.id))
+    const resolved = q.history || q.topic ? ranked : this.inherit(ranked,current.parents).filter(r => effective.has(r.memory.id))
     const matches = resolved.filter(r => (!q.query || r.score > 0) && (!q.tier || r.memory.tier === q.tier)).sort((a, b) => b.score - a.score || b.memory.updatedAt - a.memory.updatedAt || a.memory.id.localeCompare(b.memory.id))
     // No cached body snapshots: verify both the query and the actual ranked set on every page.
     const cursor = memoryHash([a, filters, revision, retrieval.mode, matches.map(r => [r.memory.id, r.score, effective.has(r.memory.id)])])
@@ -117,10 +126,12 @@ export class MemoryRetrieval {
     query = query.slice(0, 2000)
     const vector = await this.queryVector(query)
     now ??= Date.now()
-    const records = this.library.all(a).filter(m => this.library.alive(m, now) && scopeMatches(m.scope, a))
+    const all = this.library.all(a)
+    const records = all.filter(m => this.library.alive(m, now) && scopeMatches(m.scope, a))
     const { ranked, retrieval } = this.rank(a, records, query, vector)
-    const effective = new Set(this.library.effective(a, now).map(m => m.id))
-    const selected = this.inherit(ranked).filter(r => effective.has(r.memory.id) && (r.resident || r.score > 0))
+    const current = this.library.resolve(a, now, all)
+    const effective = new Set(current.effective.map(m => m.id))
+    const selected = this.inherit(ranked,current.parents).filter(r => effective.has(r.memory.id) && (r.resident || r.score > 0))
       .sort((a, b) => Number(b.resident) - Number(a.resident) || b.score - a.score || a.memory.id.localeCompare(b.memory.id))
     const result: MemoryDisclosure = { long: [], mid: [], overflow: 0, revision: this.library.revision(a), retrieval }
     let chars = 0
