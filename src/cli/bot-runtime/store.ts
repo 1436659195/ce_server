@@ -815,14 +815,14 @@ export class BotRuntimeStore {
     })
   }
   inputs(taskId: string, limit?: number): RuntimeTaskInput[] { return this.queryRows('task_inputs', undefined, { taskId, limit }) }
-  /** 目录确认本身也是当前需求补充；不提前消费聊天批次，待 Router 正常提交。 */
-  recordDirectoryConfirmation(task: RuntimeTask, inputIds: string[]): void {
+  recordResumeInput(task: RuntimeTask, inputIds: string[], executionGuidance?: string): void {
     if (!inputIds.length) return
     const batch = inputIds.map(id => this.requireInbox(id))
-    if (batch.some(m => m.botId !== task.botId || m.groupId !== task.groupId || m.senderId !== task.mandate.ownerPhoneId || m.revokedAt)) throw new Error('目录确认原话归属已失效')
-    const inboxId = batch.at(-1)!.id
+    const { id: inboxId, senderId, groupId, author } = batch.at(-1)!
+    const privateChat = this.conversations.get(task.botId, groupId)?.kind !== 'group'
+    if (batch.some(m => m.revokedAt || m.botId !== task.botId || m.groupId !== groupId || m.senderId !== senderId || !this.sameConversationAuthority(task,m) || privateChat && (m.author === 'bot' || senderId !== task.mandate.ownerPhoneId))) throw Error('恢复消息来源已失效')
     if (this.inputs(task.id).some(i => i.inboxId === inboxId)) return
-    this.put('task_inputs', { id: id('input'), botId: task.botId, taskId: task.id, inboxId, inboxIds: inputIds, kind: 'correction', text: batch.map(m => m.text).join('\n'), attachments: batch.flatMap(m => m.attachments ?? []), revision: task.revision, delivery: 'pending', createdAt: Date.now() } satisfies RuntimeTaskInput)
+    this.put('task_inputs', { id: id('input'), botId: task.botId, taskId: task.id, inboxId, inboxIds: inputIds, author, kind: 'correction', executionGuidance, text: batch.map(m => m.text).join('\n'), attachments: batch.flatMap(m => m.attachments ?? []), revision: task.revision, delivery: 'pending', createdAt: Date.now() } satisfies RuntimeTaskInput)
   }
   input(inputId: string): RuntimeTaskInput | undefined { return this.get('task_inputs', inputId) }
   setInputExperiences(inputId: string, refs: ExperienceRef[]): void {

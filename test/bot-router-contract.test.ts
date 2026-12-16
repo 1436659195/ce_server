@@ -73,6 +73,25 @@ test('权限变化不自动升级快照，Worker来源由宿主绑定且禁止�
   expect(() => bind({ ...call({ action: 'reply' }), workerReplyId: 'forged' })).toThrow()
 })
 
+test('恢复要求兼容 message 和 executionGuidance，代答仅容忍匹配的冗余编号', () => {
+  for (const key of ['message', 'executionGuidance']) {
+    expect(bind(call({ action: 'resume', taskId: 't1', [key]: '改用今天的报表' })).executionGuidance).toBe('改用今天的报表')
+  }
+  expect(() => bind(call({ action: 'resume', taskId: 't1', message: '先停', executionGuidance: '继续' }))).toThrow(/不一致/)
+  expect(() => bind(call({ action: 'resume', taskId: 't1', extra: true }))).toThrow(/可用字段.*executionGuidance/)
+  expect(bind(call({ action: 'answer', taskId: 't1', questionId: 'q1', answer: '第二份' })).questionId).toBe('q1')
+  expect(() => bind(call({ action: 'answer', taskId: 't1', questionId: 'q2' }))).toThrow(/编号/)
+})
+
+test('只把本轮对应结果的验收回话归为回复', () => {
+  const snapshot = { ...bindings(), resultTaskId: 't1', workerReplyId: 'wr1', currentInputIds: [] }
+  for (const action of ['accept', 'approve']) {
+    expect(bind(call({ action, taskId: 't1' }), snapshot).action).toBe('reply')
+    expect(() => bind(call({ action, taskId: 'other' }), snapshot)).toThrow()
+    expect(() => bind(call({ action, taskId: 't1' }))).toThrow()
+  }
+})
+
 test('当前批次的附件自动关联，重复选择当前输入是无副作用的冗余；历史选择保留原ID供账本验权', () => {
   const request = call({ action: 'append', taskId: 't1', priorAttachmentMessageIds: ['m1', 'older-upload'] })
   expect(bind(request)).toMatchObject({ sourceInputIds: ['older-upload'], expectedRevision: 2 })

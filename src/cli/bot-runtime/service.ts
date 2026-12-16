@@ -1503,7 +1503,7 @@ export class BotRuntimeService {
       if (!intent) continue
       if (['stopped', 'failed'].includes(task.state)) {
         if (intent.expired) { this.store.updateTask(task.id, { resumeIntent: undefined, error: RESUME_TIMEOUT }); continue }
-        try { this.resumeTask(task.groupId!==this.opts.getBot(botId).groupId?this.opts.getBot(botId):this.owner(botId,intent.actor),task,`${intent.requestId}:after-stop`,intent.inputIds) }
+        try { this.resumeTask(task.groupId!==this.opts.getBot(botId).groupId?this.opts.getBot(botId):this.owner(botId,intent.actor),task,`${intent.requestId}:after-stop`,intent.inputIds,intent.executionGuidance) }
         catch (error) { this.store.updateTask(task.id, { resumeIntent: undefined, error: this.error(error) }) }
       } else if (task.state !== 'stopping') this.store.updateTask(task.id, { resumeIntent: undefined })
       else if (!intent.expired && Date.now() > intent.expiresAt) this.store.updateTask(task.id, { resumeIntent: { ...intent, expired: true }, error: RESUME_TIMEOUT })
@@ -1685,6 +1685,8 @@ export class BotRuntimeService {
           const artifacts = this.store.artifacts(botId).filter(a=>visibleTaskIds.has(a.taskId)&&(groupId===baseBot.groupId||this.store.conversations.canUse(botId,a.id,this.store.conversations.audience(botId,bot.ownerPhoneId,groupId))))
           const recentMessages = this.store.messages(botId, 60).filter(m=>this.messageVisible(bot,m)).slice(-12)
           const previousReplies = this.store.recentReplies(botId, bot.ownerPhoneId, groupId)
+          const earlyKey = `${messages[0]?.id}:early`
+          let earlyReply = previousReplies.find(r => r.key === earlyKey)
           const previousWork = recentMessages.flatMap(m => {
             const taskId = m.decision && typeof m.decision === 'object' && 'taskId' in m.decision ? m.decision.taskId : undefined
             return typeof taskId === 'string' && visibleTaskIds.has(taskId) ? [taskId] : []
@@ -1721,7 +1723,7 @@ export class BotRuntimeService {
           const experience = this.store.experienceLibrary.search(botId, { query }, visibleExperience)
           const disclosedExperiences = new Set(experience.items.map(e => `${e.id}:${e.version}`))
           for (const task of visibleTasks) for (const ref of task.experienceRefs ?? []) disclosedExperiences.add(`${ref.experienceId}:${ref.version}`)
-          const bindings: RouterBindings = { policyRevision: bot.policyRevision, currentInputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, workerSource: { worker: !!workerMessage, files: !!workerMessage?.artifactIds?.length },
+          const bindings: RouterBindings = { policyRevision: bot.policyRevision, resultTaskId: workerMessage?.purpose === 'result' ? workerMessage.taskId : undefined, currentInputIds: messages.map(m => m.id), workerReplyId: workerMessage?.id, workerSource: { worker: !!workerMessage, files: !!workerMessage?.artifactIds?.length },
             tasks: new Map(visibleTasks.map(t => [t.id, { revision: t.revision, questionId: t.question?.id, caseId: t.caseId }])), cases: new Map(visibleCases.map(c => [c.id, { revision: c.revision ?? 1, scopeComplete: true }])) }
           const workerTask = workerMessage?.taskId ? this.store.task(workerMessage.taskId) : undefined
           const workerCaseExperiences = workerMessage?.lesson && workerTask?.caseId ? this.store.experienceLibrary.listByCase(botId, workerTask.caseId, visibleExperience) : []
@@ -1855,6 +1857,14 @@ export class BotRuntimeService {
             if (proactiveTrigger && !isOntologyRead(call.tool) && !(this.communicationOpen(botId) && isMessagingTool(call.tool)) && !['router_decide', 'memory_search', 'memory_read', 'chat_recent', 'chat_search', 'chat_read', 'case_search', 'task_inspect'].includes(call.tool)) throw new Error('自主联系轮只允许读取相关事实与提交联系决定')
             if (committed || committing) throw new Error('本条消息已提交，请结束本轮')
             if(!sourcesCurrent()) throw new Error('本轮已读资料的来源或权限已改变，请重新查询')
+            if (call.tool === 'reply_now') {
+              if (!message || groupId !== baseBot.groupId || message.author === 'bot' || message.senderId !== baseBot.ownerPhoneId || workerMessage) throw Error('仅可在主人私聊处理新消息时先接话')
+              if (Object.keys(call.arguments).some(k => k !== 'text')) throw Error('reply_now 只需 text')
+              this.store.requireBatch(message.id, active.inputIds)
+              earlyReply ??= this.store.reply({ botId, groupId, inputId: message.id, author: 'router', purpose: 'ack', key: earlyKey, policyRevision: bot.policyRevision, text: boundedText(call.arguments.text, '接话内容', 160) })
+              await this.flush(botId)
+              return { sent: this.store.replyRecord(earlyReply.id)?.state === 'sent', instruction: '继续处理原请求，不要重复接话。' }
+            }
             if (call.tool.startsWith('ontology_')) {
               this.conversationScope(this.opts.getBot(botId), groupId)
               return knowledge(call.tool, call.arguments)
@@ -1893,6 +1903,10 @@ export class BotRuntimeService {
               let decision: RouterDecision
               try { decision = bindRouterDecision(call.arguments, this.opts.getBot(botId), bindings) }
               catch (error) { diagnostic.decision(call.arguments, decisionOrigin, 'validation', false, error); throw error }
+              if (earlyReply && !workerMessage && decision.replies[0] === earlyReply.text && this.store.replyRecord(earlyReply.id)?.state === 'sent') {
+                decision.replies.shift()
+                decision.replyText = decision.replies.join('')
+              }
               this.validateExperienceSelection(botId, decision, disclosedExperiences, visibleExperience)
               if (memoryRevision !== this.store.memoryLibrary.revision(audience)) throw new Error('记忆已变化，请memory_search重新核实后再决策')
               const chosenTaskId = decision.taskId ?? (decision.action === 'reply' && explicitTasks.size === 1 ? [...explicitTasks][0] : undefined)
@@ -1935,7 +1949,7 @@ export class BotRuntimeService {
             if (call.tool === 'memory_write') {
               if (++writes > 10 || !message) throw new Error('记忆写入需要当前用户委托，且不能超出本轮写入预算')
               this.store.requireBatch(message.id, messages.map(m => m.id))
-              const receipt = this.store.memoryLibrary.write({ ...call.arguments, requestId: `${turnSourceId}:${call.arguments.requestId}` }, { ...audience, batch: messages, actor: 'router' })
+              const receipt = this.store.memoryLibrary.write({ expectedRevision: memoryRevision, ...call.arguments, requestId: `${turnSourceId}:${call.arguments.requestId}` }, { ...audience, batch: messages, actor: 'router' })
               for(const memory of receipt.items) this.store.conversations.derive(botId,memory.id,[...session!.sources!].filter(([id])=>id!==memory.id).map(([id,version])=>({id,version})))
               memoryRevision = receipt.revision
               session!.memoryRevision = memoryRevision; rememberVersions(receipt.items)
@@ -2176,7 +2190,7 @@ export class BotRuntimeService {
           if (!committed) {
             if (this.store.pendingInbox(botId).length !== messages.length || messages.some(m => this.store.inbox(m.id)?.state !== 'pending')) continue
             const said = lastAgentText(result)
-            const spoken = decisions !== 0 ? undefined : message && !workerMessage ? { decision: { action: 'reply' }, feasibility: 'can', replies: said ? [said] : [] }
+            const spoken = decisions !== 0 || earlyReply && (!said || said === earlyReply.text) ? undefined : message && !workerMessage ? { decision: { action: 'reply' }, feasibility: 'can', replies: said ? [said] : [] }
               : !message && automationEvent && said ? { decision: { action: 'reply' }, feasibility: 'can', replies: [said] }
               : !message && workerMessage && said ? { decision: { action: 'reply' }, feasibility: 'can', replies: [said], workerReplyIndexes: [0] } : undefined
             if (spoken) {
@@ -2399,6 +2413,7 @@ export class BotRuntimeService {
             taskId: d.taskId!,
             expectedRevision: d.expectedRevision!,
             requestId: message!.id,
+            text: d.action === 'resume' ? d.executionGuidance : undefined,
             ...(confirmingRecoveringStop ? { confirmedStopped: true, text: message!.text.slice(0, 500) || '主人明确要求停止待核对任务' } : {}),
           },
           inputIds,
@@ -2420,9 +2435,9 @@ export class BotRuntimeService {
               this.store.control(botId, message!.id, () => ({ stopped: true }))
             }
           } else if (targetTask.state === 'stopping') {
-            this.store.control(botId, `${message!.id}:intent`, () => this.store.updateTask(targetTask.id, { resumeIntent: { requestId: message!.id, actor: message!.senderId, requestedAt: Date.now(), expiresAt: Date.now() + (this.opts.resumeIntentMs ?? RESUME_INTENT_MS), inputIds } }))
+            this.store.control(botId, `${message!.id}:intent`, () => this.store.updateTask(targetTask.id, { resumeIntent: { requestId: message!.id, actor: message!.senderId, requestedAt: Date.now(), expiresAt: Date.now() + (this.opts.resumeIntentMs ?? RESUME_INTENT_MS), inputIds, executionGuidance: d.executionGuidance } }))
           } else {
-            this.resumeTask(bot, targetTask, message!.id, inputIds)
+            this.resumeTask(bot, targetTask, message!.id, inputIds, d.executionGuidance)
           }
         }
       }
@@ -3513,10 +3528,10 @@ export class BotRuntimeService {
       void this.pump(bot.botId)
     } else if (p.action === 'resume') {
       if (task.state === 'stopping') {
-        this.store.control(bot.botId, `${p.requestId}:intent`, () => { if (!this.store.task(task.id)?.resumeIntent) this.store.updateTask(task.id, { resumeIntent: { requestId: p.requestId, actor, requestedAt: Date.now(), expiresAt: Date.now() + (this.opts.resumeIntentMs ?? RESUME_INTENT_MS), inputIds: confirmationInputIds } }) })
+        this.store.control(bot.botId, `${p.requestId}:intent`, () => { if (!this.store.task(task.id)?.resumeIntent) this.store.updateTask(task.id, { resumeIntent: { requestId: p.requestId, actor, requestedAt: Date.now(), expiresAt: Date.now() + (this.opts.resumeIntentMs ?? RESUME_INTENT_MS), inputIds: confirmationInputIds, executionGuidance: p.text } }) })
         return this.view(bot.botId, actor, conversationId)
       }
-      this.resumeTask(bot, task, p.requestId, confirmationInputIds)
+      this.resumeTask(bot, task, p.requestId, confirmationInputIds, p.text)
     } else throw new Error('未知控制动作')
     return this.view(bot.botId, actor, conversationId)
   }
@@ -3553,7 +3568,7 @@ export class BotRuntimeService {
     } finally { this.directoryApprovals.delete(bot.botId); this.configuring.delete(bot.botId); this.releaseQuiescing(bot.botId) }
     this.resumeTask(this.owner(bot.botId, actor), this.requireTask(bot.botId, task.id), p.requestId, confirmationInputIds)
   }
-  private resumeTask(bot: RuntimeBot, task: RuntimeTask, requestId: string, confirmationInputIds?: string[]): void {
+  private resumeTask(bot: RuntimeBot, task: RuntimeTask, requestId: string, confirmationInputIds?: string[], executionGuidance?: string): void {
     if (this.stopped || this.quiescing.has(bot.botId) || !this.enabled(bot.botId)) throw new Error('请先启用前台与 Worker 模式并等待切换完成')
     if (task.groupWork || task.groupId !== bot.groupId && !this.taskExecutionCurrent(task)) throw new Error('原群任务授权已改变，请重新交办')
     if (!['stopped', 'failed', 'waiting_user', 'recovering'].includes(task.state)) throw new Error('任务当前不需要恢复')
@@ -3562,6 +3577,7 @@ export class BotRuntimeService {
     if (operations.some(o => o.state === 'unknown') || runs.some(r => r.state === 'unknown')) throw new Error('旧操作/执行结果未知，请先核对旧执行与项目结果，不能直接重跑')
     const changed = task.mandate.policyRevision !== bot.policyRevision || task.mandate.directory !== bot.directory
     const patch: Partial<RuntimeTask> = { state: 'queued', error: undefined, resumeIntent: undefined, automationOccurrenceId: undefined }
+    if (changed || confirmationInputIds?.length) Object.assign(patch, { revision: task.revision + 1, question: undefined, followup: undefined })
     if (changed) {
       if (task.mandate.ownerPhoneId !== bot.ownerPhoneId || task.groupId !== bot.groupId || task.mandate.directory === bot.directory || task.mandate.policyRevision >= bot.policyRevision || task.mandate.executionMode !== 'full-access' || bot.workerAccessMode !== 'full-access' || !['stopped', 'failed'].includes(task.state)) throw new Error('原任务授权已改变，不能直接恢复；请按当前权限重新确认工作范围')
       if (this.hasWorkers(bot.botId) || runs.some(r => r.state !== 'exited') || operations.some(o => ['pending_approval', 'approved', 'running'].includes(o.state))) throw new Error('旧执行或操作尚未结束，请先核对并停止后继续')
@@ -3571,13 +3587,12 @@ export class BotRuntimeService {
       const confirmationText = confirmationInputIds.map(id => this.store.inbox(id)?.text ?? '').join('\n')
       Object.assign(patch, {
         mandate: { ...task.mandate, directory: bot.directory, policyRevision: bot.policyRevision, safetyInstructions: policy.instructions },
-        revision: task.revision + 1, question: undefined, followup: undefined,
         directoryContinuation: { fromDirectory: task.mandate.directory, toDirectory: bot.directory, previousPolicyRevision: task.mandate.policyRevision, policyRevision: bot.policyRevision, actor: bot.ownerPhoneId, requestId, confirmedAt: Date.now(), confirmationText: confirmationText || 'owner 通过继续按钮确认在当前工作目录继续原任务', previousQuestion: task.question },
       } satisfies Partial<RuntimeTask>)
     } else if (task.mandate.ownerPhoneId !== bot.ownerPhoneId) throw new Error('原任务 owner 授权已改变')
     this.store.control(bot.botId, requestId, () => {
       const updated = this.store.updateTask(task.id, patch)
-      if (changed) this.store.recordDirectoryConfirmation(updated, confirmationInputIds ?? [])
+      if (confirmationInputIds?.length) this.store.recordResumeInput(updated, confirmationInputIds, executionGuidance)
       return updated
     }); void this.pump(bot.botId)
   }
@@ -3748,7 +3763,10 @@ export class BotRuntimeService {
       const r = this.store.automations.occurrence(automationId)
       if (!r || !this.store.automations.current(r) || !this.automationAuthorized(this.store.automations.get(reply.botId, r.jobId))) return '事件委托已失效'
     }
-    if (!reply.taskId) return undefined
+    if (!reply.taskId) {
+      if (reply.purpose === 'ack' && reply.inputId && this.store.inbox(reply.inputId)?.state !== 'pending') return '本轮已结束，省略接话'
+      return undefined
+    }
     const task = this.store.task(reply.taskId)
     if (!task || task.botId !== reply.botId) return '关联工单不存在或不属于本数字人'
     if(task.groupWork&&reply.author==='router'&&reply.purpose!=='question')return '群子任务结果由协调者统一汇总交付'
@@ -3804,6 +3822,7 @@ export class BotRuntimeService {
       : !reply.sourceReplyId ? 3 : reply.purpose === 'question' ? 0 : reply.purpose === 'answer' ? 1 : reply.purpose === 'result' ? 2 : 3
     const ready = eligible.filter(reply => {
       if (blocked?.has(reply.groupId) || !this.maySend(reply)) return false
+      if (reply.purpose === 'ack' && !reply.taskId) return true
       if (reply.author === 'router' && hasNewInput && (reply.attemptedAt === undefined || reply.openCommunication && !this.store.pendingInbox(botId).some(input => input.id === reply.inputId))) return false
       if (!reply.replyGroupId || !reply.bubbleIndex || reply.attemptedAt !== undefined) return true
       const earlier = this.store.replies(botId).filter(r => r.replyGroupId === reply.replyGroupId && (r.bubbleIndex ?? 0) < reply.bubbleIndex!)
