@@ -19,7 +19,7 @@ function claudeFailure(message: Extract<SDKMessage, { type: 'result' }>) {
 
 interface Options {
   guest?: boolean
-  cwd: string; model?: string; effort?: 'low' | 'medium' | 'high'; executable?: string
+  cwd: string; model?: string; effort?: import('./types').Effort; executable?: string
   accessMode?: WorkerAccessMode
   onToolCall(call: CodexToolCall): Promise<unknown>
   /** Host-only test seams; never populated from chat or remote RPC. */
@@ -62,6 +62,20 @@ export class ClaudeRuntime {
   private interruptedWrites = new Map<string, Promise<unknown>>()
   private temporaryDirectory?: string
   constructor(private readonly options: Options) { this.executable = options.executable ?? Bun.which('claude') ?? 'claude' }
+
+  static async models(executable: string, cwd: string) {
+    const prompt = new InputQueue()
+    const abortController = new AbortController()
+    const client = query({ prompt, options: {
+      cwd, pathToClaudeCodeExecutable: executable, abortController, persistSession: false,
+      tools: [], settingSources: ['user'], strictMcpConfig: true, skills: [], agents: {}, plugins: [],
+      settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} },
+      env: { ...process.env, CLAUDECODE: undefined }, stderr: () => {},
+    } })
+    const timer = setTimeout(() => abortController.abort(), 6000)
+    try { return await client.supportedModels() }
+    finally { clearTimeout(timer); prompt.end(); client.close(); abortController.abort() }
+  }
 
   initialize(): Promise<void> {
     if (this.closing) return Promise.reject(this.failure ?? new Error('CC runtime 已关闭'))
@@ -192,7 +206,7 @@ export class ClaudeRuntime {
           ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '数字人只能使用当前宿主明确授权的工具' },
         permissionMode: 'default',
         systemPrompt: fullAccess ? { type: 'preset', preset: 'claude_code', append: thread.instructions } : thread.instructions, ...(thread.resume ? { resume: thread.id } : { sessionId: thread.id }),
-        persistSession: !thread.ephemeral, model: this.options.model, effort: this.options.effort ?? 'low',
+        persistSession: !thread.ephemeral, model: this.options.model, effort: this.options.effort === 'auto' ? undefined : (this.options.effort ?? 'low') as SDKOptions['effort'],
         includePartialMessages: true, extraArgs: { 'replay-user-messages': null },
         env: { ...process.env, TMPDIR: temporaryDirectory, TMP: temporaryDirectory, TEMP: temporaryDirectory,
           CLAUDECODE: undefined, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' },

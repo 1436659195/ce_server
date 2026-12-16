@@ -738,7 +738,7 @@ async function main(): Promise<void> {
   }
   const messagingLocalApi = new MessagingLocalApi(messagingHost.engine, { tokenPath: join(homedir(), '.ce', 'messaging', 'api.token') })
   const hostMetrics = createHostMetricsSampler(root)
-  const dispatchDomainRpc = createDomainRpcRouter({ chatHub, hostMetrics })
+  const dispatchDomainRpc = createDomainRpcRouter({ chatHub, hostMetrics, claudeExecutable: claudeBin ?? undefined })
   for (const ownerId of authorized) { messagingHost.vaultApi.authorizeOwner(ownerId); messagingHost.custody.authorizeOwner(ownerId) }
   let shuttingDownRuntime = false
   let restartRequested = false
