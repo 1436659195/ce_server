@@ -1444,7 +1444,7 @@ test('Router验收返工复用原卷宗会话，旧Worker退出后才启动修�
   f.send(1,'写报告，保留原文引用'); await waitFor(()=>f.started()===1)
   const task=f.store.tasks()[0]
   expect(JSON.parse(f.workerPayloads[0]).task.executionGuidance).toBe('报告保留原文引用，不省略必要条件')
-  resultDecisions.push({action:'revise',taskId:task.id,feedback:'缺少局限分析，按原目标补全',executionGuidance:'保留原文引用，说明未核实部分',replies:[]})
+  resultDecisions.push({action:'revise',taskId:task.id,feedback:'缺少局限分析，按原目标补全',executionGuidance:'保留原文引用，说明未核实部分',replies:['初稿还缺局限分析，我会补齐。']})
   await f.workerCall('work_finish',{noLessonReason:'本次仅按既有步骤核对材料，没有新增可复用方法。',revision:1,text:'初稿完成',artifactIds:[],checks:['核对结构']})
   await waitFor(()=>f.store.task(task.id)?.state==='queued')
   expect(f.started()).toBe(1)
