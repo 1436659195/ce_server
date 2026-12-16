@@ -14,8 +14,8 @@ export function ontologyMode(store: BotRuntimeStore): OntologyMode {
 }
 
 const descriptions = {
-  ontology_search: 'Find known people, conversations, capabilities or work. Use returned refs and versions. Distinguish namesakes by context.',
-  ontology_query: 'Follow one or two hops from a known ref. Separate system facts, declarations and individual judgments.',
+  ontology_search: 'Find objects or personal records. Filter by Event (shared history), Claim (capability judgment), Link (knowledge association) or Message (original words). Use recordId to check evidence. Up to 20 per page, continue with nextCursor.',
+  ontology_query: 'Follow one or two hops from a known ref. Use participated_in for shared events. Up to 20 per page. Distinguish system facts, declarations and judgments.',
   ontology_explain: 'Check evidence, counterevidence and the latest status of one relationship before relying on it.',
   ontology_upsert: 'Save a durable, evidenced Claim (demonstrated), Event (participated_in) or Link (relevant_to). Create at version 0, update with recordId and full evidence.',
   ontology_remove: 'Withdraw a personal judgment. For owner_forget include instructionId of the explicit current owner request. Does not erase chat history.'
@@ -29,7 +29,7 @@ const specs: CodexToolSpec[] = Object.entries(ontologySchemas).map(([name, schem
 export const isOntologyRead = (tool: string) => ['ontology_search', 'ontology_query', 'ontology_explain'].includes(tool)
 export const ontologyTools = (mode: OntologyMode = 'off') => mode === 'off' ? [] : mode === 'managed' ? specs : specs.filter(t => isOntologyRead(t.name))
 export const ontologyInstructions = (mode: OntologyMode) =>
-  '按需查人、项目、任务与经历的关联。原话查消息，偏好查记忆，方法查经验。关系不授予权限。区分事实、自述、观察、推断，冲突时核对依据。普通沟通无需查图。主人委托明确时可直接用自己的话去已加入的群里询问，尊重明确保密要求，按真实回执汇报。' +
+  '查共同经历用 ontology_search 的 Event 类型，核对原话用 ontology_explain。找不到时可从本人查 participated_in，消息命中只说明原话仍在。偏好查记忆，方法查经验。关系不授予权限。区分事实、自述、观察、推断，冲突时核对依据。普通沟通无需查图。主人委托明确时可直接用自己的话去已加入的群里询问，尊重明确保密要求，按真实回执汇报。' +
   (mode === 'managed' ? '只保存有长期价值、可验证的关联。使用本轮工具返回的引用和版本。一次交付仅支持具体观察，分清委托、执行和验收。不要记录寒暄、赞美、猜测和待办，不能改写人格。仅在主人明确要求忘记该判断时使用 owner_forget。写入冲突重读一次，失败不阻塞正常业务。' : '')
 
 export function ontologyTurn(store: BotRuntimeStore, ctx: OntologyContext, mode: OntologyMode, messages: RuntimeInbox[]) {
@@ -39,7 +39,7 @@ export function ontologyTurn(store: BotRuntimeStore, ctx: OntologyContext, mode:
     if (mode !== ontologyMode(store) || !ontologyTools(mode).some(t => t.name === tool)) throw Error('disabled')
     if (isOntologyRead(tool)) {
       if (++reads > 5) throw Error('本轮关联查询已达上限，请使用现有结果')
-      const result = store.ontology.tool(ctx, tool, args)
+      const result = store.ontology.tool(ctx, tool, args, remaining)
       const found: string[] = []
       const text = JSON.stringify(result, (key, value) => {
         if (typeof value === 'string' && ['ref', 'scopeRef', 'subject', 'object', 'recordId'].includes(key)) found.push(value)
