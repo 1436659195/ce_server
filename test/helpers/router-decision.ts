@@ -15,5 +15,5 @@ export function routerCall(p: Record<string, any>): Record<string, unknown> {
   if (['start', 'append', 'ask_worker', 'answer', 'revise'].includes(action) && p.experienceRefs !== undefined) decision.experienceRefs = p.experienceRefs
   if (action === 'revise') decision.feedback = p.feedback
   if (action === 'answer' && p.answer !== undefined) decision.answer = p.answer
-  return { decision, feasibility, replies: replies ?? (replyText ? [replyText] : []), basis, cancelReplyIds, workerReplyIndexes, sessionReview: p.sessionReview, ...(p.acceptLesson !== undefined ? { acceptLesson: p.acceptLesson } : {}) }
+  return { decision, feasibility, ownerRequestedSilence: p.ownerRequestedSilence, replies: replies ?? (replyText ? [replyText] : []), basis, cancelReplyIds, workerReplyIndexes, sessionReview: p.sessionReview, ...(p.acceptLesson !== undefined ? { acceptLesson: p.acceptLesson } : {}) }
 }
