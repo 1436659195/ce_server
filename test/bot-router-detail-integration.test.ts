@@ -75,8 +75,8 @@ test('Router and owner dossier share evidence, corrections and scoped forget', a
   const source = f.send('确定小蓝方案为最终方案')
   await until(() => !!f.turns[0])
   const first = f.turns[0]
-  expect(f.threads[0].tools.filter(t => t.name.startsWith('ontology_'))).toHaveLength(5)
-  const find = async (query: string) => (await first.call('ontology_search', { query }) as any).items[0]
+  expect((await first.call('knowledge', {}) as unknown[]).length).toBe(5)
+  const find = async (query: string) => (await first.call('knowledge', { action: 'ontology_search', params: { query } }) as any).items[0]
   const self = await find('小白白'), message = await find('小蓝方案')
   const args = { requestId: 'new', expectedVersion: 0, kind: 'Event', predicate: 'participated_in', subject: self.ref, object: message.ref,
     summary: '主人确认小蓝方案', scopeRef: message.scopeRef, evidence: [{ ref: message.ref, version: message.version, role: 'support' }] }

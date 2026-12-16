@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { WorkerAccessMode } from './worker-policy'
@@ -10,6 +10,8 @@ import { checkCodexProtocol, cliVersion, compatibilityKey, compatibleCapabilitie
 export interface CodexToolSpec { name: string; description: string; inputSchema: Record<string, unknown> }
 export interface CodexToolCall { threadId: string; turnId: string; callId: string; tool: string; arguments: Record<string, unknown> }
 export interface CodexTurnUsage {
+  contextTokens?: number
+  contextWindow?: number
   inputTokens: number
   outputTokens: number
   cachedTokens?: number
@@ -33,6 +35,7 @@ interface Options {
   effort?: import('./types').Effort
   onToolCall: (call: CodexToolCall) => Promise<unknown>
   onNotification?: (event: CodexNotification) => void
+  onContext?: (tokens: number, window: number) => void
   requestTimeoutMs?: number
   /** 宿主测试专用命令，不可来自聊天输入或远端 RPC。 */
   command?: string[]
@@ -144,8 +147,7 @@ export class CodexAppServer {
     })
   }
 
-  private async safeCommand(): Promise<string[]> {
-    const executable = this.options.executable ?? 'codex'
+  private async safeCommand(executable = this.options.executable ?? 'codex'): Promise<string[]> {
     try {
       this.version = cliVersion(await this.probe(executable, ['--version'], 5000), 'codex')
     } catch (error) { throw error instanceof RuntimeCompatibilityError ? error : new Error('无法启动 Codex CLI，请检查工作设备上的安装与可执行文件路径') }
@@ -153,6 +155,10 @@ export class CodexAppServer {
     let capabilities = compatibleCapabilities(key)
     if (!capabilities) {
       const help = await this.probe(executable, ['app-server', '--help'], 5000).catch(error => { throw runtimeFailure('Codex', error, '无法检查 Codex app-server 入口，请核对 CLI 安装') })
+      if (!this.options.executable && executable === 'codex' && !help.includes('--stdio')) {
+        const installed = Bun.which(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'packages/app-server-daemon/current/bin/codex'))
+        if (installed) return this.safeCommand(installed)
+      }
       requireCliOptions(help, ['--stdio'], `Codex ${this.version}`)
       const directory = mkdtempSync(join(tmpdir(), 'ce-codex-protocol-'))
       try {
@@ -225,6 +231,7 @@ export class CodexAppServer {
     await this.initialize()
     if (this.startingThreads.has(threadId) || [...this.turns.keys()].some(key => key.startsWith(`${threadId}\0`))) throw new Error('此线程已有活动轮次，请使用带轮次校验的 steer')
     this.startingThreads.add(threadId)
+    this.threadUsage.delete(threadId)
     let response: { turn: CodexTurn }
     try {
       response = await this.call<{ turn: CodexTurn }>('turn/start', {
@@ -310,12 +317,23 @@ export class CodexAppServer {
       const p = event.params as { threadId?: string; tokenUsage?: Record<string, unknown>; usage?: Record<string, unknown> }
       const raw = (p.tokenUsage as Record<string, unknown> | undefined)?.last ?? p.tokenUsage ?? p.usage
       const parsed = this.extractUsage(raw as Record<string, unknown> | undefined)
-      if (typeof p.threadId === 'string' && parsed) this.threadUsage.set(p.threadId, parsed)
+      if (typeof p.threadId === 'string' && parsed) {
+        const limit = Number(p.tokenUsage?.modelContextWindow ?? p.tokenUsage?.model_context_window)
+        if (p.tokenUsage?.last && Number.isSafeInteger(limit) && limit > 0) {
+          parsed.contextWindow = limit
+          parsed.contextTokens = parsed.totalTokens
+          this.options.onContext?.(parsed.contextTokens, limit)
+        }
+        this.threadUsage.set(p.threadId, parsed)
+      }
     }
     if (event.method === 'turn/started' || event.method === 'turn/completed') {
       const p = event.params as { threadId: string; turn: CodexTurn }
       if (typeof p.threadId === 'string' && typeof p.turn?.id === 'string') {
-        const turnUsage = this.extractUsage(p.turn.usage as unknown as Record<string, unknown> | undefined) ?? this.threadUsage.get(p.threadId)
+        const turnUsage = this.extractUsage(p.turn.usage as unknown as Record<string, unknown> | undefined)
+        const last = this.threadUsage.get(p.threadId)
+        if (turnUsage && last?.contextWindow) Object.assign(turnUsage, { contextTokens: last.contextTokens, contextWindow: last.contextWindow })
+        else if (!turnUsage && last) p.turn.usage = last
         p.turn = this.safeTurn(turnUsage ? { ...p.turn, usage: turnUsage } : p.turn)
         const key = this.turnKey(p.threadId, p.turn.id)
         if (event.method === 'turn/completed') {

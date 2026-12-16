@@ -148,8 +148,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=$TARGET
-Restart=always
+ExecStart="$TARGET" --daemon
+Restart=on-failure
+RestartSec=3
+WatchdogSec=90s
+WatchdogSignal=SIGKILL
 
 [Install]
 WantedBy=default.target

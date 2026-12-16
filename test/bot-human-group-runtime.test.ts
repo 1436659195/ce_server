@@ -166,7 +166,7 @@ for(const invalid of ['activity-withdrawn','source-invalid'])test(`${invalid} pr
  if(invalid==='activity-withdrawn')f.store.groupBlackboard.revoke('g','old-running');else f.current(false)
  await (f.runtime as any).syncGroupActivities();expect(f.published).toHaveLength(1)
 })
-test('Router policy delegates chat and work choices and exposes a readonly shared board',()=>{expect(ROUTER_INSTRUCTIONS).toContain('decides on its own whether to reply, stay silent, start work, or continue existing work');expect(ROUTER_INSTRUCTIONS).not.toContain('requiresOwnerAnswer');expect(ROUTER_TOOLS.some(tool=>tool.name==='work_group_board')).toBe(true)})
+test('Router policy delegates chat and work choices and exposes a readonly shared board',()=>{expect(ROUTER_INSTRUCTIONS).toContain('decides on its own whether to reply, stay silent, start work, or continue existing work');expect(ROUTER_INSTRUCTIONS).not.toContain('requiresOwnerAnswer');expect(JSON.stringify(ROUTER_TOOLS.find(tool=>tool.name==='messages'))).toContain('work_group_board')})
 
 test('a group Bot source starts a real bounded Worker and reads under the digital person policy',async()=>{
  const {writeFileSync,readFileSync}=await import('node:fs')
