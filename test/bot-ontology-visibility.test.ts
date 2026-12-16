@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BotRuntimeStore } from '../src/cli/bot-runtime/store'
-import { projectOntology, ontologyRef, type OntologyContext } from '../src/cli/bot-runtime/ontology-projection'
+import { projectOntology, ontologyRef, type OntologyContext, type OntologyNode } from '../src/cli/bot-runtime/ontology-projection'
 import { botPermissionPreset } from '../src/cli/bot-permissions'
 import type { RuntimeMemory } from '../src/cli/bot-runtime/types'
 
@@ -26,8 +26,29 @@ function setup(){
   }
   const graph=(groupId?:string)=>projectOntology(store,groupId?{...ctx,owner:false,groupId}:ctx)
   const has=(groupId?:string)=>graph(groupId).nodes.has(ontologyRef('b','Memory','mem'))
-  return {store,input,memory,graph,has}
+  return {store,input,memory,graph,has,ctx}
 }
+
+test('a temporary replacement hides the earlier memory and its links without invalidating their evidence',()=>{
+  const {store,input,memory,graph,ctx}=setup()
+  const msg=input('dm')
+  const base=memory(msg.id,{topic:'频率',appliesTo:'项目周报'})
+  const before=graph()
+  const target=ontologyRef('b','Memory',base.id)
+  const evidence=before.nodes.get(before.inputRefs.get(msg.id)!)!
+  const owner=(name:string,args:unknown):any=>store.ontology.owner(ctx,name,args)
+  const {recordId}=store.ontology.tool(ctx,'ontology_upsert',{
+    requestId:'link',kind:'Link',predicate:'relevant_to',subject:target,object:before.rootRef,scopeRef:evidence.scopeRef,
+    summary:'汇报约定',expectedVersion:0,evidence:[{ref:evidence.ref,version:evidence.version,role:'support'}]
+  }) as {recordId:string}
+  expect(owner('search',{query:'汇报约定',type:'Link'}).items[0].recordId).toBe(recordId)
+  const current=memory(input('dm',2).id,{id:'current',topic:'频率',appliesTo:base.appliesTo,overrides:[base.id]})
+  expect(owner('search',{query:'频率',type:'Memory'}).items.map((m:OntologyNode)=>m.ref)).toEqual([ontologyRef('b','Memory','current')])
+  expect(owner('search',{query:'汇报约定',type:'Link'}).total).toBe(0)
+  store.saveMemory({...current,expiresAt:1})
+  expect(owner('explain',{recordId}).record).toMatchObject({status:'active',version:1})
+  expect(graph().nodes.has(target)).toBe(true)
+})
 
 test('owner memory follows the original utterance across active rooms without disclosing it to a group',()=>{
   const {store,input,memory,graph,has}=setup()

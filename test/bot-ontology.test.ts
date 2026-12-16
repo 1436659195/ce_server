@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { BotRuntimeStore } from '../src/cli/bot-runtime/store'
 import { MessengerEngine } from '../src/cli/messaging/engine'
 import { botPermissionPreset } from '../src/cli/bot-permissions'
+import { ontologyTurn } from '../src/cli/bot-runtime/ontology-tools'
 import type { OntologyContext, OntologyNode } from '../src/cli/bot-runtime/ontology'
 
 const fixtures:Array<()=>void>=[]
@@ -38,8 +39,12 @@ test('owner graph spans groups on the first page, can hide messages and jump to 
   const hidden=f.owner('graph',{hideMessages:true})
   expect(hidden.nodes.some((n:OntologyNode)=>n.type==='Message')).toBe(false)
   expect(hidden.groups.messages).toBeUndefined()
-  expect(hidden.groups.insights).toBeUndefined()
-  expect(hidden.totalEdges).toBe(page.totalEdges-page.groups.messages-1)
+  expect(hidden.groups.insights).toBe(1)
+  expect(hidden.totalEdges).toBe(page.totalEdges-page.groups.messages)
+  const event=hidden.edges.find((e:{kind:string})=>e.kind==='Event')
+  expect(hidden.nodes.find((n:OntologyNode)=>n.ref===event.object)).toMatchObject({type:'Event',label:f.write.summary,recordId:event.recordId})
+  expect(JSON.stringify(hidden)).not.toContain(f.first.text)
+  expect(f.owner('explain',{recordId:event.recordId}).object.ref).toBe(f.msg.ref)
   const all=f.owner('graph',{group:'messages'})
   const last=Math.ceil(all.totalEdges/6)
   const tail=f.owner('graph',{group:'messages',page:last,limit:6})
@@ -47,6 +52,40 @@ test('owner graph spans groups on the first page, can hide messages and jump to 
   expect(tail.nextCursor).toBeUndefined()
   expect(()=>f.owner('graph',{page:0})).toThrow('invalid_request')
   expect(()=>f.owner('graph',{group:'unknown'})).toThrow('invalid_request')
+})
+test('search resolves a visible relationship, not a raw message or a withdrawn judgment',()=>{
+  const f=fixture()
+  const {recordId}=f.tool('upsert',{...f.write,summary:'Q617 盘点确认'})
+  const find={query:'q617',type:'Event'}
+  const hit=f.tool('search',find).items[0]
+  expect(hit).toMatchObject({type:'Event',recordId,version:1,ref:recordId,status:'active'})
+  expect(f.tool('search',{query:'讨论方案1'}).items[0].recordId).toBe(recordId)
+  expect(f.tool('search',{...find,scopeRef:'invalid'}).total).toBe(0)
+  expect(f.tool('search',find,{...f.ctx,owner:false,groupId:'dm'}).total).toBe(0)
+  expect(f.tool('query',{ref:hit.ref}).items).toMatchObject([{recordId}])
+  expect(f.owner('graph',{ref:hit.ref,hideMessages:true}).totalEdges).toBe(1)
+  expect(f.owner('search',{query:'讨论方案1',hideMessages:true}).items).toMatchObject([{recordId}])
+  expect(f.owner('explain',{recordId,version:hit.version}).evidence[0].ref).toBe(f.msg.ref)
+  f.owner('remove',{recordId,requestId:'forget-q617',reason:'owner_forget',expectedVersion:1})
+  expect(f.tool('search',find).total).toBe(0)
+  expect(f.tool('search',{query:'讨论方案1',type:'Message'}).total).toBe(1)
+  expect(()=>f.tool('query',{ref:hit.ref})).toThrow('not_found')
+})
+test('a large query fits two distinct pages of expanded relationships into one router turn',()=>{
+  const f=fixture()
+  for(let i=2;i<=50;i++)f.input(i)
+  const ref=f.tool('search',{query:'主人',type:'Person'}).items[0].ref
+  const ask=ontologyTurn(f.store,f.ctx,'managed',[])
+  const read=(cursor?:string)=>ask('ontology_query',{ref,relations:['sent'],limit:50,cursor}) as {items:{recordId:string}[];nextCursor?:string;total:number}
+  const first=read(),next=read(first.nextCursor)
+  expect(first.total).toBe(50)
+  expect(first.items.length).toBeGreaterThan(0)
+  expect(first.items.length).toBeLessThan(20)
+  expect(next.items.length).toBeGreaterThan(0)
+  expect(next.nextCursor).toBeDefined()
+  const rows=[...first.items,...next.items]
+  expect(new Set(rows.map(e=>e.recordId)).size).toBe(rows.length)
+  expect(JSON.stringify(first).length+JSON.stringify(next).length).toBeLessThanOrEqual(12000)
 })
 test('events use durable per observer CAS, request hashes, evidence, and one replay result',async()=>{
   const f=fixture()
@@ -127,12 +166,14 @@ test('real tasks, cases, deliverables and experience support claims and disputes
     evidence:[{ref:taskNode.ref,version:taskNode.version,role:'support'},{ref:f.msg.ref,version:f.msg.version,role:'counter'}]}
   const saved=f.tool('upsert',request)
   expect(saved.state).toBe('disputed')
+  expect(f.tool('search',{query:'重绘',type:'Claim'}).items[0]).toMatchObject({recordId:saved.recordId,status:'disputed'})
   expect(f.tool('explain',{recordId:saved.recordId}).evidence).toHaveLength(2)
   const query=f.tool('query',{ref:taskNode.ref,depth:2})
   expect(query.items.some((e:any)=>e.objectNode.type==='Artifact')).toBe(true)
   expect(query.items.some((e:any)=>e.objectNode.type==='Case')).toBe(true)
   expect(JSON.stringify(f.owner('graph',{}))).not.toContain('/private')
   f.store.updateTask(task.id,{revision:2})
+  expect(f.tool('search',{query:'重绘',type:'Claim'}).total).toBe(0)
   expect(()=>f.tool('explain',{recordId:saved.recordId})).toThrow('not_found')
 })
 test('pagination binds observer and version, including experience 80 and disabled links',()=>{

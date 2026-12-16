@@ -69,11 +69,33 @@ export class MemoryLibrary {
   }
   alive(m: RuntimeMemory, now: number): boolean { return m.status === 'active' && (m.startsAt ?? -Infinity) <= now && (m.expiresAt ?? Infinity) > now && !this.ended(m) }
   candidates(a: MemoryAudience, now = Date.now()): RuntimeMemory[] { return this.all(a).filter(m => ['active','suppressed'].includes(m.status) && (m.expiresAt ?? Infinity) > now && !this.ended(m)) }
+  resolve(a: MemoryAudience | undefined, now: number, rows = a ? this.all(a) : []) {
+    const candidates = rows.filter(m => this.alive(m, now) && (!a || scopeMatches(m.scope, a)))
+    const byId = new Map(rows.map(m => [m.id, m]))
+    const parents = new Map<string, string[]>()
+    const hidden = new Set<string>()
+    const pending = [...candidates]
+    while (pending.length) {
+      const m = pending.pop()!
+      if (parents.has(m.id)) continue
+      const sources: string[] = []
+      parents.set(m.id, sources)
+      const links = m.supersedes ? [...(m.overrides ?? []), m.supersedes] : m.overrides ?? []
+      for (const id of links) {
+        const parent = byId.get(id)
+        if (!parent || id === m.id || parent.channel !== m.channel || parent.senderId !== m.senderId) continue
+        if (a ? !scopeMatches(parent.scope, a) : !sameScope(parent.scope, m.scope)) continue
+        if ((m.appliesTo || parent.appliesTo) && (!m.topic || m.topic !== parent.topic || m.appliesTo !== parent.appliesTo || !sameScope(m.scope, parent.scope))) continue
+        if (m.supersedes === id && parent.supersededBy !== m.id) continue
+        sources.push(id)
+        hidden.add(id)
+        pending.push(parent)
+      }
+    }
+    return { effective: candidates.filter(m => !hidden.has(m.id)), parents, hidden }
+  }
   effective(a: MemoryAudience, now = Date.now()): RuntimeMemory[] {
-    const candidates = this.all(a).filter(m => this.alive(m, now) && scopeMatches(m.scope, a))
-    // A semantic situation cannot be evaluated by IDs. Keep its explicit relation for Router.
-    const hidden = new Set(candidates.filter(m => !m.appliesTo).flatMap(m => m.overrides ?? []))
-    return candidates.filter(m => !hidden.has(m.id))
+    return this.resolve(a, now).effective
   }
   private index(m: RuntimeMemory): void {
     if (this.isPurged(m.botId)) return
@@ -214,11 +236,13 @@ export class MemoryLibrary {
         for (const conflict of relationTargets) {
           const old = checked.get(conflict.memoryId)!
           this.checkSourceOrder(old, source)
-          if (conflict.relation === 'supersedes') {
+          const bounded = change.expiresAt !== undefined && change.expiresAt > now && m.kind === 'agreement' && old.kind === m.kind
+            && m.topic === old.topic && sameScope(m.scope,old.scope) && m.appliesTo === old.appliesTo
+          if (conflict.relation === 'supersedes' && !bounded) {
             if (m.tier === 'mid' && old.tier === 'long' || !sameScope(m.scope, old.scope) || m.appliesTo !== old.appliesTo || m.startsAt! > now || m.expiresAt !== undefined || m.end) throw new Error('永久替代必须同范围、已生效且无结束条件；中期不能永久取代长期；临时或局部要求用overrides')
             this.persist({ ...old, status: 'superseded', supersededBy: id }, 'supersede', a.actor, now, old); m.supersedes = old.id
             touched.add(old.id)
-          } else if (conflict.relation === 'overrides') {
+          } else if (conflict.relation === 'overrides' || bounded) {
             if (!scopeMatches(old.scope, m.scope)) throw new Error('临时覆盖范围必须在旧规则范围以内')
             m.overrides = [...(m.overrides ?? []), old.id]
           }
