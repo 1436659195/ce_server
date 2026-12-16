@@ -21,8 +21,16 @@ export type RpcHandler = (req: RpcRequest, ctx: RpcDispatchContext) => Promise<R
 
 export interface DomainRpcDeps {
   chatHub: ChatHub
-  hostMetrics: HostMetricsSampler
+  hostMetrics?: HostMetricsSampler
   claudeExecutable?: string
+}
+
+export async function sampleHostMetrics(metrics: HostMetricsSampler): Promise<RpcResponse> {
+  try {
+    return { ok: true, data: await metrics.sample() }
+  } catch (error) {
+    return { ok: false, error: `宿主机硬件指标采集失败: ${(error as Error).message}` }
+  }
 }
 
 /**
@@ -35,14 +43,6 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
   const engines = engineCatalog({ claude: deps.claudeExecutable })
 
   const table: Record<string, RpcHandler> = {
-    'host.metrics': async () => {
-      try {
-        return { ok: true, data: await hostMetrics.sample() }
-      } catch (error) {
-        return { ok: false, error: `宿主机硬件指标采集失败: ${(error as Error).message}` }
-      }
-    },
-
     'chat.invite': (req) => {
       const q = req as { sid?: string; code?: string; name?: string; groupName?: string }
       const ok = chatHub.deliverInvite(q.sid ?? '', q.code ?? '', q.name ?? '', q.groupName ?? '')
@@ -103,6 +103,10 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
         : { ok: false, error: '缺少任务控制参数' }
     },
 
+    'chat.botSessions': async (req, { srcPhone }) => {
+      const q = req as { botId?: string; action?: string; id?: string }
+      return chatHub.botSessions(q.botId ?? '', srcPhone, q.action, q.id)
+    },
     'chat.botOntology': async (req, { srcPhone }) => {
       const q = req as { name?: string; botId?: string; action?: string; args?: unknown }
       return chatHub.botOntology(q.botId ?? q.name ?? '', srcPhone, q.action ?? '', q.args ?? {})
@@ -264,6 +268,7 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
   }
 
   return async (req, ctx) => {
+    if (req.op === 'host.metrics' && hostMetrics) return sampleHostMetrics(hostMetrics)
     if (req.op.startsWith('vault.')) return chatHub.vaultApi.execute(ctx.srcPhone, { ...req, op: req.op.slice(6) })
     if (req.op.startsWith('msg.')) return chatHub.messageOperation({ ...req, op: req.op.slice(4) }, ctx.srcPhone)
     const handler = Object.prototype.hasOwnProperty.call(table, req.op) ? table[req.op] : undefined

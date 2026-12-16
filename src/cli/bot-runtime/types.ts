@@ -255,6 +255,7 @@ export interface RuntimeTokenUsage {
   cachedTokens?: number
   totalTokens: number
   contextUsedPct: number
+  contextEstimated?: boolean
   estCostUsd?: number
   model: string
   elapsedSec: number
@@ -308,7 +309,6 @@ export interface RuntimeTask {
   review?: { state: 'pending' | 'approved' | 'changes_requested'; rounds: number; feedback?: string }
   caseDecision?: RuntimeCaseDecision
   sessionOrigin?: 'inherited' | 'new'; sessionReason?: string
-  /** 明确要求续接另一个工单的会话（主人说"接着刚才那个继续"）。缺省 = 本工单新开会话。 */
   resumeSessionFrom?: string
   /** owner 明确继续后更新目录授权；旧工单内容保留，首次执行必须新建 Session。 */
   directoryContinuation?: {
@@ -346,6 +346,8 @@ export interface RuntimeTaskInput {
   attachments?: RuntimeAttachment[]
 }
 export interface RuntimeRun {
+  context?: { pct: number; estimated: boolean }
+  handoff?: SessionHandoff
   engine?: RuntimeEngine
   effort?: Effort
   workerProfileId?: string
@@ -354,7 +356,6 @@ export interface RuntimeRun {
   sourceRefs?:Array<{id:string;version:number}>
   conversationId?:string
   id: string; botId: string; taskId: string; threadId?: string; turnId?: string
-  /** 本次执行所依据的配置哈希；同一工单的后续执行据此判断能否复用自己的会话。 */
   fingerprint?: string
   /** Remote grant identities, no credentials; retained while exit is unknown. */
   remoteClaims?: Array<{ key: string; computerId: string }>
@@ -363,6 +364,24 @@ export interface RuntimeRun {
   changeClaims?: string[]
   state: 'starting' | 'running' | 'draining' | 'exited' | 'unknown'; createdAt: number; updatedAt: number
   reconciliation?: { actor: string; at: number; note: string; confirmedStopped: true }
+}
+export interface SessionHandoff {
+  reason: 'capacity' | 'quality' | 'restart' | 'configuration'
+  fromTaskId: string
+  goal: string
+  progress?: string
+  corrections?: string[]
+  verified?: string
+  next: string
+  artifacts: string[]
+}
+export interface SessionState {
+  archived?: boolean
+  successor?: string
+  correction?: { inputId: string; quote: string; repeated?: boolean }
+  restart?: boolean
+  brief?: { verified?: string; next: string }
+  choice?: { taskId: string; mode: 'resume' | 'restart' }
 }
 export interface RuntimeOperation {
   id: string; botId: string; taskId: string; runId: string; callId: string; tool: string

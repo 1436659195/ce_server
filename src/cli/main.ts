@@ -1,4 +1,5 @@
-import { createMemoryEmbedding } from './bot-runtime/memory-retrieval'
+import { isMainThread } from 'node:worker_threads'
+import { digitalPersonThread, runDigitalPersonThread } from './digital-person-thread'
 /**
  * ce —— 跑在被控机的 CLI。编排:
  *   探测/起本地 Jupyter → 连中继(带持久 cid)注册会话 → 生成密钥+二维码 → 配对握手 → 桥接
@@ -15,6 +16,7 @@ import { createMemoryEmbedding } from './bot-runtime/memory-retrieval'
 import WebSocket, { type RawData } from 'ws'
 import { Heartbeat } from './heartbeat'
 import { watchRelayRegistration } from './relay-registration'
+import { startWatchdog } from '../shared/watchdog'
 import { connectionEvent, connectionError, relayAddress, startConnectionDiagnostics } from '../shared/connection-diagnostics'
 import { hostname, homedir } from 'node:os'
 import { writeFileSync, mkdirSync, unlinkSync, readFileSync, readdirSync, chmodSync, renameSync, appendFileSync } from 'node:fs'
@@ -53,17 +55,11 @@ import { ensureJupyter, promptUnanswerable, type JupyterInstallDeps } from './ju
 import { resolvePythonBin } from './python'
 import { runConsole } from './console'
 import { installWorkshop, defaultWorkshopRoot, resolveWorkshopDir } from './workshop'
-import { ChatHub } from './chat'
-import { BotToolService, runBotToolBridge } from './bot-tools'
-import { startDigitalPersonRuntime } from './digital-person-runtime'
-import { DigitalPersonMessagingBridge } from './bot-runtime/messaging-bridge'
-import { MessagingHost } from './messaging/host'
-import { commandSandboxAvailable } from './bot-command-sandbox'
+import { runBotToolBridge } from './bot-tools'
 import { createHostMetricsSampler } from './host-metrics'
-import { createDomainRpcRouter } from './rpc-router'
+import { sampleHostMetrics } from './rpc-router'
 import { runChatCli } from './chat-cli'
 import { runMessageCli } from './msg-cli'
-import { MessagingLocalApi } from './messaging/local-api'
 import { renderQr } from './qr'
 import { rotateLogIfBig } from './log'
 import { ManagedTerms } from './managed-terms'
@@ -638,108 +634,44 @@ async function main(): Promise<void> {
     cwd: root, // jupyter root_dir(OS 路径):CC 对话 cwd 的 base,手机传的相对路径相对它拼
   })
   let qrPrinted = false
-  const commandSandbox = await commandSandboxAvailable()
-  let botToolEndpoint = ''
-  const botTools: BotToolService = new BotToolService({
-    endpoint: () => botToolEndpoint,
-    authorize: (context, operation, summary) => chatHub.authorizeBotTool(context, operation, summary),
-  })
-  const messagingHost = new MessagingHost({
-    directory: join(homedir(), '.ce', 'messaging'), cid, privateKey: identity.privateKey, publicKey: identity.publicKey,
-    primaryRelayUrl: relayUrl, sendEnvelope: env => sendFrame({ type: FrameType.GroupFrame, payload: enc.encode(JSON.stringify(env)) }),
-  })
-  const chatHub: ChatHub = new ChatHub({
-    messagingHost,
-    primaryRelayUrl: relayUrl,
-    cid,
-    privKey: identity.privateKey,
-    pubKey: identity.publicKey,
-    statePath: join(homedir(), '.ce', 'chat-state.json'),
-    rootDir: root,
-    localCollaborationProvider: {
-      sid: () => relaySid,
-      issue: (actor, proposal) => {
-        if (!relayUrl || !relaySid || !relayJoinToken || proposal.scope.providerId !== relaySid || proposal.ownerPhoneId !== actor) throw new Error('本机提供端或主人身份未确认')
-        const target = resolveGrantDirectory(root, proposal.scope.directory)
-        if (!target.ok) throw new Error(target.error)
-        const created = remoteGrants.createCollaboration({ label: '数字人任务协作', directory: target.directory, directoryAbs: target.abs, createdBy: actor, collaboration: collaborationGrantScope(proposal) }, { actorPhoneId: actor, ownerPhoneId: proposal.ownerPhoneId })
-        return grantTicket(created, { relayUrl, sid: relaySid, cliPub: cliPubB64, token: relayJoinToken, platform: process.platform })
-      },
-      ticket: grantId => {
-        const grant = remoteGrants.get(grantId)
-        return grant?.collaboration && relaySid && relayJoinToken ? grantTicket(grant, { relayUrl, sid: relaySid, cliPub: cliPubB64, token: relayJoinToken, platform: process.platform }) : undefined
-      },
-      verify: ticket => {
-        const grant = remoteGrants.get(ticket.grantId)
-        if (!grantUsable(grant) || !grant.collaboration || ticket.sid !== relaySid || ticket.cliPub !== cliPubB64 || ticket.key !== grant.key || ticket.peerId !== grant.peerId || ticket.directory !== grant.directory || ticket.directoryAbs !== grant.directoryAbs || !ticket.collaboration || !sameCollaborationScope(ticket.collaboration, grant.collaboration)) throw new Error('本机协作票据已失效或范围不符')
-        return { grantId: grant.id, peerId: grant.peerId, directory: grant.directory, directoryAbs: grant.directoryAbs, collaboration: grant.collaboration }
-      },
-      revoke: ticket => {
-        const grant = remoteGrants.get(ticket.grantId)
-        if (!grant?.collaboration || ticket.sid !== relaySid || ticket.cliPub !== cliPubB64 || ticket.key !== grant.key || ticket.peerId !== grant.peerId) throw new Error('本机协作撤销身份不符')
-        remoteGrants.revoke(grant.id)
-      },
+  const hostMetrics = createHostMetricsSampler(root)
+  const domain = digitalPersonThread({
+    entry: import.meta.url, cid, identity, root, relayUrl, claudeBin,
+    enabled: !process.argv.includes('--communication-only') && process.env.CE_DIGITAL_PEOPLE !== '0',
+  }, {
+    sid: () => relaySid,
+    issue: (actor, proposal) => {
+      if (!relayUrl || !relaySid || !relayJoinToken || proposal.scope.providerId !== relaySid || proposal.ownerPhoneId !== actor) throw new Error('本机提供端或主人身份未确认')
+      const target = resolveGrantDirectory(root, proposal.scope.directory)
+      if (!target.ok) throw new Error(target.error)
+      const created = remoteGrants.createCollaboration({ label: '数字人任务协作', directory: target.directory, directoryAbs: target.abs, createdBy: actor, collaboration: collaborationGrantScope(proposal) }, { actorPhoneId: actor, ownerPhoneId: proposal.ownerPhoneId })
+      return grantTicket(created, { relayUrl, sid: relaySid, cliPub: cliPubB64, token: relayJoinToken, platform: process.platform })
     },
-    botCliPaths: { claude: claudeBin ?? undefined },
-    people: () => loadPaired().map(person => ({ phoneId: person.id, name: person.name })),
-    commandSandbox: () => commandSandbox,
-    openBotTools: context => botTools.open(context),
-    onBotPolicyChanged: name => botTools.revoke(name),
-    sendEnvelope: (env) => sendFrame({ type: FrameType.GroupFrame, payload: enc.encode(JSON.stringify(env)) }),
-    // roster 数据源:本机会话表(jupyter 终端 + ce 管辖的 agent 会话;识别判定链在 ChatHub)
+    ticket: grantId => {
+      const grant = remoteGrants.get(grantId)
+      return grant?.collaboration && relaySid && relayJoinToken ? grantTicket(grant, { relayUrl, sid: relaySid, cliPub: cliPubB64, token: relayJoinToken, platform: process.platform }) : undefined
+    },
+    verify: ticket => {
+      const grant = remoteGrants.get(ticket.grantId)
+      if (!grantUsable(grant) || !grant.collaboration || ticket.sid !== relaySid || ticket.cliPub !== cliPubB64 || ticket.key !== grant.key || ticket.peerId !== grant.peerId || ticket.directory !== grant.directory || ticket.directoryAbs !== grant.directoryAbs || !ticket.collaboration || !sameCollaborationScope(ticket.collaboration, grant.collaboration)) throw new Error('本机协作票据已失效或范围不符')
+      return { grantId: grant.id, peerId: grant.peerId, directory: grant.directory, directoryAbs: grant.directoryAbs, collaboration: grant.collaboration }
+    },
+    revoke: ticket => {
+      const grant = remoteGrants.get(ticket.grantId)
+      if (!grant?.collaboration || ticket.sid !== relaySid || ticket.cliPub !== cliPubB64 || ticket.key !== grant.key || ticket.peerId !== grant.peerId) throw new Error('本机协作撤销身份不符')
+      remoteGrants.revoke(grant.id)
+    },
+    sendEnvelope: env => sendFrame({ type: FrameType.GroupFrame, payload: enc.encode(JSON.stringify(env)) }),
     rosterSessions: async () => {
       let terminals: Array<{ name: string; cwd?: string }> = []
       try {
-        // jupyter 终端无 cwd(bridge 注释:jupyter 终端无此字段)→ 无 cwd 证据,归类走「待确认」
         terminals = (await listTerminalsRetry(jupyter)).map((t) => ({ name: t.name }))
-      } catch {
-        /* jupyter 不在:终端候选空 */
-      }
+      } catch {}
       return { terminals, agentSessions: agentRunner.sessions().map((s) => ({ sid: s.sid, cwd: s.cwd })) }
     },
-    agentRunner,
-  })
-  const messagingBridge = new DigitalPersonMessagingBridge({ host: messagingHost, getBot: id => chatHub.runtimeBot(id), active: id => chatHub.digitalPersonActive(id),
-    publicRole: id => chatHub.publicDigitalPersonRole(id),
-    onError: error => console.warn('[ce:messaging] Runtime intake waiting for recovery:', (error as Error).message),
-  })
-  let digitalPeople = await startDigitalPersonRuntime({
-    enabled: !process.argv.includes('--communication-only') && process.env.CE_DIGITAL_PEOPLE !== '0',
-    directory: join(homedir(), '.ce'),
-    configure: () => ({
-    blobService: messagingHost.blobs,
-    im: messagingHost.engine,
-    contextAccepted: (botId, roomId, seqs) => messagingBridge.ackModelContext(botId, roomId, seqs),
-    communicationTool: (botId, roomId, tool, args) => messagingBridge.executeTool(botId, roomId, tool, args),
-    communicationHistory: (botId, roomId, tool, args) => messagingBridge.history(botId, roomId, tool, args),
-    memoryEmbedding: createMemoryEmbedding(),
-    claudeExecutable: claudeBin ?? undefined,
-    getBot: nameOrId => chatHub.runtimeBot(nameOrId),
-    resolveDirectory: directory => chatHub.resolveRuntimeDirectory(directory),
-    changeDirectory: (botId, actor, revision, directory) => chatHub.commitRuntimeDirectory(botId, actor, revision, directory),
-    sendReply: reply => messagingBridge.sendReply(reply),
-    revokeGroupMessage: (botId, groupId, seq) => messagingBridge.revokeMessage(botId, groupId, seq),
-    checkAccess: (bot, memberId, operation, conversationId) => chatHub.checkRuntimeAccess(bot.botId, memberId, operation, conversationId ?? bot.groupId),
-    revokeCollaboration: receipt => chatHub.revokeCollaborationReceipt(receipt),
-    sendPeer: (fromBotId, groupId, targetBotId, event) => chatHub.sendPeer(fromBotId, groupId, targetBotId, event),
-    handlePeerControl:(auth,event)=>chatHub.handlePeerControl(auth,event),
-    collaborationPermit:(helperBotId,rootTaskId,grantId)=>chatHub.collaborationPermit(helperBotId,rootTaskId,grantId),
-      remoteTicket: (botId, computerId) => chatHub.remoteTicket(botId, computerId),
-    openTools: (bot, memberId, authorize) => {
-      // 每个具体操作一个短期凭据；模型不可见，取消时立即撤销。
-      const grant = botTools.open({ name: bot.name, groupId: bot.groupId, memberId, requesterName: bot.name }, (_context, operation, summary) => authorize(operation, summary))
-      return { call: (tool, args) => botTools.call(grant.connection.token, tool, args), close: () => grant.close() }
-    },
-    }),
-  }).catch(error => { console.error('[ce:bot] 数字人启动失败，通讯继续运行：', (error as Error).message); return undefined })
-  if (digitalPeople) {
-    try { await chatHub.attachBotRuntime(digitalPeople.runtime, messagingBridge) }
-    catch (error) { await chatHub.detachBotRuntime(); await messagingBridge.close(); await digitalPeople.close(); digitalPeople = undefined; console.error('[ce:bot] 数字人接入失败，通讯继续运行：', (error as Error).message) }
-  }
-  const messagingLocalApi = new MessagingLocalApi(messagingHost.engine, { tokenPath: join(homedir(), '.ce', 'messaging', 'api.token') })
-  const hostMetrics = createHostMetricsSampler(root)
-  const dispatchDomainRpc = createDomainRpcRouter({ chatHub, hostMetrics, claudeExecutable: claudeBin ?? undefined })
-  for (const ownerId of authorized) { messagingHost.vaultApi.authorizeOwner(ownerId); messagingHost.custody.authorizeOwner(ownerId) }
+    sessions: () => agentRunner.sessions(),
+    writeStdin: (sid, text) => agentRunner.writeStdin(sid, text),
+  }, authorized)
   let shuttingDownRuntime = false
   let restartRequested = false
   const stopRuntime = () => {
@@ -747,16 +679,16 @@ async function main(): Promise<void> {
     shuttingDownRuntime = true
     connectionEvent('run.stopping', { restartRequested }, true)
     void (async () => {
-      await messagingBridge.close()
-      await digitalPeople?.close()
-      await chatHub.close()
-      await messagingHost.close()
+      await domain.close().catch(error => console.warn('[ce:bot] 关闭数字人服务失败', error.message))
       process.exit(restartRequested ? 75 : 0)
     })()
   }
   process.once('SIGINT', stopRuntime)
   process.once('SIGTERM', stopRuntime)
   let reconnectDelay = 2000
+  let lastProgress = performance.now()
+  const progressed = () => { lastProgress = performance.now() }
+  startWatchdog(() => performance.now() - lastProgress < 75_000)
 
   // ── CC 移动审查楔子(M25 通用审批 + M26 CC hooks 本地接收器)───────────────────────
   // CC 跑在被控机终端里(非 ce 托管),ce 写 hooks 配置指向本地端点:
@@ -923,13 +855,12 @@ async function main(): Promise<void> {
       async fetch(req) {
         const url = new URL(req.url)
         if (url.pathname.startsWith('/control/')) return controlRoute(req, url)
-        if (url.pathname.startsWith('/msg/v1/')) return messagingLocalApi.handle(req)
-        if (url.pathname === '/bot/tool') return botTools.handle(req)
+        if (url.pathname.startsWith('/msg/v1/') || url.pathname === '/bot/tool') return domain.http(req)
         if (url.pathname === '/chat/op' && req.method === 'POST') {
           // ce chat 薄 CLI 入口(仅 127.0.0.1 可达,与 /hook 同一收口):参数形状见 chat.ts localOp
           try {
             const body = (await req.json()) as { agent?: string; op: string } & Record<string, unknown>
-            const r = await chatHub.localOp(body)
+            const r = await domain.local(body)
             return new Response(JSON.stringify(r), { headers: { 'content-type': 'application/json' } })
           } catch (e) {
             return new Response(JSON.stringify({ ok: false, error: (e as Error).message }), { status: 400, headers: { 'content-type': 'application/json' } })
@@ -953,7 +884,7 @@ async function main(): Promise<void> {
     })
     const hookPort = hookServer.port
     if (hookPort !== undefined) {
-      botToolEndpoint = `http://127.0.0.1:${hookPort}/bot/tool`
+      domain.endpoint(`http://127.0.0.1:${hookPort}/bot/tool`)
       console.log(`[ce] CC hooks 接收器监听 127.0.0.1:${hookPort}(PreToolUse 审批 / PostToolUse 转发)`)
       writeCcSettings(hookPort)
       // 记 daemon 元信息:控制台据此发现并连上控制端点;退出时清理(避免留 stale 指向)。
@@ -1277,7 +1208,7 @@ async function main(): Promise<void> {
       if (frame.type === FrameType.GroupFrame) {
         if (srcPhone && peerGrant(srcPhone)) return // 远程数字人只开终端,不能投群聊帧
         try {
-          chatHub.onEnvelope(JSON.parse(dec.decode(frame.payload)) as Parameters<ChatHub['onEnvelope']>[0])
+          domain.envelope(JSON.parse(dec.decode(frame.payload)))
         } catch {
           /* 非法信封 → 忽略(不拖垮连接) */
         }
@@ -1393,8 +1324,7 @@ async function main(): Promise<void> {
           const sharedKey = sharedSecret(cliPriv, unb64(phonePubB64))
           phoneKeys.set(phoneId, { sharedKey, name })
           connectionEvent('peer.authenticated', { connectionId, peerId: phoneId, remote: false })
-          chatHub.vaultApi.authorizeOwner(phoneId)
-          chatHub.custody.authorizeOwner(phoneId)
+          domain.authorize(phoneId)
           butlers.markPhoneBack(phoneId) // 手机(重)连 → 取消其孤儿回收计时(管家续用、保留上下文)
           agentRunner.markPhoneBack(phoneId)
           // 审批卡断线加固(甲方案):手机重连 → 把该 phone 的 pending approval-request 经
@@ -1781,8 +1711,10 @@ async function main(): Promise<void> {
             // 大文件分段上传:ce 直接 node:fs 落盘(root 内),不走 Jupyter REST —— 整文件 PUT
             // 有 15s 超时 + 大 buffer 内存语义(会重蹈 readFile OOM)。见 uploads.ts / spec.md §5。
             resp = await uploads.handleRpc(req)
+          } else if (req.op === 'host.metrics') {
+            resp = await sampleHostMetrics(hostMetrics)
           } else {
-            const domainResp = await dispatchDomainRpc(req, { srcPhone })
+            const domainResp = /^(chat|msg|vault)\./.test(req.op) ? await domain.rpc(req, srcPhone) : null
             resp = domainResp ?? (await handleRpc(jupyter, req))
           }
           // RPCResp 按发起方 phoneId 定向加密(谁问的回谁;srcPhone 来自 frame.sourcePhoneId,
@@ -1859,7 +1791,7 @@ async function main(): Promise<void> {
     curWs.on('message', onMessage)
     // 连上即重挂群广播(agent-group):relay 群扇出是连接级状态,注册完成立刻补挂,
     // 不等 60s 心跳——否则重启后第一分钟内的群消息会漏(实机踩过)。
-    chatHub.bootSync()
+    domain.boot()
   }
 
   // 连中继(带 cid)→ 注册 → 打 qr(首次)→ 接桥接;断开则指数退避重连。
@@ -1872,6 +1804,8 @@ async function main(): Promise<void> {
     connectionEvent('relay.connecting', { connectionId, relay: relayEndpoint }, true)
     const curWs = new WebSocket(`${relayUrl}/?cid=${cid}`, { handshakeTimeout: 15_000 })
     ws = curWs
+    progressed()
+    curWs.on('pong', progressed)
     const registrationDone = watchRelayRegistration(curWs, () => {
       localCause = 'registration_timeout'
       connectionEvent('relay.registration_timeout', { connectionId, readyState: curWs.readyState, elapsedMs: Date.now() - connectingAt }, true)
@@ -1945,7 +1879,9 @@ async function main(): Promise<void> {
 // (main);否则跑控制台 TUI(console.ts)。
 // daemon 加全局错误兜底:小意外记日志不退,严重错误退出(由控制台/系统拉起)+清 stale daemon.json。
 const wsFlag = process.argv.find((a) => a === '--workshop' || a.startsWith('--workshop='))
-if (process.argv.includes('--bot-tools')) {
+if (!isMainThread) {
+  runDigitalPersonThread()
+} else if (process.argv.includes('--bot-tools')) {
   runBotToolBridge(process.env.CE_BOT_TOOLS_ENDPOINT ?? '', process.env.CE_BOT_TOOLS_TOKEN ?? '').catch(() => {
     console.error('[ce bot] 工具桥接启动失败')
     process.exit(1)

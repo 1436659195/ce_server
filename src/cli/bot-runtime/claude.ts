@@ -22,12 +22,13 @@ interface Options {
   cwd: string; model?: string; effort?: import('./types').Effort; executable?: string
   accessMode?: WorkerAccessMode
   onToolCall(call: CodexToolCall): Promise<unknown>
+  onContext?: (tokens: number, window: number) => void
   /** Host-only test seams; never populated from chat or remote RPC. */
   query?: (params: { prompt: AsyncIterable<SDKUserMessage>; options: SDKOptions }) => Query
   probe?: (args: string[]) => Promise<string>
 }
 interface Thread { id: string; instructions: string; tools: CodexToolSpec[]; resume: boolean; ephemeral: boolean }
-interface Turn { id: string; promise: Promise<CodexTurn>; resolve(value: CodexTurn): void; reject(error: Error): void; pendingInputs: Set<string>; interrupted: boolean }
+interface Turn { id: string; promise: Promise<CodexTurn>; resolve(value: CodexTurn): void; reject(error: Error): void; pendingInputs: Set<string>; interrupted: boolean; context?: { model: string; tokens: number } }
 class InputQueue implements AsyncIterable<SDKUserMessage> {
   private values: SDKUserMessage[] = []
   private waiting?: (result: IteratorResult<SDKUserMessage>) => void
@@ -61,6 +62,7 @@ export class ClaudeRuntime {
   private pendingWrites = new Map<string, Promise<unknown>>()
   private interruptedWrites = new Map<string, Promise<unknown>>()
   private temporaryDirectory?: string
+  private checkedAt = 0
   constructor(private readonly options: Options) { this.executable = options.executable ?? Bun.which('claude') ?? 'claude' }
 
   static async models(executable: string, cwd: string) {
@@ -229,6 +231,18 @@ export class ClaudeRuntime {
           clearTimeout(this.initTimer)
         }
         if (message.type === 'user' && message.uuid) this.active?.pendingInputs.delete(message.uuid)
+        if (message.type === 'assistant' && !message.parent_tool_use_id && this.active && message.message?.usage) {
+          const { usage, model } = message.message
+          const tokens = usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + usage.output_tokens
+          if (Number.isSafeInteger(tokens) && tokens > 0) this.active.context = { model, tokens }
+          if (this.options.onContext && tokens >= 64_000 && Date.now() - this.checkedAt > 5000 && conversation.getContextUsage) {
+            const turn = this.active
+            this.checkedAt = Date.now()
+            void conversation.getContextUsage().then(usage => {
+              if (this.active === turn) this.options.onContext?.(usage.totalTokens, usage.maxTokens)
+            }).catch(() => {})
+          }
+        }
         if (message.type === 'result') {
           if (!this.initVerified) {
             if (message.subtype !== 'success' || message.is_error) throw claudeFailure(message)
@@ -260,11 +274,13 @@ export class ClaudeRuntime {
     const outputTokens = num(rawUsage?.output_tokens)
     const cachedTokens = num(rawUsage?.cache_read_input_tokens) + num(rawUsage?.cache_creation_input_tokens)
     const totalTokens = inputTokens + outputTokens + cachedTokens
+    const contextWindow = turn.context && message.modelUsage?.[turn.context.model]?.contextWindow
     const rawCost = (message as { total_cost_usd?: unknown }).total_cost_usd
     const estCostUsd = typeof rawCost === 'number' && Number.isFinite(rawCost) && rawCost >= 0 ? Math.round(rawCost * 10000) / 10000 : undefined
     const usage =
-      totalTokens > 0
+      totalTokens > 0 || turn.context
         ? {
+            ...(turn.context ? { contextTokens: turn.context.tokens, contextWindow } : {}),
             inputTokens,
             outputTokens,
             ...(cachedTokens > 0 ? { cachedTokens } : {}),

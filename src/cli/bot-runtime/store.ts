@@ -86,7 +86,12 @@ export class BotRuntimeStore {
     for (const table of ['tasks', 'artifacts']) this.db.exec(`CREATE INDEX IF NOT EXISTS ${table}_case ON ${table}(bot_id,json_extract(body,'$.caseId'));`)
     for (const table of ['tasks', 'runs', 'tool_operations', 'inbox', 'outbox']) this.db.exec(`CREATE INDEX IF NOT EXISTS ${table}_state ON ${table}(bot_id,json_extract(body,'$.state'));`)
     this.db.exec(`CREATE INDEX IF NOT EXISTS inputs_task ON task_inputs(json_extract(body,'$.taskId'));
+      CREATE INDEX IF NOT EXISTS runs_task ON runs(json_extract(body,'$.taskId'));
+      CREATE INDEX IF NOT EXISTS runs_thread ON runs(bot_id,json_extract(body,'$.threadId'));
+      CREATE INDEX IF NOT EXISTS operations_task ON tool_operations(json_extract(body,'$.taskId'));
       CREATE INDEX IF NOT EXISTS outbox_task ON outbox(bot_id,json_extract(body,'$.taskId'));
+      CREATE INDEX IF NOT EXISTS outbox_sent ON outbox(bot_id,json_extract(body,'$.groupId'),json_extract(body,'$.sentOrder')) WHERE json_extract(body,'$.state')='sent';
+      CREATE INDEX IF NOT EXISTS outbox_position ON outbox(bot_id,json_extract(body,'$.sentOrder')) WHERE json_extract(body,'$.state')='sent';
       CREATE INDEX IF NOT EXISTS outbox_shared ON outbox(bot_id) WHERE json_extract(body,'$.sharingFragmentId') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS tasks_resume ON tasks(bot_id) WHERE json_extract(body,'$.resumeIntent') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS operations_approval ON tool_operations(json_extract(body,'$.state')) WHERE json_extract(body,'$.state')='pending_approval';
@@ -943,9 +948,35 @@ export class BotRuntimeStore {
   chatMessage(botId: string, options: Parameters<typeof readChatMessage>[2]) { return readChatMessage(this.db, botId, options) }
   saveRun(run: RuntimeRun): void { this.put('runs', run) }
   run(runId: string): RuntimeRun | undefined { return this.get('runs', runId) }
-  runs(botId?: string): RuntimeRun[] { return this.all('runs', botId) }
+  runs(botId?: string, state?: RuntimeRun['state']): RuntimeRun[] { return this.queryRows('runs', botId, { state }) }
+  lastThread(taskId: string): RuntimeRun | undefined {
+    const row = this.db.query("SELECT body FROM runs WHERE json_extract(body,'$.taskId')=? AND json_extract(body,'$.threadId') IS NOT NULL ORDER BY rowid DESC LIMIT 1").get(taskId) as { body: string } | null
+    return row ? JSON.parse(row.body) : undefined
+  }
+  threadHead(run: RuntimeRun): RuntimeRun {
+    const row = this.db.query("SELECT body FROM runs WHERE bot_id=? AND json_extract(body,'$.threadId')=? AND json_extract(body,'$.engine') IS ? ORDER BY rowid DESC LIMIT 1").get(run.botId, run.threadId!, run.engine ?? null) as { body: string } | null
+    return row ? JSON.parse(row.body) : run
+  }
+  sessionState(botId: string, key: string): import('./types').SessionState {
+    const state = this.get<{ value: import('./types').SessionState }>('controls', `worker-session:${botId}:${key}`)?.value ?? {}
+    if (state.correction) {
+      const input = this.inbox(state.correction.inputId)
+      if (!input || input.revokedAt || this.conversations.policy(botId, input.id)?.valid === false) {
+        delete state.correction
+        delete state.brief
+      }
+    }
+    return state
+  }
+  saveSessionState(botId: string, key: string, value: import('./types').SessionState) {
+    this.put('controls', { id: `worker-session:${botId}:${key}`, botId, value })
+    this.activityRevision++
+  }
   operation(operationId: string): RuntimeOperation | undefined { return this.get('tool_operations', operationId) }
-  operations(taskId?: string): RuntimeOperation[] { return this.all<RuntimeOperation>('tool_operations').filter(o => !taskId || o.taskId === taskId) }
+  operations(taskId?: string): RuntimeOperation[] { return this.queryRows('tool_operations', undefined, { taskId }) }
+  activeOperations(botId: string): RuntimeOperation[] {
+    return this.db.query<{ body: string }, [string]>("SELECT body FROM tool_operations WHERE bot_id=? AND json_extract(body,'$.state') IN ('pending_approval','approved','running','unknown') ORDER BY rowid").all(botId).map(row => JSON.parse(row.body))
+  }
   saveOperation(operation: RuntimeOperation): void { this.put('tool_operations', operation) }
   private replySources: Array<{id:string;version:number}> = []
   withReplySources<T>(sources:Array<{id:string;version:number}>,fn:()=>T):T {
@@ -1009,6 +1040,22 @@ export class BotRuntimeStore {
       a.sentOrder !== undefined && b.sentOrder !== undefined ? a.sentOrder - b.sentOrder
         : (a.sentAt ?? a.createdAt) - (b.sentAt ?? b.createdAt))
   }
+  recentReplies(botId: string, actor: string, groupId: string, limit = 8): RuntimeReply[] {
+    const scope = this.conversations.require(botId, actor, groupId)
+    const visible = this.conversations.checkSources(botId, conversationAudience(scope))
+    const from = "FROM outbox WHERE bot_id=? AND json_extract(body,'$.groupId')=? AND json_extract(body,'$.state')='sent'"
+    const legacy = this.db.query(`SELECT 1 ${from} AND json_extract(body,'$.sentOrder') IS NULL LIMIT 1`).get(botId, groupId)
+    const rows = legacy ? this.sentReplies(botId).reverse() : this.db.query<{body: string}, [string,string]>(`SELECT body ${from} ORDER BY json_extract(body,'$.sentOrder') DESC`).iterate(botId, groupId)
+    const recent: RuntimeReply[] = []
+    for (const row of rows) {
+      const reply: RuntimeReply = 'body' in row ? JSON.parse(row.body) : row
+      if (reply.groupId !== groupId || (reply.conversationEpoch ?? scope.epoch) > scope.epoch) continue
+      if (reply.sourceRefs?.length && !visible(reply.id)) continue
+      recent.push(reply)
+      if (recent.length >= limit) break
+    }
+    return recent.reverse()
+  }
   pendingReplies(botId: string): RuntimeReply[] { return this.queryRows('outbox', botId, { state: 'pending' }) }
   presentWorkerReply(botId: string, replyId: string, texts: string[], basis: string, mixed?: { indexes: number[]; user: Omit<RuntimeReply, 'id' | 'createdAt' | 'state' | 'text'> }): void {
     this.transaction(() => {
@@ -1063,8 +1110,8 @@ export class BotRuntimeStore {
     this.transaction(() => {
       const r = this.get<RuntimeReply>('outbox', replyId)
       if (!r || r.state === 'sent') return
-      const sent = this.sentReplies(r.botId)
-      const sentOrder = sent.reduce((max, reply) => Math.max(max, reply.sentOrder ?? 0), sent.length) + 1
+      const from = "FROM outbox WHERE bot_id=?1 AND json_extract(body,'$.state')='sent'"
+      const { sentOrder } = this.db.query<{sentOrder:number},[string]>(`SELECT coalesce(max(json_extract(body,'$.sentOrder')),(SELECT count(*) ${from}))+1 AS sentOrder ${from}`).get(r.botId)!
       this.put('outbox', { ...r, state: 'sent', deliveryError: undefined, sentAt: Date.now(), sentOrder })
     })
   }

@@ -37,11 +37,11 @@ function fixture(args: Record<string,unknown> = {}) {
  return {store,service,register,send,results,errors,toolSets}
 }
 test('Router exposes independent member tool alongside chat history',()=>{
- expect(ROUTER_TOOLS.map(t=>t.name)).toContain('group_members');expect(ROUTER_TOOLS.map(t=>t.name)).toContain('chat_read')
+ expect(JSON.stringify(ROUTER_TOOLS.find(t=>t.name==='messages'))).toContain('group_members');expect(JSON.stringify(ROUTER_TOOLS)).toContain('chat_read')
 })
 test('current group query returns humans and public Bot fields without private identity or profile',async()=>{
  const f=fixture();await f.send();expect(f.errors).toEqual([]);expect(f.results[0]).toMatchObject({conversationId:'g',members:[{memberId:'human',human:true},{memberId:'mb',botId:'b',role:'',description:'',roleStatus:'unset',descriptionStatus:'unset'}],completeness:'complete'})
- expect(JSON.stringify(f.results)).not.toContain('SECRET');expect(JSON.stringify(f.results)).not.toContain('DO NOT DISCLOSE');expect(f.toolSets.some(s=>s.length===0)).toBe(false);expect(f.toolSets.some(s=>s.includes('group_members')&&s.includes('chat_search'))).toBe(true)
+ expect(JSON.stringify(f.results)).not.toContain('SECRET');expect(JSON.stringify(f.results)).not.toContain('DO NOT DISCLOSE');expect(f.toolSets.some(s=>s.length===0)).toBe(false);expect(f.toolSets.some(s=>s.includes('messages'))).toBe(true)
  const source=f.store.conversations.policy('b',f.results[0].id)!;expect(source.audiences).toContain('g@1');expect(source.audiences).not.toContain('other@1')
 })
 test('owner DM can explicitly query a joined group, group cannot query another group',async()=>{

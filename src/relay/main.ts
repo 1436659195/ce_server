@@ -2,6 +2,7 @@ import { dirname, join } from 'node:path'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { createRelayServer } from './server'
+import { startWatchdog } from '../shared/watchdog'
 import { Hub, deriveStateKey } from './hub'
 import { configuredMessagingControl } from './messaging/control'
 import { connectionEvent, connectionError, startConnectionDiagnostics } from '../shared/connection-diagnostics'
@@ -98,6 +99,7 @@ const { server, close } = createRelayServer(hub, {
   publicUrl,
 })
 server.on('listening', () => connectionEvent('relay.listening', { port, tls: !!tlsCert, heartbeatIntervalMs: 30_000, maxMissed: 2 }, true))
+startWatchdog(() => server.listening)
 if (bindHost) {
   server.listen(port, bindHost, () => {
     console.log(`[relay] listening on ${bindHost}:${port}${tlsCert ? ' (wss/TLS)' : ' (ws)'}`)

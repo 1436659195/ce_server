@@ -435,48 +435,64 @@ export class ConversationStore {
     /** One synchronous permission decision owns its caches. Never reuse them across
      * requests: revocation, membership and source versions must be re-read. */
     canUse(botId: string, id: string, audience: string, visited = new Set<string>()): boolean {
-        const policies = new Map<string, SourcePolicy | undefined>();
+        return this.checkSources(botId, audience, visited)(id);
+    }
+    get dataRevision(): string {
+        return this.db.query<{ revision: string }, []>("SELECT total_changes() || ':' || data_version AS revision FROM pragma_data_version").get()!.revision;
+    }
+    checkSources(botId: string, audience: string, visited = new Set<string>()) {
+        const policies = new Map<string, SourcePolicy>();
         const conversations = new Map<string, RuntimeConversation | undefined>();
-        const memo = new Map<string, boolean>();
+        const heights = new Map<string, number>();
         const path = new Set(visited);
-        let checks = 0;
-        const policy = (bot: string, source: string) => {
+        let revision: string | undefined;
+        const visit = (bot: string, source: string, version?: number, currentOnly = false): number => {
+            const entry = `${bot}:${source}`;
+            if (path.size > 64 || path.has(entry)) return -1;
             const key = JSON.stringify([bot, source]);
-            if (!policies.has(key)) policies.set(key, this.policy(bot, source, audience));
-            return policies.get(key);
-        };
-        const check = (bot: string, source: string, expectedVersion?: number, currentOnly = false): boolean => {
-            // Bound depth and cycles, and fail closed for them.
-            if (path.size > 64 || path.has(`${bot}:${source}`) || this.purged(bot)) return false;
-            // Depth is part of the key so a shallow successful result cannot bypass
-            // the historical depth limit when reached through a longer branch.
-            const cacheKey = JSON.stringify([bot, source, currentOnly, path.size]);
-            if (memo.has(cacheKey)) return memo.get(cacheKey)!;
-            // 只对真正展开的子树计工作量,且必须先查缓存:共享子图会被每条路径重新枚举,
-            // 实测 142 个节点的图能刷出 20 万次访问,把上限撑爆后 fail-closed ——
-            // 表现为一个聊了很久的数字人突然永久不回消息。
-            if (++checks > 16384) { console.warn(`[ce:bot-runtime] ${botId} 来源图超出校验上限(${source}),按无效处理`); return false; }
-            const p = policy(bot, source);
-            if (!p?.valid || this.sourceCurrent?.(bot, source) === false || expectedVersion !== undefined && p.version !== expectedVersion || !currentOnly && !audienceMatches(p.audiences, audience)) return false;
-            if (p.conversationId) {
-                const key = JSON.stringify([bot, p.conversationId]);
-                if (!conversations.has(key)) conversations.set(key, this.get(bot, p.conversationId));
-                const c = conversations.get(key);
-                if (!c?.active || p.epoch !== undefined && p.epoch > c.epoch) return false;
-                const message = this.messageRecord(bot, source);
-                if (message && (message.revoked || !seqInConversationWindows(c, message.epoch, message.seq))) return false;
+            const memo = currentOnly ? '!' + key : key;
+            let policy = policies.get(key);
+            if (!policy) {
+                if (policies.size >= 16384 || this.purged(bot)) return -1;
+                policy = this.policy(bot, source, audience);
+                if (!policy?.valid || this.sourceCurrent?.(bot, source) === false) return -1;
+                if (policy.conversationId) {
+                    const room = JSON.stringify([bot, policy.conversationId]);
+                    if (!conversations.has(room)) conversations.set(room, this.get(bot, policy.conversationId));
+                    const c = conversations.get(room);
+                    if (!c?.active || policy.epoch !== undefined && policy.epoch > c.epoch) return -1;
+                    const message = this.messageRecord(bot, source);
+                    if (message && (message.revoked || !seqInConversationWindows(c, message.epoch, message.seq))) return -1;
+                }
+                policies.set(key, policy);
             }
-            const key = `${bot}:${source}`;
-            path.add(key);
-            let allowed: boolean;
+            if (version !== undefined && policy.version !== version) return -1;
+            const height = heights.get(memo);
+            if (height !== undefined) return path.size + height <= 64 ? height : -1;
+            if (!currentOnly && !audienceMatches(policy.audiences, audience)) return -1;
+            path.add(entry);
+            let depth = 0;
+            const traverse = (refs: SourcePolicy['dependencies'], checkOnly: boolean) => refs.every(ref => {
+                const child = visit(ref.botId ?? bot, ref.id, ref.version, checkOnly);
+                depth = Math.max(depth, child + 1);
+                return child >= 0;
+            });
             try {
-                allowed = (p.invalidationRefs ?? []).every(ref => check(ref.botId ?? bot, ref.id, ref.version, true)) &&
-                    p.dependencies.every(ref => check(ref.botId ?? bot, ref.id, ref.version, currentOnly));
-            } finally { path.delete(key); }
-            memo.set(cacheKey, allowed);
-            return allowed;
+                if (!traverse(policy.invalidationRefs ?? [], true) || !traverse(policy.dependencies, currentOnly)) return -1;
+            } finally { path.delete(entry); }
+            heights.set(memo, depth);
+            return depth;
         };
-        return check(botId, id);
+        return (id: string, version?: number): boolean => {
+            const current = this.dataRevision;
+            if (revision !== current) {
+                policies.clear(); conversations.clear(); heights.clear();
+                revision = current;
+            }
+            const cached = policies.size;
+            if (visit(botId, id, version) >= 0) return true;
+            return cached > 0 && policies.size === 16384 && this.checkSources(botId, audience, visited)(id, version);
+        };
     }
     purge(botId: string): void {
         for (const row of this.db.query('SELECT id,body FROM conversation_snapshots').all() as {
