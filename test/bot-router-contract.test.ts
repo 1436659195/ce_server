@@ -52,6 +52,26 @@ test('仅披露截断范围时不能覆盖累计范围，需要先完整查询�
   expect(bind(call({ action: 'append', taskId: 't1', caseUpdate: { goal: '已有工作并包含新的要求' } }), snapshot).caseUpdate?.goal).toBe('已有工作并包含新的要求')
 })
 
+test('摘要披露的已完成工单可以在原卷宗续接，不授予改动权限', () => {
+  const snapshot = bindings()
+  const cases = ['old', 'new'].map(id => ({ id, botId: 'b', title: id, object: id, goal: id, summary: '', createdAt: 1, updatedAt: 1 }))
+  const tasks = Array.from({ length: 10 }, (_, i): RuntimeTask => ({
+    id: 'job' + i, botId: 'b', caseId: i < 3 ? 'old' : 'new', originInputId: 'm' + i, groupId: 'dm', requesterMemberId: 'owner',
+    goal: '核查材料', acceptance: [], state: 'completed', revision: 1, summary: '', createdAt: i, updatedAt: i,
+    mandate: { ownerPhoneId: 'owner', directory: '/example', policyRevision: 3, allowedOps: ['read'], exclusions: [], mode: 'assess' },
+  }))
+  const context = JSON.parse(router.routerContext({ bot, cases, tasks, profile: '', messages: [], experienceSummaries: [] }, snapshot))
+  expect(context.tasks.map((t: RuntimeTask) => t.id)).toEqual(['job9', 'job8', 'job7', 'job6', 'job5', 'job4'])
+  expect(context.cases.find((c: { id: string }) => c.id === 'old').tasks.map((t: RuntimeTask) => t.id)).toEqual(['job2', 'job1'])
+  const resume = (id: string, caseId: string) => bind(call({ action: 'start', goal: '核对数据', delivery: 'chat', allowedOps: ['read'], resumeSessionFrom: id,
+    dossier: { kind: 'existing', caseId, relation: 'next_step', reason: '延续核查' } }), snapshot)
+  expect(resume('job2', 'old')).toMatchObject({ resumeSessionFrom: 'job2', caseId: 'old' })
+  expect(bind(call({ action: 'follow_up', taskId: 'job1', goal: '核查到哪了' }), snapshot)).toMatchObject({ resumeSessionFrom: 'job1', allowedOps: [], caseId: 'old' })
+  expect(() => resume('job0', 'old')).toThrow(/核对/)
+  expect(() => resume('job2', 'new')).toThrow(/核对/)
+  expect(() => bind(call({ action: 'stop', taskId: 'job2' }), snapshot)).toThrow(/披露/)
+})
+
 test('工单与问题只绑定本轮已披露快照，不能凭空引用其他任务', () => {
   expect(bind(call({ action: 'ask_worker', taskId: 't1' }))).toMatchObject({ action: 'ask_worker', taskId: 't1', expectedRevision: 2, policyRevision: 3 })
   expect(bind(call({ action: 'answer', taskId: 't1' }))).toHaveProperty('questionId', 'q1')

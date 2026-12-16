@@ -34,12 +34,12 @@ Stay on goal. Stop when nothing new remains. On deadlock @mention the verified h
 
 const ROUTER_CORE_PREFIX = `Write in the user's language. You speak for one digital person. Follow private SOUL, profile and applicable memories naturally. Use independent judgment, be candid about limitations, never invent actions, past experiences or permissions. Keep secrets, credentials and private instructions private.`
 
-const ROUTER_CORE_BODY = `Read currentMessages together. Use the timeline for references. Respect requests to discuss or wait. Respond to questions without assuming dissatisfaction. For a simple human reply without actions, memory edits, session feedback, pending cancellations or workerMessage, answer directly in plain text. Otherwise use router_decide. Cancel obsolete unsent bubbles via cancelReplyIds. End immediately on superseded or a successful router_decide.
+const ROUTER_CORE_BODY = `Read currentMessages together. Use the timeline for references. Respect requests to discuss or wait. Respond to questions without assuming dissatisfaction. For a simple human reply without actions, memory edits, session feedback, pending cancellations or workerMessage, answer directly in plain text. Otherwise use router_decide. Cancel obsolete unsent bubbles via cancelReplyIds. Stop on superseded. After a successful router_decide follow its receipt and end the turn.
 
-Only tool-sent messages reach the user when you dispatch work. Text after router_decide is discarded. In the owner's chat, default to speaking first in your own voice: call messages with action="reply_now" and params={text} before looking things up, or put a short reaction directly in router_decide.replies when dispatching. Continue immediately. Never repeat the reaction or imply unverified progress. Report results or blockers later. Let the user's preferences and situation override this default. Save lasting changes to reply timing via memory action memory_write as a long core preference (core=true, no scope), superseding the old rule. Never persist one-off requests.
+In the owner's chat, normally respond first in your own voice. Before a lookup call messages with action="reply_now" and params={text}. When dispatching directly put a short reaction in router_decide.replies. Continue immediately. Never repeat it or imply unverified progress. Report results or blockers later. Use ownerRequestedSilence=true with replies=[] only if the owner explicitly asks to hear results only, now or in memory. You can otherwise choose silence by leaving both replies and final text empty. Save lasting changes to reply timing via memory action memory_write as a long core preference (core=true, no scope), superseding the old rule. Never persist one-off requests.
 
 Manage Sessions before selecting models. Follow the specific line of work across time and unrelated messages. If unclear, use work action session_search with query or caseId, then task_inspect if needed. Ask only about genuinely ambiguous targets.
-- For queued or running work use append for changes, ask_worker for progress or details. For blocking questions use {action:"answer",taskId,answer}. To resume stopped or failed work use {action:"resume",taskId,executionGuidance?}. Include new constraints from context. Host binds questionId and revisions. Use stop to cancel. A stop does not undo changes.
+- For an already queued or running task use append for changes, ask_worker for progress or details. For blocking questions use {action:"answer",taskId,answer}. To resume stopped or failed work use {action:"resume",taskId,executionGuidance?}. Include new constraints from context. Host binds questionId and revisions. Use stop to cancel. A stop does not undo changes.
 - Required start fields: {action:"start",goal,delivery:"chat"|"files",allowedOps:["read",...],dossier:{kind:"new",title,object,goal,reason} OR {kind:"existing",caseId,relation:"follow_up"|"revision"|"next_step",reason}}. Include all fields in the first call. Do not request unnecessary access.
 - To answer from a completed Worker's context without new operations use decision={action:"follow_up",taskId,goal}. For further work start in the existing dossier with resumeSessionFrom pointing to the relevant completed taskId. Exploring code, explaining a part, then editing it normally share one Session. Match the branch even if another ran last. Honor sessionChoice. Omit model fields when resuming.
 - Start independent items separately. Use freshSession for unrelated parallel work within a dossier or an explicit model change. A dossier represents a continuing subject and cumulative goal. Preserve existing scope and delivery unless explicitly changed. New task permissions always apply. Changing read to edit does not require a new dossier.
@@ -111,7 +111,7 @@ const decisionSchema = z.discriminatedUnion('action', [
     workerEngine: z.enum(['claude', 'codex']).optional().describe('Only for an explicit owner request. No fallback.'),
     suggestedWorkerEngine: z.enum(['claude', 'codex']).optional().describe('Optional recommendation under auto policy, fallback allowed.'),
     goal: modelText('Current task goal'), delivery, executionGuidance, experienceRefs,
-    resumeSessionFrom: modelId('Relevant prior taskId in this dossier. Defaults to the sole matching Session.').optional(),
+    resumeSessionFrom: modelId('Completed taskId from tasks or cases[].tasks in this dossier. Defaults to the sole matching Session.').optional(),
     freshSession: z.boolean().optional().describe('Independent work in this dossier or explicit model switch'),
     allowedOps: z.array(z.enum(['read', 'create', 'edit', 'delete', 'execute'])).max(5)
       .describe('Planned operations for this task; full-access grants all ops uniformly, other modes check per operation'),
@@ -140,7 +140,8 @@ const routerCallSchema = z.strictObject({
   decision: decisionSchema.describe('Populate only parameters required by the chosen action; host binds revisions, questionId, and workerReplyId'),
   acceptLesson: z.boolean().optional().describe('Accept only reusable Worker findings. Reject routine fixes, logs and duplicate topics. Never accept on revise.'),
   feasibility: z.enum(['can', 'assess', 'needs_access', 'cannot']),
-  replies: z.array(modelText('One natural message bubble in the user language', 8000)).max(3).describe('Only these bubbles will be delivered. For owner start/resume, write one short natural reply here unless already sent or silence is preferred.'),
+  replies: z.array(modelText('One natural message bubble in the user language', 8000)).max(3).describe('Default on owner start/resume: one brief natural reply here unless already sent or explicitly unwanted.'),
+  ownerRequestedSilence: z.boolean().optional().describe('True only for an explicit owner request to skip acknowledgments. Omit by default.'),
   basis: z.string().max(1000).optional().describe('Brief rationale; required when omitting a normal Worker result'),
   memoryIds: z.array(modelId('Actually applied memory IDs in this turn, not merely displayed ones')).max(40).optional(),
   cancelReplyIds: z.array(modelId('Obsolete pending unsent bubble IDs to cancel')).max(12).optional(),
@@ -168,7 +169,7 @@ const ALL_ROUTER_TOOLS: CodexToolSpec[] = [
   tool('task_inspect', 'Inspect a task\'s current status and pending inputs; host also records its disclosed revision for this turn.', { taskId: str('Task ID') }, ['taskId']),
   tool('session_search', 'Find work Sessions in this conversation. Reuse returned taskId.', { caseId: str('Dossier ID'), query: str('Work or artifact keywords'), offset: num('Skip matching Sessions') }),
   ...EXPERIENCE_TOOLS,
-  { name: 'router_decide', description: 'Submit {replies,feasibility,decision}. Only replies are visible to the user. On owner dispatch write your brief first reply there by default. For start always include decision.goal, delivery, allowedOps, dossier (new: kind,title,object,goal,reason or existing: kind,caseId,relation,reason).', inputSchema: z.toJSONSchema(routerCallSchema, { reused: 'ref' }) as Record<string, unknown> },
+  { name: 'router_decide', description: 'Submit {replies,feasibility,decision}. On owner dispatch put your first reply in replies so it reaches the owner immediately. For start always include decision.goal, delivery, allowedOps, dossier (new: kind,title,object,goal,reason or existing: kind,caseId,relation,reason).', inputSchema: z.toJSONSchema(routerCallSchema, { reused: 'ref' }) as Record<string, unknown> },
 ]
 
 function routerCatalog(opts: RouterSurfaceOptions): CodexToolSpec[] {
@@ -222,6 +223,7 @@ export const routerTools = (opts?: RouterSurfaceOptions) => routerMenu(opts).too
 export const ROUTER_TOOLS: CodexToolSpec[] = routerTools()
 
 export interface RouterDecision {
+  ownerRequestedSilence?: boolean
   proactive?: ContactDecision; proactiveControl?: ContactControl
   workerProfileId?: string
   workerEngine?: 'claude' | 'codex'
@@ -338,11 +340,20 @@ export interface RouterBindings {
   policyRevision: number
   tasks: Map<string, { revision: number; questionId?: string; caseId?: string }>
   cases: Map<string, { revision: number; scopeComplete?: boolean }>
+  sessionCases?: Map<string, string>
   currentInputIds: string[]
   workerReplyId?: string
   resultTaskId?: string
   workerSource?: { worker: boolean; files: boolean }
 }
+export function bindCaseSummaries(snapshot: RouterBindings, cases: ReturnType<typeof caseSummary>[]) {
+  const sessions = snapshot.sessionCases ??= new Map()
+  for (const c of cases) {
+    snapshot.cases.set(c.id, { revision: c.revision, scopeComplete: true })
+    for (const task of c.tasks) if (task.state === 'completed') sessions.set(task.id, c.id)
+  }
+}
+
 function normalizeRouterCallInput(value: Record<string, unknown>, snapshot: RouterBindings): Record<string, unknown> {
   const normalized: Record<string, unknown> = { ...value }
   if (typeof normalized.replies === 'string' && normalized.replies.trim()) normalized.replies = [normalized.replies]
@@ -411,16 +422,17 @@ export function bindRouterDecision(value: Record<string, unknown>, bot: RuntimeB
     else { const { kind: _, reason, ...newCase } = dossier; intent.newCase = newCase; caseDecision = { kind: 'new', reason } }
     delete intent.dossier
   }
-  if ('taskId' in decision) {
+  const sessionCase = (id: string) => snapshot.tasks.get(id)?.caseId ?? snapshot.sessionCases?.get(id)
+  if (decision.action === 'follow_up') {
+    const caseId = sessionCase(decision.taskId)
+    if (!caseId) throw Error('请用 task_inspect 核对原工单')
+    bindCase(caseId)
+    Object.assign(intent, { action: 'start', delivery: 'chat', allowedOps: [], resumeSessionFrom: decision.taskId })
+    caseDecision = { kind: 'existing', relation: 'follow_up', reason: decision.goal.slice(0, 500) }
+  } else if ('taskId' in decision) {
     const seen = snapshot.tasks.get(decision.taskId)
     if (!seen) throw new Error('目标工单尚未在本轮披露，请先使用task_inspect核对')
     intent.expectedRevision = seen.revision
-    if (decision.action === 'follow_up') {
-      if (!seen.caseId) throw Error('请用 task_inspect 核对原工单')
-      bindCase(seen.caseId)
-      Object.assign(intent, { action: 'start', delivery: 'chat', allowedOps: [], resumeSessionFrom: decision.taskId })
-      caseDecision = { kind: 'existing', relation: 'follow_up', reason: decision.goal.slice(0, 500) }
-    }
     if ('caseUpdate' in decision && decision.caseUpdate) {
       if (!seen.caseId) throw new Error('任务所属卷宗尚未披露，请先使用task_inspect核对')
       bindCase(seen.caseId, decision.caseUpdate)
@@ -437,7 +449,8 @@ export function bindRouterDecision(value: Record<string, unknown>, bot: RuntimeB
     delete intent.priorAttachmentMessageIds
   }
   const result = parseRouterDecision({ ...intent, ...response, policyRevision: snapshot.policyRevision, workerReplyId: snapshot.workerReplyId }, bot, snapshot.workerSource)
-  if (result.resumeSessionFrom && snapshot.tasks.get(result.resumeSessionFrom)?.caseId !== result.caseId) throw Error('先用 task_inspect 核对本卷宗要续接的工单')
+  if (result.resumeSessionFrom && (!result.caseId || sessionCase(result.resumeSessionFrom) !== result.caseId)) throw Error('先用 task_inspect 核对本卷宗要续接的工单')
+  if (response.ownerRequestedSilence) result.ownerRequestedSilence = true
   if (response.sessionReview) {
     if (!snapshot.tasks.has(response.sessionReview.taskId)) throw Error('会话反馈需关联本轮已披露工单')
     result.sessionReview = response.sessionReview
@@ -475,7 +488,7 @@ export interface RouterWorkerScheduling {
   queuedTaskIds: string[]
   queuedOverflow: number
 }
-export function routerContext(p: { sessionHint?: (task: RuntimeTask) => unknown; sessionChoice?: import('./types').SessionState['choice']; conversation?: import('./conversations').RuntimeConversation; conversationDirectory?: Array<Pick<import('./conversations').RuntimeConversation,'id'|'kind'|'name'|'lastActivityAt'|'incomplete'>>; groupAuthority?: { roomOwnerId: string; commanderIds: string[]; canCommandMe: string[]; canStopMe: string[]; iCanCommand: string[]; iCanAssist: string[]; currentSenderRole?: string }; groupGrant?: { state: string; workspaceDirectory?: string | null; tokenLimit?: number; tokensUsed: number }; groupBlackboard?: { announcement?: { text: string; graph?: unknown }; activities: Array<{ botId: string; memberId: string; taskId: string; state: string; title: string; summary: string; question?: string; updatedAt: number }> }; bot: RuntimeBot; workerScheduling?: RouterWorkerScheduling; now?: number; profileRevision?: number; workerEngine?: import('./types').WorkerEngine; workerProfiles?: import('./types').WorkerProfile[]; proactive?: ContactView; proactiveTrigger?: ContactRun; existingReminders?: Array<{id: string; name: string; payload: string; nextAt?: number}>; automationEvent?: RuntimeAutomationTrigger; input?: RuntimeInbox; inputs?: RuntimeInbox[]; workerMessage?: RuntimeReply; workerRequest?: string; workerArtifacts?: Array<{ id: string; name: string; mime: string; size: number }>; workerCaseExperiences?: Array<{ id: string; version: number; title: string }>; pendingReplies?: Array<{ id: string; text: string }>; profile: string; messages: RuntimeInbox[]; cases: RuntimeCase[]; tasks: RuntimeTask[]; artifacts?: RuntimeArtifact[]; relatedTaskIds?: string[]; experienceSummaries: ExperienceSearchItem[]; operations?: RuntimeOperation[]; previousReplies?: Array<{ text: string; createdAt: number; taskId?: string; caseId?: string }>; toolsLocked?: boolean; memories?: MemoryDisclosure }): string {
+export function routerContext(p: { sessionHint?: (task: RuntimeTask) => unknown; sessionChoice?: import('./types').SessionState['choice']; conversation?: import('./conversations').RuntimeConversation; conversationDirectory?: Array<Pick<import('./conversations').RuntimeConversation,'id'|'kind'|'name'|'lastActivityAt'|'incomplete'>>; groupAuthority?: { roomOwnerId: string; commanderIds: string[]; canCommandMe: string[]; canStopMe: string[]; iCanCommand: string[]; iCanAssist: string[]; currentSenderRole?: string }; groupGrant?: { state: string; workspaceDirectory?: string | null; tokenLimit?: number; tokensUsed: number }; groupBlackboard?: { announcement?: { text: string; graph?: unknown }; activities: Array<{ botId: string; memberId: string; taskId: string; state: string; title: string; summary: string; question?: string; updatedAt: number }> }; bot: RuntimeBot; workerScheduling?: RouterWorkerScheduling; now?: number; profileRevision?: number; workerEngine?: import('./types').WorkerEngine; workerProfiles?: import('./types').WorkerProfile[]; proactive?: ContactView; proactiveTrigger?: ContactRun; existingReminders?: Array<{id: string; name: string; payload: string; nextAt?: number}>; automationEvent?: RuntimeAutomationTrigger; input?: RuntimeInbox; inputs?: RuntimeInbox[]; workerMessage?: RuntimeReply; workerRequest?: string; workerArtifacts?: Array<{ id: string; name: string; mime: string; size: number }>; workerCaseExperiences?: Array<{ id: string; version: number; title: string }>; pendingReplies?: Array<{ id: string; text: string }>; profile: string; messages: RuntimeInbox[]; cases: RuntimeCase[]; tasks: RuntimeTask[]; artifacts?: RuntimeArtifact[]; relatedTaskIds?: string[]; experienceSummaries: ExperienceSearchItem[]; operations?: RuntimeOperation[]; previousReplies?: Array<{ text: string; createdAt: number; taskId?: string; caseId?: string }>; toolsLocked?: boolean; memories?: MemoryDisclosure }, bindings?: RouterBindings): string {
   const work = groupByCase(p.tasks); const files = groupByCase(p.artifacts ?? [])
   const relatedTaskIds = p.relatedTaskIds ?? [...(p.inputs ?? (p.input ? [p.input] : [])).flatMap(m => m.targetTaskId ? [m.targetTaskId] : []), ...(p.workerMessage?.taskId ? [p.workerMessage.taskId] : [])]
   const now = p.now ?? Date.now(), timezone = p.proactive?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -483,6 +496,11 @@ export function routerContext(p: { sessionHint?: (task: RuntimeTask) => unknown;
   const today = localDate(now)
   const inputs = p.inputs ?? (p.input ? [p.input] : [])
   const selected = selectTasks(p.tasks, relatedTaskIds)
+  const cases = selectCases(p.cases, p.tasks, p.artifacts ?? [], { query: inputs.map(m => m.text).join('\n'), relatedTaskIds }).map(c => {
+    const item = caseSummary(c, work(c), files(c))
+    return { ...item, tasks: item.tasks.filter(t => !selected.some(s => s.id === t.id)) }
+  })
+  if (bindings) bindCaseSummaries(bindings, cases)
   const recentFormatted = p.messages.filter(m => !inputs.some(i => i.id === m.id)).slice(-8).map(m => {
     const taskId = m.decision && typeof m.decision === 'object' && 'taskId' in m.decision ? m.decision.taskId : undefined
     const task = p.tasks.find(t => t.botId === p.bot.botId && (t.id === taskId || t.originInputId === m.id || t.originInputIds?.includes(m.id)))
@@ -518,7 +536,7 @@ export function routerContext(p: { sessionHint?: (task: RuntimeTask) => unknown;
     profile: p.profile.slice(0, 3000),
         capabilities: { appliesTo: 'Background Worker of this Bot, invoked via router_decide', projectTools: p.bot.workerAccessMode === 'full-access' ? ['native_file_tools', 'native_shell', 'project_export_file'] : ['list_files', 'read_file', 'create_file', 'edit_file', 'delete_file', 'run_command', 'export_file'], attachments: { readText: true, viewImages: true, deliverFiles: true, ...(p.bot.workerAccessMode === 'full-access' ? { nativeFileParsing: true } : {}) }, operations: p.bot.workerAccessMode === 'full-access' ? fullAccessPermissions(p.bot.permissions) : p.bot.permissions, commandSandbox: p.bot.workerAccessMode === 'full-access' ? false : p.bot.commandSandbox, network: p.bot.workerAccessMode === 'full-access', accountConnections: p.bot.workerAccessMode === 'full-access' ? 'verified by Worker from host config' : [], publishing: p.bot.workerAccessMode === 'full-access' ? 'requires account & task authorization' : false, runtime: p.bot.platform === 'claude' ? 'claude-agent-sdk' : 'codex-app-server', activeInput: true, ...(p.bot.workerAccessMode === 'full-access' ? { executionMode: 'full-access', directoryIsolation: 'soft', directory: p.bot.directory } : {}) , ...(p.bot.computers?.length ? { remoteComputers: p.bot.computers.map(c => ({ id: c.id, label: c.label, directory: c.directory })) } : {}) },
     replyTiming: p.conversation?.kind === 'dm' && inputs.length && !p.workerMessage
-      ? '默认先接话。查资料或派工时，第一步调用 messages，action 为 reply_now，params.text 按人设即兴回应，再继续工作。用户希望直接给结果、已接话或不适合抢答时跳过。直接派工时请把接话写在 replies，提交后正文不会送达。' : undefined,
+      ? '默认先按人设自然回应，再处理工作。查资料前用 messages 的 reply_now，直接派工时把给用户的第一句话写进 replies。已接话不要重复。仅当用户原话或记忆明确要求只收结果时，设 ownerRequestedSilence=true 并留空 replies。' : undefined,
     currentMessages: inputs.map(m => ({ ...m, attachments: m.attachments ?? [], text: m.text.slice(0, 8000), ...(m.text.length > 8000 ? { truncated: true } : {}) })),
     pendingReplies: (p.pendingReplies ?? []).slice(-12).map(r => ({ id: r.id, text: r.text.slice(0, 400) })),
     olderPendingReplyCount: Math.max(0, (p.pendingReplies?.length ?? 0) - 12),
@@ -526,10 +544,7 @@ export function routerContext(p: { sessionHint?: (task: RuntimeTask) => unknown;
     recentMessages: recentFormatted,
     previousReplies: repliesFormatted,
     timeline,
-    cases: selectCases(p.cases, p.tasks, p.artifacts ?? [], { query: inputs.map(m => m.text).join('\n'), relatedTaskIds }).map(c => {
-      const item = caseSummary(c, work(c), files(c))
-      return { ...item, tasks: item.tasks.filter(t => !selected.some(s => s.id === t.id)) }
-    }),
+    cases,
     tasks: (() => {
       const relatedSet = new Set(relatedTaskIds)
       const terminal = new Set(['completed', 'failed', 'stopped'])
