@@ -19,6 +19,7 @@ export const schemas={
   correct:z.strictObject({...change,summary}),
   purge:z.strictObject(change),
   graph:z.strictObject({ref:ref.optional(),scopeRef:ref.optional(),query:ref.optional(),type:ref.optional(),cursor,
+    group:z.enum(['insights','knowledge','people','work','messages','resources']).optional(),hideMessages:z.boolean().optional(),page:z.number().int().min(1).max(1000000).optional(),
     state:z.enum(['active','stale','disputed','revoked']).optional(),limit:z.number().int().min(1).max(300).optional()}),
 }
 export type Evidence=z.infer<typeof evidence>
@@ -27,10 +28,10 @@ export type Mutation=Upsert|z.infer<typeof schemas.remove>|z.infer<typeof schema
 export type Snapshot=Projection & {evidence:Map<string,Evidence[]>}
 const normalized=(s:string)=>s.normalize('NFKC').toLocaleLowerCase().replace(/\s+/g,'')
 const match=(node:OntologyNode,q:string)=> node.ref===q || normalized(node.label+' '+(node.detail || '')).includes(normalized(q))
-const page=<T>(p:Snapshot, name:string, args:{cursor?:string;limit?:number},items:T[],key:(row:T)=>unknown)=>{
+const page=<T>(p:Snapshot, name:string, args:{cursor?:string;limit?:number;page?:number},items:T[],key:(row:T)=>unknown)=>{
   const {cursor,limit=name==='graph'?100:10}=args
   const stamp=digest([p.rootRef,name,{...args,cursor:undefined},items.map(key)])
-  const at=cursor?Number(cursor.split('.')[0]):0
+  const at=cursor?Number(cursor.split('.')[0]):((args.page??1)-1)*limit
   if(cursor && (!Number.isSafeInteger(at)|| at<1 || at>=items.length || cursor!==at+'.'+digest([at,stamp]))) throw Error('cursor_invalid')
   const end=at+limit
   return {items:items.slice(at,end),total:items.length,partial:p.partial,...(end<items.length?{nextCursor:end+'.'+digest([end,stamp])}:{})}
@@ -62,20 +63,39 @@ export function query(p:Snapshot,args:z.infer<typeof schemas.query>) {
   const result=page(p,'query',args,[...items.values()],edgeKey)
   return {...result,items:result.items.map(e=>({...e,subjectNode:p.nodes.get(e.subject)!,objectNode:p.nodes.get(e.object)!}))}
 }
+function groupOf(edge:OntologyEdge,types:string[]) {
+  if(edge.kind!=='System')return 'insights'
+  if(types.includes('Message'))return 'messages'
+  if(types.some(t=>t==='Memory'||t==='Experience'))return 'knowledge'
+  if(types.some(t=>['Project','Case','Task','Artifact','Delegation'].includes(t)))return 'work'
+  if(types.some(t=>['Device','Tool','Engine','Skill','Capability'].includes(t)))return 'resources'
+  return 'people'
+}
 function priority(edge: OntologyEdge) {
   if (edge.kind !== 'System') return 0
-  if (['sent', 'attached', 'in_conversation', 'based_on', 'has_membership'].includes(edge.predicate)) return 3
-  return ['owned_by', 'participates_in', 'member_of', 'works_on', 'hosted_on'].includes(edge.predicate) ? 1 : 2
+  if (['attached', 'in_conversation', 'based_on', 'has_membership'].includes(edge.predicate)) return 3
+  return ['owned_by','participates_in','member_of','works_on','hosted_on','remembers','learned','sent'].includes(edge.predicate) ? 1 : 2
 }
 export function graph(p:Snapshot,args:z.infer<typeof schemas.graph>) {
   const hits=new Set([...p.nodes.values()].filter(n=>(!args.type || args.type===n.type)&&(!args.query || match(n,args.query))).map(n=>n.ref))
-  const selected=[...p.edges.values()].filter(e=>(!args.state||e.status===args.state) && (!args.scopeRef||args.scopeRef===e.scopeRef) &&
+  const matching=[...p.edges.values()].filter(e=>(!args.state||e.status===args.state) && (!args.scopeRef||args.scopeRef===e.scopeRef) &&
       (!args.ref||args.ref===e.subject||args.ref===e.object) && (hits.has(e.subject)||hits.has(e.object)||!args.type&&args.query&&normalized(e.summary).includes(normalized(args.query))))
-  selected.sort((a,b) => priority(a)-priority(b) || b.asOf-a.asOf)
+  const groups:Record<string,number>={}
+  const selected:OntologyEdge[]=[]
+  const rank=new Map<OntologyEdge,number>()
+  for(const edge of matching.sort((a,b)=>priority(a)-priority(b)||b.asOf-a.asOf)){
+    const types=[p.nodes.get(edge.subject)!.type,p.nodes.get(edge.object)!.type]
+    if(args.hideMessages&&types.includes('Message'))continue
+    const group=groupOf(edge,types)
+    rank.set(edge,groups[group]??0)
+    groups[group]=(groups[group]??0)+1
+    if(!args.group||args.group===group)selected.push(edge)
+  }
+  if(!args.group)selected.sort((a,b)=>rank.get(a)!-rank.get(b)!)
   const result=page(p,'graph',args,selected,edgeKey)
   const nodeIds=(edges:OntologyEdge[])=>new Set([p.rootRef,...edges.flatMap(e=>[e.subject,e.object])])
   const nodes=[...nodeIds(result.items)].map(ref=>p.nodes.get(ref)!)
-  return {rootRef:p.rootRef,nodes,edges:result.items,totalEdges:result.total,totalNodes:nodeIds(selected).size,partial:result.partial,nextCursor:result.nextCursor}
+  return {rootRef:p.rootRef,nodes,edges:result.items,groups,totalEdges:result.total,totalNodes:nodeIds(selected).size,partial:result.partial,nextCursor:result.nextCursor}
 }
 export function explain(p:Snapshot,args:z.infer<typeof schemas.explain>) {
   const record=p.edges.get(args.recordId)

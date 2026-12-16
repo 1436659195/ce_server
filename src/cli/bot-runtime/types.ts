@@ -447,7 +447,7 @@ export interface RuntimeView {
   groupNotices?: import('./group-governance').GroupOwnerNotice[]
   peerApprovals?: import('./group-governance').GroupPeerApproval[]
   roles?: import('./conversations').ConversationRole[]
-  protocol: 1; settings: RuntimeSettings; capabilities: { ontologyProtocol?: 1; engines?: 1; soul?: 1; groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
+  protocol: 1; settings: RuntimeSettings; capabilities: { ontologyProtocol?: 1; ontologyGroups?: 1; ontologyHistory?: 1; engines?: 1; soul?: 1; groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
   proactive?: ContactView
   automations?: RuntimeAutomationItem[]
   cases: RuntimeCase[]; tasks: RuntimeTask[]; inputs: RuntimeTaskInput[]; artifacts: Array<Omit<RuntimeArtifact, 'path'>>

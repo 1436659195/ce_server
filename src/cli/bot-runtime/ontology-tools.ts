@@ -63,7 +63,7 @@ export function ontologyTurn(store: BotRuntimeStore, ctx: OntologyContext, mode:
   }
 }
 
-export const reviewPrompt = '\n可选 knowledgeCandidates 最多三项，仅用 knowledge 中的 ref 和版本，且每项至少有一条本批消息或直接关联任务的依据。只提议值得长期保留的共同经历、已验收的具体能力观察或现有知识关联。区分执行和验收，跳过寒暄、情绪、赞美、待办、自述、猜测与重复转述。偏好归记忆，方法归经验。'
+export const reviewPrompt = '\nknowledgeCandidates 最多三项，缺少可靠依据时留空。仅用 knowledge 的 ref 和版本，expectedVersion 为 0，scopeRef 取依据的会话。actorRef 表示消息作者、任务执行者或协作方，sourceRefs 是直接来源，同批资料不一定相关。Event 用当前数字人 participated_in 已发生的 Task 或 Message。Claim 用执行者 demonstrated Capability，仅凭具体已验收的 Task 或 Delegation，不能把委托、转述当成执行。Link 用现有 Memory 或 Experience relevant_to 相关任务、成员或能力。每项需附同一会话内对应消息、已完成任务或协作的 support 证据。跳过寒暄、情绪、赞美、待办、自述、猜测与重复转述。偏好归记忆，方法归经验。'
 export const reviewTool = { ...MEMORY_PROPOSE_TOOL, inputSchema: json(MEMORY_WRITE_SCHEMA.extend({ knowledgeCandidates: z.array(ontologySchemas.ontology_upsert).max(3).optional() })) }
 export function ontologyReview(store: BotRuntimeStore, ctx: OntologyContext, batchId: string, ids: Parameters<BotRuntimeStore['ontology']['anchors']>[1]) {
   const mode = ontologyMode(store)
@@ -79,7 +79,7 @@ export function ontologyReview(store: BotRuntimeStore, ctx: OntologyContext, bat
           const input = ontologySchemas.ontology_upsert.parse(candidate)
           if (input.expectedVersion || input.recordId || ![input.subject, input.object, input.scopeRef].every(ref => refs.has(ref)) ||
             input.evidence.some(e => refs.get(e.ref)?.version !== e.version) ||
-            !input.evidence.some(e => e.role === 'support' && ['Message', 'Task'].includes(refs.get(e.ref)?.type ?? ''))) return 'ignored'
+            !input.evidence.some(e => e.role === 'support' && ['Message', 'Task', 'Delegation'].includes(refs.get(e.ref)?.type ?? ''))) return 'ignored'
           if (mode === 'shadow') return 'candidate'
           return store.ontology.tool(ctx, 'ontology_upsert', { ...input, requestId: 'review:' + batchId + ':' + i })
         } catch { return 'ignored' }

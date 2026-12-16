@@ -16,6 +16,7 @@ import { EXPERIENCE_USAGE_SCHEMA, type ExperienceReceipt } from './experience-li
 import { WORKER_EXPERIENCE_SCHEMA, EXPERIENCE_LESSON_JSON, NO_LESSON_REASON_JSON, EXPERIENCE_USAGE_JSON, EXPERIENCE_SEARCH_SCHEMA, EXPERIENCE_READ_SCHEMA, EXPERIENCE_ROUTER_SAVE_SCHEMA, EXPERIENCE_STATE_SCHEMA, EXPERIENCE_TOOLS, WORK_READ_EXPERIENCE_TOOL, readExperience } from './experience-tools'
 import { MEMORY_INSTRUCTIONS, MEMORY_REVIEW_INSTRUCTIONS, MEMORY_PROPOSE_TOOL, MEMORY_SEARCH_TOOL, MEMORY_READ_TOOL, memorySummary, memoryVersion, type MemoryAudience } from './memory'
 import type { MemoryReviewCandidate } from './memory-library'
+import { OntologyHistory } from './ontology-history'
 import { isOntologyRead, ontologyMode, ontologyReview, ontologyTurn, reviewPrompt, reviewTool } from './ontology-tools'
 import { MemoryRetrieval, type MemoryEmbedding } from './memory-retrieval'
 import { caseSummary, groupByCase, selectCases, selectTasks } from './cases'
@@ -225,6 +226,7 @@ export class BotRuntimeService {
   private activityCheckAt = 0
   private readonly groupActivityVersions = new Map<string, string>()
   readonly automations: AutomationScheduler
+  private readonly history: OntologyHistory
   readonly store: BotRuntimeStore
   readonly files: BotAttachmentFiles
   readonly memoryRetrieval: MemoryRetrieval
@@ -248,6 +250,11 @@ export class BotRuntimeService {
   private timer: ReturnType<typeof setInterval>
   constructor(private readonly opts: Options) {
     this.store = opts.store
+    this.history = new OntologyHistory(this.store,
+      id => ({ bot: this.opts.getBot(id), owner:true, im:this.opts.im }),
+      (bot,call) => this.client('memory',bot,call),
+      id => this.routerBusy.has(id) || this.memoryJobs.has(id) || this.workers(id).length > 0 ||
+        this.configuring.has(id) || this.quiescing.has(id) || this.store.pendingInbox(id).length > 0)
     this.store.proactive.recover()
     this.memoryRetrieval = new MemoryRetrieval(this.store.memoryLibrary, opts.memoryEmbedding)
     this.files = new BotAttachmentFiles(opts.rootDir, this.store, opts.blobService)
@@ -922,6 +929,10 @@ export class BotRuntimeService {
   ontologyControl(botId: string, actor: string, action: string, args: unknown) {
     const bot = this.owner(botId, actor)
     if (this.ontologyMode() === 'off' && action !== 'purge') throw Error('disabled')
+    if (action === 'history') {
+      if (this.stopped || !this.enabled(bot.botId)) throw Error('disabled')
+      return this.history.control(bot,args)
+    }
     return this.store.ontology.owner({ bot, owner: true, im: this.opts.im }, action, args)
   }
   view(botId: string, actor: string, conversationId?: string): RuntimeView {
@@ -962,7 +973,7 @@ export class BotRuntimeService {
     const groupGrants = scoped ? this.store.groupGovernance.list(bot.botId).filter(g => g.roomId === scope.id) : this.store.groupGovernance.list(bot.botId)
     const groupNotices = scoped ? this.store.groupGovernance.notices(bot.botId, scope.id).slice(-30) : this.store.groupGovernance.notices(bot.botId).slice(-30)
     const peerApprovals: ReturnType<typeof this.store.groupGovernance.peerApprovals> = []
-    return { protocol: 1, sharings, collaborations, groupGrants, groupNotices, peerApprovals, ...(conversationId ? {conversationId:scope.id,roles:scope.roles} : {}), settings: this.store.settings(bot.botId), proactive: this.store.proactive.view(bot), automations, capabilities: { ...(this.ontologyMode() !== 'off' ? { ontologyProtocol: 1 as const } : {}), engines: 1, soul: 1, groupConversations: 1, groupRoles: 1, collaborationApproval:1, proactiveContact: 1, proactiveContactHours: 1, proactiveContactFrequency: 1, automations: 1, memoryManage: 1, experienceToggle: 1, tokenTelemetry: 1, activeInput: true, directoryApproval: !!this.opts.resolveDirectory && !!this.opts.changeDirectory, runtime: routerEngine(bot, this.store.settings(bot.botId)) === 'claude' ? 'Claude Code / CLI 能力检测' : 'Codex app-server / 协议能力检测', ...(bot.workerAccessMode === 'full-access' ? { executionMode: 'full-access' as const, directoryIsolation: 'soft' as const } : {}), limitations: bot.workerAccessMode === 'full-access' ? ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '全权限模式：原生文件工具、Shell 与网络可用', '工作目录软隔离：不得更改目录外文件或破坏系统', '账号与发布权限需按具体任务核实'] : ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '项目命令禁止联网，最长 60 秒', '不具备发布、上架或订票账号工具'] }, cases: scoped ? [] : this.store.queryCases(bot.botId, tasks.map(t => t.caseId)), tasks, inputs: tasks.flatMap(t => this.store.inputs(t.id, 30).filter(i=>!scoped||this.inputInConversation(i,scope.id))), artifacts: this.store.queryArtifacts(bot.botId, { limit: 30 }).filter(a=>tasks.some(t=>t.id===a.taskId)&&(!scoped||this.store.conversations.canUse(bot.botId,a.id,this.store.conversations.audience(bot.botId,actor,scope.id)))).map(({ path: _path, ...a }) => a), operations: this.store.unknownOperations(bot.botId).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)).map(o => ({ id: o.id, taskId: o.taskId, tool: o.tool, state: o.state, summary: `${o.tool}: ${String(o.arguments.path ?? o.arguments.command ?? '').slice(0, 1500)}`, error: o.error, canReconcile: !this.active.has(o.taskId) })), recoveries: tasks.filter(t => runs.some(r => r.taskId === t.id && r.state === 'unknown')).map(t => ({ taskId: t.id, runIds: runs.filter(r => r.taskId === t.id && r.state === 'unknown').map(r => r.id), canReconcile: !this.active.has(t.id) })), failedInputs: this.store.failedInputs(bot.botId).filter(i=>i.groupId===scope.id).map(i => ({ id: i.id, text: i.text.slice(0, 1000), error: i.error, createdAt: i.createdAt })), memory: { active: scoped ? [] : memories.active, suppressed: scoped ? [] : memories.suppressed, review: scoped ? [] : memories.review, failedJobs: scoped ? [] : this.store.failedMemoryJobs(bot.botId), log: scoped ? [] : this.store.memoryLog(bot.botId) }, experiences: scoped ? [] : this.store.recentExperiences(bot.botId), usageSummary: this.store.usageSummary(bot.botId), updatedAt: Date.now() , remoteOps: this.store.remoteOps(bot.botId, 30).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)) }
+    return { protocol: 1, sharings, collaborations, groupGrants, groupNotices, peerApprovals, ...(conversationId ? {conversationId:scope.id,roles:scope.roles} : {}), settings: this.store.settings(bot.botId), proactive: this.store.proactive.view(bot), automations, capabilities: { ...(this.ontologyMode() !== 'off' ? { ontologyProtocol: 1 as const, ontologyGroups: 1 as const, ...(this.ontologyMode()==='managed' && !scoped ? {ontologyHistory:1 as const} : {}) } : {}), engines: 1, soul: 1, groupConversations: 1, groupRoles: 1, collaborationApproval:1, proactiveContact: 1, proactiveContactHours: 1, proactiveContactFrequency: 1, automations: 1, memoryManage: 1, experienceToggle: 1, tokenTelemetry: 1, activeInput: true, directoryApproval: !!this.opts.resolveDirectory && !!this.opts.changeDirectory, runtime: routerEngine(bot, this.store.settings(bot.botId)) === 'claude' ? 'Claude Code / CLI 能力检测' : 'Codex app-server / 协议能力检测', ...(bot.workerAccessMode === 'full-access' ? { executionMode: 'full-access' as const, directoryIsolation: 'soft' as const } : {}), limitations: bot.workerAccessMode === 'full-access' ? ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '全权限模式：原生文件工具、Shell 与网络可用', '工作目录软隔离：不得更改目录外文件或破坏系统', '账号与发布权限需按具体任务核实'] : ['owner 私聊及已登记群聊；每 Bot 最多 3 个活动 Worker；目录不互斥，多 Worker 可同时改同一目录，写入冲突由 Worker 自行发现处理；同 Case/Session 互斥', '项目命令禁止联网，最长 60 秒', '不具备发布、上架或订票账号工具'] }, cases: scoped ? [] : this.store.queryCases(bot.botId, tasks.map(t => t.caseId)), tasks, inputs: tasks.flatMap(t => this.store.inputs(t.id, 30).filter(i=>!scoped||this.inputInConversation(i,scope.id))), artifacts: this.store.queryArtifacts(bot.botId, { limit: 30 }).filter(a=>tasks.some(t=>t.id===a.taskId)&&(!scoped||this.store.conversations.canUse(bot.botId,a.id,this.store.conversations.audience(bot.botId,actor,scope.id)))).map(({ path: _path, ...a }) => a), operations: this.store.unknownOperations(bot.botId).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)).map(o => ({ id: o.id, taskId: o.taskId, tool: o.tool, state: o.state, summary: `${o.tool}: ${String(o.arguments.path ?? o.arguments.command ?? '').slice(0, 1500)}`, error: o.error, canReconcile: !this.active.has(o.taskId) })), recoveries: tasks.filter(t => runs.some(r => r.taskId === t.id && r.state === 'unknown')).map(t => ({ taskId: t.id, runIds: runs.filter(r => r.taskId === t.id && r.state === 'unknown').map(r => r.id), canReconcile: !this.active.has(t.id) })), failedInputs: this.store.failedInputs(bot.botId).filter(i=>i.groupId===scope.id).map(i => ({ id: i.id, text: i.text.slice(0, 1000), error: i.error, createdAt: i.createdAt })), memory: { active: scoped ? [] : memories.active, suppressed: scoped ? [] : memories.suppressed, review: scoped ? [] : memories.review, failedJobs: scoped ? [] : this.store.failedMemoryJobs(bot.botId), log: scoped ? [] : this.store.memoryLog(bot.botId) }, experiences: scoped ? [] : this.store.recentExperiences(bot.botId), usageSummary: this.store.usageSummary(bot.botId), updatedAt: Date.now() , remoteOps: this.store.remoteOps(bot.botId, 30).filter(o=>tasks.some(t=>t.id===o.taskId)&&this.operationVisible(bot.botId,scope.id,o)) }
   }
   async dropComputer(botId: string, computerId: string): Promise<void> {
     await Promise.all([botId, ...this.store.runs(botId).map(r => r.id)].map(id => this.closeRemoteRun(id, computerId).catch(() => undefined)))
@@ -3421,6 +3432,7 @@ export class BotRuntimeService {
     void this.syncGroupActivities()
   }
   async stopBot(botId: string): Promise<void> {
+    this.history.pause(botId)
     const approval = this.directoryApprovals.get(botId)
     if (approval) approval.cancelled = true
     this.quiescing.set(botId, (this.quiescing.get(botId) ?? 0) + 1)
@@ -4008,6 +4020,7 @@ export class BotRuntimeService {
   async close(): Promise<void> {
     if (this.stopped) return
     this.stopped = true; clearInterval(this.timer); this.memoryRetrieval.close()
+    this.history.close()
     await this.groups?.close()
     await this.groupActivitySync?.catch(() => undefined)
     await this.automations.stop()

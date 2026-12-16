@@ -27,6 +27,27 @@ function fixture(){
     evidence:[{ref:msg.ref,version:msg.version,role:'support'}]}
   return {get store(){return store},ctx,owner,tool,write,input,first,who,msg,restart(){store.close();store=new BotRuntimeStore(file)}}
 }
+test('owner graph spans groups on the first page, can hide messages and jump to a relationship page',()=>{
+  const f=fixture()
+  for(let i=2;i<20;i++)f.input(i)
+  f.tool('upsert',f.write)
+  const page=f.owner('graph',{limit:4})
+  expect(page.groups.messages).toBeGreaterThan(6)
+  expect(Object.values<number>(page.groups).reduce((a,b)=>a+b,0)).toBe(page.totalEdges)
+  expect(page.nodes.some((n:OntologyNode)=>n.type==='Message')).toBe(true)
+  const hidden=f.owner('graph',{hideMessages:true})
+  expect(hidden.nodes.some((n:OntologyNode)=>n.type==='Message')).toBe(false)
+  expect(hidden.groups.messages).toBeUndefined()
+  expect(hidden.groups.insights).toBeUndefined()
+  expect(hidden.totalEdges).toBe(page.totalEdges-page.groups.messages-1)
+  const all=f.owner('graph',{group:'messages'})
+  const last=Math.ceil(all.totalEdges/6)
+  const tail=f.owner('graph',{group:'messages',page:last,limit:6})
+  expect(tail.edges).toEqual(all.edges.slice((last-1)*6))
+  expect(tail.nextCursor).toBeUndefined()
+  expect(()=>f.owner('graph',{page:0})).toThrow('invalid_request')
+  expect(()=>f.owner('graph',{group:'unknown'})).toThrow('invalid_request')
+})
 test('events use durable per observer CAS, request hashes, evidence, and one replay result',async()=>{
   const f=fixture()
   const results=await Promise.all(Array.from({length:10},async()=>f.tool('upsert',f.write)))

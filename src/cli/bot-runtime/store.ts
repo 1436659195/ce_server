@@ -344,6 +344,32 @@ export class BotRuntimeStore {
     return this.transaction(()=>({inbox:this.all<RuntimeInbox>('inbox',botId),replies:this.all<RuntimeReply>('outbox',botId).filter(reply=>reply.state==='sent'&&reply.author==='router')}))
   }
 
+  historyReview(botId: string) {
+    const job = this.get<import('./ontology-history').HistoryJob & { botId:string }>('controls', JSON.stringify(['history-review',botId]))
+    return job?.botId === botId ? job : undefined
+  }
+  historyReviewSources(botId:string,limit=96) {
+    const kinds = { tasks:'taskIds', inbox:'messageIds', memories:'memoryIds', experiences:'experienceIds' } as const
+    const filters = {
+      tasks:"json_extract(body,'$.state') IN ('completed','failed','stopped')",
+      inbox:"json_extract(body,'$.revokedAt') IS NULL",
+      memories:"json_extract(body,'$.status')='active'",
+      experiences:"json_extract(body,'$.state')='active'",
+    }
+    const lists = (Object.keys(kinds) as Array<keyof typeof kinds>).map(table => {
+      const kind = kinds[table]
+      return this.db.query<{id:string},[string,string,number]>(`SELECT id FROM ${table} src WHERE bot_id=? AND ${filters[table]}
+        AND NOT EXISTS (SELECT 1 FROM controls WHERE id=? || src.id AND bot_id=src.bot_id)
+        ORDER BY rowid DESC LIMIT ?`).all(botId,JSON.stringify(['history-seen',botId,kind]),limit).map(row=>({ kind,id:row.id }))
+    })
+    const sources:import('./ontology-history').HistorySource[]=[]
+    for(let i=0;i<limit;i++) for(const list of lists) if(list[i] && sources.length<limit) sources.push(list[i]!)
+    return sources
+  }
+  saveHistoryReview(botId:string,job:import('./ontology-history').HistoryJob,processed:import('./ontology-history').HistorySource[] = []) {
+    this.put('controls',{...job,id:JSON.stringify(['history-review',botId]),botId})
+    for(const source of processed) this.put('controls',{botId,id:JSON.stringify(['history-seen',botId,source.kind])+source.id})
+  }
   settings(botId: string): RuntimeSettings {
     return this.get<RuntimeSettings>('settings', botId) ?? { botId, mode: 'disabled', revision: 0, profile: '', model: '' }
   }

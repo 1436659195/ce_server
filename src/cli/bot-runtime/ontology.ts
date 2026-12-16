@@ -87,10 +87,10 @@ export class Ontology {
   }
   anchors(ctx:OntologyContext,args:AnchorArgs={}){
     const p=this.project(ctx,args)
-    const result=new Map<string,OntologyNode & {sourceId?:string}>()
+    const result=new Map<string,OntologyNode & {sourceId?:string;actorRef?:string;sourceRefs?:string[]}>()
     const add=(ref?:string,id?:string)=>{
       const n=ref && p.nodes.get(ref)
-      if(!n||result.size>=32)return
+      if(!n||result.has(n.ref)||result.size>=32)return
       const scope=n.scopeRef && p.nodes.get(n.scopeRef)
       if(scope && result.size<31) result.set(scope.ref,scope)
       result.set(n.ref,{...n,...(id?{sourceId:id}:{})})
@@ -103,7 +103,18 @@ export class Ontology {
     }
     for(const [type,ids] of [['Task',args.taskIds],['Memory',args.memoryIds],['Experience',args.experienceIds]] as const)
       for(const id of ids ?? [])add(ontologyRef(ctx.bot.botId,type,id),id)
-    for(const e of p.edges.values())if(e.predicate==='collaborated_on' && result.has(e.object))add(e.subject)
+    for(const e of p.edges.values()) {
+      const source=result.get(e.subject)
+      if(!source)continue
+      if(e.predicate==='delegated' && p.proofs.has(e.object))add(e.object)
+      if(['based_on','learned_from'].includes(e.predicate)&&result.has(e.object))(source.sourceRefs??=[]).push(e.object)
+    }
+    for(const e of p.edges.values()){
+      const target=result.get(e.object)
+      if(!target||!['sent','completed','assigned_to_task','collaborated_on'].includes(e.predicate))continue
+      add(e.subject)
+      if(result.has(e.subject))target.actorRef=e.subject
+    }
     for(const ref of p.terms)add(ref)
     const issued=this.issued.get(ctx.bot.botId) ?? new Map<string,string>()
     for(const [id,ref] of p.inputRefs)if(result.has(ref))issued.set(ref,id)
