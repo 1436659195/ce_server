@@ -74,6 +74,70 @@ test('独立引擎配置只接受主人修改，探测失败不改变运行配�
   expect(next.settings).toMatchObject({ model:'', workerModel:'', soul:'据实判断', profile:'会计' })
 })
 
+const profiles: import('../src/cli/bot-runtime/types').WorkerProfile[] = [
+  { id:'deep',engine:'claude',model:'opus',effort:'max',primary:false,description:'架构设计' },
+  { id:'normal',engine:'claude',model:'sonnet',effort:'high',primary:true,description:'日常开发' },
+  { id:'quick',engine:'claude',model:'sonnet',effort:'low',primary:false,description:'查阅目录' },
+]
+
+test('配置必须明确主力和分工，禁止重复组合及无效思考档位', async () => {
+  const f=fixture()
+  const save=(workerProfiles:typeof profiles)=>f.service.configure('bot','owner',0,{workerProfiles})
+  const [a,b,c]=profiles
+  await expect(save([a,c])).rejects.toThrow('主力')
+  await expect(save([b,{...a,primary:true}])).rejects.toThrow('主力')
+  await expect(save([b,{...a,description:'  '}])).rejects.toThrow('场景')
+  await expect(save([b,{...a,id:b.id}])).rejects.toThrow('重复')
+  await expect(save([b,{...b,id:a.id,primary:false}])).rejects.toThrow('重复')
+  await expect(save([b,{...a,effort:'ultra'}])).rejects.toThrow('强度')
+  await expect(f.service.configure('bot','owner',0,{routerEngine:'claude',routerEffort:'persistent'})).rejects.toThrow('强度')
+  expect(f.store.settings('bot').revision).toBe(0)
+  const saved=await save([{...b,description:''}])
+  expect(saved.settings.workerProfiles?.[0].model).toBe('sonnet')
+  const {selectProfile}=await import('../src/cli/bot-runtime/engines')
+  expect(()=>selectProfile(saved.settings,{workerProfileId:'ghost'})).toThrow('配置')
+})
+
+test('Router 按场景选择同底座不同模型或思考档位，未指定则使用主力',async()=>{
+  const starts:string[]=[]
+  const contexts:unknown[]=[]
+  const ended:Array<()=>void>=[]
+  const f=fixture((role,options)=>({
+    async initialize(){}, async startThread(){return crypto.randomUUID()}, async resumeThread(id){return id},
+    async steer(){return ''},async close(){},async interrupt(){for(const end of ended)end()},
+    async startTurn(threadId,text){
+      const turnId=crypto.randomUUID()
+      const ctx=JSON.parse(text)
+      if(role==='worker'){
+        starts.push([options.platform,options.model,options.effort].join(':'))
+        const done=new Promise<CodexTurn>(resolve=>ended.push(()=>resolve({id:turnId,status:'completed'})))
+        return {threadId,turnId,done}
+      }
+      contexts.push([ctx.engines,options.platform,options.model,options.effort])
+      const done=Promise.resolve().then(async()=>{
+        const goal=ctx.currentMessage.text
+        const args=routerCall({action:'start',delivery:'chat',replyText:'收到',goal,newCase:{title:goal,object:goal,goal},
+          allowedOps:['read'],acceptance:['给出结论'],exclusions:[]})
+        const selected=profiles.find(p=>p.description===goal)
+        if(selected)Object.assign(args.decision as object,{workerProfileId:selected.id})
+        await options.onToolCall({threadId,turnId,callId:turnId,tool:'router_decide',arguments:args})
+        return {id:turnId,status:'completed'}
+      })
+      return {threadId,turnId,done}
+    },
+  }),20)
+  await f.service.configure('bot','owner',0,{mode:'router-worker',routerEngine:'codex',model:'router',routerEffort:'minimal',workerProfiles:profiles})
+  for(const [i,text] of ['架构设计','查阅目录','杂务'].entries()){
+    f.service.receive('bot',{groupId:'dm',seq:i+1,senderId:'owner',memberId:'owner',text,createdAt:Date.now()})
+    await waitFor(()=>starts.length===i+1)
+  }
+  expect(contexts[0]).toEqual([{router:'codex',profiles},'codex','router','minimal'])
+  expect(starts).toEqual(['claude:opus:max','claude:sonnet:low','claude:sonnet:high'])
+  expect(f.store.tasks('bot').map(t=>t.workerProfileId).sort()).toEqual(['deep','normal','quick'])
+  expect(f.store.runs('bot').map(r=>r.effort).sort()).toEqual(['high','low','max'])
+  for(const end of ended)end()
+})
+
 test('Worker 按任务并行选择引擎，偏好只在启动失败时回退', async () => {
   const starts: string[] = []
   const stops: Array<() => void> = []

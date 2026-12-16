@@ -19,10 +19,15 @@ export type RuntimeUploadRequest =
   | { action: 'cancel'; uploadId: string }
 
 export type RuntimeEngine = 'claude' | 'codex'
+export type Effort = 'auto' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra' | 'persistent'
+export interface EngineTarget { engine: RuntimeEngine; model: string; effort: Effort }
+export interface WorkerProfile extends EngineTarget { id: string; primary: boolean; description: string }
 export type WorkerEngine = RuntimeEngine | 'auto' | 'prefer-claude' | 'prefer-codex'
 export interface RuntimeSettings {
   soul?: string
   routerEngine?: RuntimeEngine
+  routerEffort?: Effort
+  workerProfiles?: WorkerProfile[]
   workerEngine?: WorkerEngine
   workerModel?: string
   communicationMode?: 'open' | 'scoped'
@@ -40,7 +45,7 @@ export interface RuntimeSettings {
   rounds?: number
 }
 export type RuntimeSettingsPatch = Partial<
-  Pick<RuntimeSettings, 'soul' | 'routerEngine' | 'workerEngine' | 'workerModel' | 'mode' | 'profile' | 'model' | 'avatarId' | 'scope' | 'exclusions' | 'communicationMode'>
+  Pick<RuntimeSettings, 'soul' | 'routerEngine' | 'routerEffort' | 'workerProfiles' | 'workerEngine' | 'workerModel' | 'mode' | 'profile' | 'model' | 'avatarId' | 'scope' | 'exclusions' | 'communicationMode'>
 > & { proactive?: ContactPatch }
 /** Reusable content is separate from the delivery report and belongs to one Bot. */
 export interface ExperienceScope { project?: string; service?: string; os?: string; versionRange?: string | null; version?: string }
@@ -279,6 +284,7 @@ export interface ResultDelivery {
 }
 export interface RuntimeTask {
   workerEngine?: RuntimeEngine
+  workerProfileId?: string
   suggestedWorkerEngine?: RuntimeEngine
   executionEngine?: RuntimeEngine
   /** Computed from durable result replies, independent of execution state. */
@@ -341,6 +347,8 @@ export interface RuntimeTaskInput {
 }
 export interface RuntimeRun {
   engine?: RuntimeEngine
+  effort?: Effort
+  workerProfileId?: string
   model?: string
   inputRevision?:number
   sourceRefs?:Array<{id:string;version:number}>
@@ -447,7 +455,7 @@ export interface RuntimeView {
   groupNotices?: import('./group-governance').GroupOwnerNotice[]
   peerApprovals?: import('./group-governance').GroupPeerApproval[]
   roles?: import('./conversations').ConversationRole[]
-  protocol: 1; settings: RuntimeSettings; capabilities: { ontologyProtocol?: 1; ontologyGroups?: 1; ontologyHistory?: 1; engines?: 1; soul?: 1; groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
+  protocol: 1; settings: RuntimeSettings; capabilities: { ontologyProtocol?: 1; ontologyGroups?: 1; ontologyHistory?: 1; engines?: 1; engineProfiles?: 1; soul?: 1; groupConversations?: 1; groupRoles?: 1; collaborationApproval?: 1; activeInput: boolean; runtime: string; limitations: string[]; executionMode?: 'full-access'; directoryIsolation?: 'soft'; directoryApproval?: boolean; proactiveContact?: 1; proactiveContactHours?: 1; proactiveContactFrequency?: 1; automations?: 1; memoryManage?: 1; experienceToggle?: 1; tokenTelemetry?: 1 }
   proactive?: ContactView
   automations?: RuntimeAutomationItem[]
   cases: RuntimeCase[]; tasks: RuntimeTask[]; inputs: RuntimeTaskInput[]; artifacts: Array<Omit<RuntimeArtifact, 'path'>>

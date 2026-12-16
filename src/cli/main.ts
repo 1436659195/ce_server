@@ -520,7 +520,7 @@ async function main(): Promise<void> {
     catch (error) { await chatHub.detachBotRuntime(); await messagingBridge.close(); await digitalPeople.close(); digitalPeople = undefined; console.error('[ce:bot] 数字人接入失败，通讯继续运行：', (error as Error).message) }
   }
   const messagingLocalApi = new MessagingLocalApi(messagingHost.engine, { tokenPath: join(homedir(), '.ce', 'messaging', 'api.token') })
-  const dispatchDomainRpc = createDomainRpcRouter({ chatHub, hostMetrics })
+  const dispatchDomainRpc = createDomainRpcRouter({ chatHub, hostMetrics, claudeExecutable: claudeBin ?? undefined })
   for (const ownerId of authorized) { messagingHost.vaultApi.authorizeOwner(ownerId); messagingHost.custody.authorizeOwner(ownerId) }
   let shuttingDownRuntime = false
   let restartRequested = false
