@@ -22,7 +22,7 @@ function fixture(timing: { routerQuietMs?: number; routerMaxWaitMs?: number } | 
   const store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
   const bot: RuntimeBot = { botId: 'b', name: '小林', groupId: 'dm', ownerPhoneId: 'owner', sourceCwd: dir, directory: dir, platform: 'codex', policyRevision: 1, commandSandbox: false,
     permissions: { version: 1, directory: '.', read: 'allow', create: 'allow', edit: 'allow', delete: 'deny', execute: 'deny', commanders: 'owner', allowedPhoneIds: [] } }
-  const turns: Array<{ context: any; decide: (args: Record<string, unknown>) => Promise<any>; finish: () => void }> = []
+  const turns: Array<{ context: any; decide: (args: Record<string, unknown>) => Promise<any>; call: (tool: string, action: string, params: Record<string, unknown>) => Promise<any>; finish: () => void }> = []
   const sent: RuntimeReply[] = []
   const service = new BotRuntimeService({ store, rootDir: dir, ...(timing === 'defaults' ? {} : timing), bubbleGapMs: 100,
     getBot: () => bot, sendReply: async reply => { sent.push(reply) }, checkAccess: async () => { throw new Error('no worker') }, openTools: () => { throw new Error('no worker') },
@@ -35,7 +35,8 @@ function fixture(timing: { routerQuietMs?: number; routerMaxWaitMs?: number } | 
           const turnId = `turn-${turns.length}`
           const done = new Promise<CodexTurn>(r => { resolve = r })
           const complete = resolve!
-          turns.push({ context: JSON.parse(text), decide: args => options.onToolCall({ threadId, turnId, callId: turnId, tool: 'router_decide', arguments: routerCall({ feasibility: 'can', ...args }) }), finish: () => complete({ id: turnId, status: 'completed' }) })
+          const invoke = (tool: string, args: Record<string, unknown>) => options.onToolCall({ threadId, turnId, callId: crypto.randomUUID(), tool, arguments: args })
+          turns.push({ context: JSON.parse(text), decide: args => invoke('router_decide', routerCall({ feasibility: 'can', ...args })), call: (tool, action, params) => invoke(tool, { action, params }), finish: () => complete({ id: turnId, status: 'completed' }) })
           return { threadId, turnId, done }
         }, steer: async () => '', interrupt: async () => {}, close: async () => { resolve?.({ id: 'closed', status: 'interrupted' }) } }
     } })
@@ -45,6 +46,40 @@ function fixture(timing: { routerQuietMs?: number; routerMaxWaitMs?: number } | 
   cleanups.push(async () => { await service.close(); store.close(); rmSync(dir, { recursive: true, force: true }) })
   return { service, store, bot, turns, sent, send }
 }
+
+test('按模型原话先接一句，重复调用和重试不刷屏，后续问题仍能交付', async () => {
+  const f = fixture(), input = f.send('帮我核对一下昨天的报表')
+  await until(() => f.turns.length === 1)
+  const turn = f.turns[0], text = '我先对一下昨天那份。'
+  expect(await turn.call('messages', 'reply_now', { text })).toMatchObject({ sent: true })
+  expect(f.store.inbox(input.id)?.state).toBe('pending')
+  await turn.call('messages', 'reply_now', { text: '重复接话' })
+  expect(f.sent.map(r => r.text)).toEqual([text])
+  await expect(turn.decide({ action: 'resume', taskId: 'missing' })).rejects.toThrow()
+  await turn.decide({ action: 'reply', replies: [text, '没找到附件，能再发一下吗？'] })
+  turn.finish()
+  await until(() => f.sent.length === 2)
+  expect(f.sent.map(r => r.text)).toEqual([text, '没找到附件，能再发一下吗？'])
+  expect(f.store.inbox(input.id)?.state).toBe('routed')
+})
+
+test('主人指定回复时机后，无关话题仍能读到长期偏好', async () => {
+  const f = fixture(), quote = '以后没确认就别急着回复我', input = f.send(quote)
+  await until(() => f.turns.length === 1)
+  const turn = f.turns[0]
+  await turn.call('memory', 'memory_write', { requestId: 'timing', changes: [
+    { action: 'save', tier: 'long', kind: 'preference', core: true, topic: '回复时机', prompt: '核实后再回复', sourceInboxId: input.id, quote },
+  ] })
+  await turn.decide({ action: 'reply', replies: ['记住了。'] })
+  turn.finish()
+  f.send('帮我查文档')
+  await until(() => f.turns.length === 2)
+  expect(f.turns[1].context.memories.long).toMatchObject([{ core: true, prompt: '核实后再回复' }])
+  await f.turns[1].decide({ action: 'reply', replies: ['文档已更新。'] })
+  f.turns[1].finish()
+  await until(() => f.sent.length === 2)
+  expect(f.sent.map(r => r.text)).toEqual(['记住了。', '文档已更新。'])
+})
 
 test('短间隔两条原文同批判断，只发一次完整回答', async () => {
   const f = fixture(); const a = f.send('在吗'); await Bun.sleep(10); const b = f.send('你当前工作是什么')

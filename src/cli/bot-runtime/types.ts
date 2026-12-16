@@ -328,7 +328,7 @@ export interface RuntimeTask {
   /** 旧工单可缺省；新文件交付任务必须附成果才能完成。 */
   delivery?: 'chat' | 'files'
   /** 「继续」来的时候任务还在停止过程中：记下意图，真正停下后由宿主自动恢复。 */
-  resumeIntent?: { requestId: string; actor: string; requestedAt: number; expiresAt: number; expired?: true; inputIds?: string[] }
+  resumeIntent?: { requestId: string; actor: string; requestedAt: number; expiresAt: number; expired?: true; inputIds?: string[]; executionGuidance?: string }
   /** 实时执行进度估算 (0-100)、当前步骤说明、Token 遥测与结构化步骤时间线。 */
   pct?: number
   currentStep?: string
