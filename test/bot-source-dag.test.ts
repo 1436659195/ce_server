@@ -61,6 +61,36 @@ test('DAG memo is request-local and never hides revocation, cycles, version chan
  store.source({...store.policy('a','private')!,version:2});expect(store.canUse('b','public','g@1')).toBe(false)
  db.close()
 })
+test('one batch checks shared leaves once and still verifies every referenced version',()=>{
+ const db=new Database(':memory:')
+ const reads=new Map<string,number>()
+ const store=new ConversationStore(db,()=>false,(_,id)=>{reads.set(id,(reads.get(id)??0)+1);return true})
+ const base={botId:'b',version:1,valid:true,audiences:['owner']}
+ store.source({...base,id:'leaf',dependencies:[]})
+ for(const id of ['a','b','stale'])store.source({...base,id,dependencies:[{id:'leaf',version:id==='stale'?2:1}]})
+ const current=store.checkSources('b','owner')
+ expect(current('a',1)).toBe(true)
+ expect(current('a',2)).toBe(false)
+ expect(current('stale')).toBe(false)
+ expect(current('b')).toBe(true)
+ expect(reads.get('leaf')).toBe(1)
+ store.source({...base,id:'leaf',valid:false,dependencies:[]})
+ expect(current('a')).toBe(false)
+ db.close()
+})
+test('invalidation checks cannot authorize disclosure of a shared leaf in the same batch',()=>{
+ const db=new Database(':memory:'),store=new ConversationStore(db,()=>false)
+ const base={botId:'b',version:1,valid:true,audiences:['g@1'],dependencies:[]}
+ store.source({...base,id:'private',audiences:['owner']})
+ const refs=[{id:'private',version:1}]
+ store.source({...base,id:'verified',invalidationRefs:refs})
+ store.source({...base,id:'restricted',dependencies:refs})
+ const current=store.checkSources('b','g@1')
+ expect(current('verified')).toBe(true)
+ expect(current('restricted')).toBe(false)
+ expect(current('private')).toBe(false)
+ db.close()
+})
 test('depth boundary remains fail-closed even when a shorter shared path was memoized',()=>{
  const db=new Database(':memory:'),store=new ConversationStore(db,()=>false)
  for(let i=0;i<=65;i++)store.source({id:String(i),botId:'b',version:1,valid:true,audiences:['owner'],dependencies:i?[{id:String(i-1),version:1}]:[]})

@@ -48,7 +48,7 @@ function fixture(decisions: Array<Record<string, unknown>>, optionsOrDelay: Fixt
   options.seed?.(store, bot)
   const sent: string[] = []; const actions: string[] = []; const steers: string[] = []; const workerPayloads: string[] = []; const workerThreads: Array<{ method: string; instructions: string; tools?: Array<{ name: string }> }> = []
   let workerOptions: RuntimeClientOptions | undefined; let workerDone: ((v: CodexTurn) => void) | undefined; let started = 0; let calls = 0
-  let workerClients = 0; let workerCloses = 0
+  let workerClients = 0; let workerCloses = 0; let currentThread = ''
   const service = new BotRuntimeService({ routerQuietMs: 0, store, rootDir: dir, getBot: () => bot, sendReply: async reply => { sent.push(reply.text) },
     ...(options.directoryApproval ? {
       resolveDirectory: (path: string) => { if (!path.startsWith(dir + '/')) throw new Error('目录超出设备范围'); return path },
@@ -75,9 +75,9 @@ function fixture(decisions: Array<Record<string, unknown>>, optionsOrDelay: Fixt
       if (role === 'worker') workerOptions = opts
       const workerNumber = role === 'worker' ? ++workerClients : 0
       let clientDone: ((v: CodexTurn) => void) | undefined
-      const threadId = `thread-${role}`
+      let threadId = `thread-${role}-${workerNumber}`
       return {
-        initialize: async () => {}, startThread: async threadOptions => { if (role === 'worker') { workerThreads.push({ method: 'start', ...threadOptions }); if (options.startFailure) throw new Error(options.startFailure) } return threadId }, resumeThread: async (_id, threadOptions) => { if (role === 'worker') { workerThreads.push({ method: 'resume', ...threadOptions }); if (options.resumeFailure) throw new Error(options.resumeFailure) } return threadId },
+        initialize: async () => {}, startThread: async threadOptions => { if (role === 'worker') { workerThreads.push({ method: 'start', ...threadOptions }); if (options.startFailure) throw new Error(options.startFailure) } return threadId }, resumeThread: async (_id, threadOptions) => { if (role === 'worker') { threadId = _id; workerThreads.push({ method: 'resume', ...threadOptions }); if (options.resumeFailure) throw new Error(options.resumeFailure) } return threadId },
         startTurn: async (_threadId, text) => {
           if (role === 'router') {
             const context = JSON.parse(text)
@@ -90,7 +90,7 @@ function fixture(decisions: Array<Record<string, unknown>>, optionsOrDelay: Fixt
             })
             return { threadId, turnId: 'turn-router', done }
           }
-          started++
+          currentThread = _threadId; started++
           workerPayloads.push(text)
           if (options.finishBeforeTurnReturn) {
             const task = JSON.parse(text).task
@@ -117,10 +117,146 @@ function fixture(decisions: Array<Record<string, unknown>>, optionsOrDelay: Fixt
     store.close(); rmSync(dir, { recursive: true, force: true })
   })
   const send = (seq: number, text: string, senderId = 'owner') => service.receive(bot.botId, { groupId: 'dm', seq, text, senderId, memberId: 'member-owner', createdAt: Date.now() })
-  const workerCall = (tool: string, args: Record<string, unknown> = {}) => workerOptions!.onToolCall({ threadId: 'thread-worker', turnId: 'turn-worker', callId: `worker-${++calls}`, tool, arguments: args } satisfies CodexToolCall)
-  return { store, service, bot, dir, send, sent, steers, actions, workerPayloads, workerThreads, workerCall, get workerOptions() { return workerOptions }, started: () => started, workerCloses: () => workerCloses, complete: () => workerDone?.({ id: 'turn-worker', status: 'completed' }) }
+  const workerCall = (tool: string, args: Record<string, unknown> = {}) => workerOptions!.onToolCall({ threadId: currentThread, turnId: 'turn-worker', callId: `worker-${++calls}`, tool, arguments: args } satisfies CodexToolCall)
+  return { store, service, bot, dir, send, sent, steers, actions, workerPayloads, workerThreads, workerCall, get workerOptions() { return workerOptions }, started: () => started, workerCloses: () => workerCloses, complete: (usage?: CodexTurn['usage']) => workerDone?.({ id: 'turn-worker', status: 'completed', usage }) }
 }
 const start = { action: 'start', delivery: 'chat', replyText: '我先看现有材料。', newCase: { title: '论文 A', object: '论文 A', goal: '解读' }, goal: '写报告', acceptance: ['交付报告'], allowedOps: ['read', 'create', 'edit', 'delete'], exclusions: [] }
+
+async function finishSession(f: ReturnType<typeof fixture>, usage?: CodexTurn['usage']) {
+  const task = f.store.tasks().at(-1)!
+  await f.workerCall('work_finish', { noLessonReason: '按原要求验证，未产生新经验', revision: task.revision, text: '旧结果仅用于测试', artifactIds: [], checks: ['已核验工作内容'] })
+  f.complete(usage)
+  await waitFor(() => f.store.lastThread(task.id)?.state === 'exited')
+  return task
+}
+
+test('跨工单优先选择原模型，独立分支按配置分开，引用原工作时回到正确的 Session', async () => {
+  const decisions: Record<string, unknown>[] = [{ ...start, workerProfileId: 'deep' }]
+  const f = fixture(decisions, { seed(store, bot) {
+    store.saveSettings({ ...store.settings(bot.botId), workerProfiles: [
+      { id:'quick', engine:'claude', effort:'low', model:'sonnet', description:'日常任务', primary:true },
+      { id:'deep', engine:'codex', effort:'high', model:'astra', description:'研究任务', primary:false },
+    ] })
+  } })
+  f.send(1, '研究后端实现'); await waitFor(() => f.started() === 1)
+  const a = await finishSession(f)
+  const next = { ...start, newCase: undefined, caseId:a.caseId, workerProfileId:'quick' }
+  decisions.push(next)
+  f.send(2, '详细解释你看到的逻辑'); await waitFor(() => f.started() === 2)
+  expect(f.workerOptions).toMatchObject({ platform:'codex', model:'astra', effort:'high' })
+  const b = await finishSession(f)
+  decisions.push({ ...next, freshSession:true })
+  f.send(3, '独立做前端'); await waitFor(() => f.started() === 3)
+  expect(f.workerOptions?.platform).toBe('claude')
+  await finishSession(f)
+  decisions.push({ ...next, resumeSessionFrom:a.id })
+  f.send(4, '后端继续'); await waitFor(() => f.started() === 4)
+  expect(f.store.tasks().at(-1)?.resumeSessionFrom).toBe(b.id)
+  expect(f.store.runs().map(r => r.threadId)).toEqual(['thread-worker-1','thread-worker-1','thread-worker-3','thread-worker-1'])
+})
+
+test('容量交接等待旧 Worker 退出，原工单在新会话接手，后续追问使用新会话', async () => {
+  const decisions: Record<string, unknown>[] = [start]
+  const close = gate(), f = fixture(decisions, { firstWorkerCloseGate:close })
+  f.send(1, '按计划写报告'); await waitFor(() => f.started() === 1)
+  f.workerOptions!.onContext!(70100, 100000)
+  f.workerOptions!.onContext!(86000, 100000)
+  expect(f.steers).toHaveLength(2)
+  f.workerOptions!.onContext!(95000, 100000)
+  f.workerOptions!.onContext!(96000, 100000)
+  expect(f.steers).toHaveLength(3)
+  expect(f.steers[2]).toContain('停止开新操作')
+  await f.workerCall('work_report',{summary:'第 1 章已写完，接着校对'})
+  await waitFor(() => f.workerCloses() === 1)
+  expect(f.started()).toBe(1)
+  close.release()
+  await waitFor(() => f.started() === 2)
+  expect(f.store.tasks()).toHaveLength(1)
+  expect(JSON.parse(f.workerPayloads[1]).handoff).toMatchObject({ reason:'capacity', progress:'第 1 章已写完，接着校对' })
+  const a = await finishSession(f)
+  decisions.push({ ...start, newCase:undefined, caseId:a.caseId })
+  f.send(2, '把第 1 章发给我'); await waitFor(() => f.started() === 3)
+  expect(f.store.runs().map(r => r.threadId)).toEqual(['thread-worker-1','thread-worker-2','thread-worker-2'])
+})
+
+test('原会话来源失效后不向新工作提供旧线程', async () => {
+  const decisions: Record<string, unknown>[] = [start]
+  const f = fixture(decisions)
+  f.send(1, '读一份文档'); await waitFor(() => f.started() === 1)
+  const task = await finishSession(f)
+  const sessions = (action = 'list', id?: string) => f.service.workSessions(f.bot.botId, 'owner', action, id)
+  expect(sessions('resume', sessions().items[0].id).choice?.taskId).toBe(task.id)
+  const policy = f.store.conversations.policy(f.bot.botId, task.originInputId)!
+  f.store.conversations.source({ ...policy, valid:false })
+  expect(sessions().choice).toBeUndefined()
+  decisions.push({ ...start, newCase:undefined, caseId:task.caseId })
+  f.send(2, '补充核对'); await waitFor(() => f.started() === 2)
+  expect(f.workerThreads[1].method).toBe('start')
+  expect(JSON.parse(f.workerPayloads[1]).handoff).toBeUndefined()
+})
+
+test('按主题查询工作会话，同一线程只返回最近工单，归档后不参与续接', async () => {
+  const decisions: Record<string, unknown>[] = [start]
+  let rows: any[] = []
+  const f = fixture(decisions, { routerReads: async call => {
+    rows = await call('work', { action: 'session_search', params: { query: '写报告' } }) as any[]
+  } })
+  f.send(1, '写报告'); await waitFor(() => f.started() === 1)
+  const a = await finishSession(f)
+  const next = { ...start, newCase: undefined, caseId: a.caseId }
+  decisions.push(next, next, next)
+  f.send(2, '核对报告'); await waitFor(() => f.started() === 2)
+  expect(rows).toMatchObject([{ taskId: a.id }])
+  const b = await finishSession(f)
+  f.send(3, '更新报告'); await waitFor(() => f.started() === 3)
+  expect(rows).toMatchObject([{ taskId: b.id }])
+  await finishSession(f)
+  const session = f.service.workSessions(f.bot.botId, 'owner').items[0]
+  f.service.workSessions(f.bot.botId, 'owner', 'archive', session.id)
+  f.send(4, '重新写报告'); await waitFor(() => f.started() === 4)
+  expect(rows).toEqual([])
+  expect(f.workerThreads[3].method).toBe('start')
+})
+
+test('相同错误两轮纠正才干净交接，过滤旧结论，保留核实事实', async () => {
+  const decisions: Record<string, unknown>[] = [start]
+  const f = fixture(decisions)
+  f.send(1, '检查报告'); await waitFor(() => f.started() === 1)
+  const a = await finishSession(f)
+  const next = { ...start, newCase:undefined, caseId:a.caseId }
+  decisions.push({ ...next, sessionReview:{ taskId:a.id, feedback:'correction', quote:'你看错文件了' } })
+  f.send(2, '你看错文件了'); await waitFor(() => f.started() === 2)
+  const b = await finishSession(f)
+  decisions.push({ ...next, sessionReview:{ taskId:b.id, feedback:'repeated', quote:'又看错文件了', verified:'文件是 A.md', next:'核对文件名' } })
+  f.send(3, '又看错文件了'); await waitFor(() => f.started() === 3)
+  expect(f.workerThreads.map(t => t.method)).toEqual(['start','resume','start'])
+  expect(f.workerPayloads[2]).not.toContain('旧结果仅用于测试')
+  expect(JSON.parse(f.workerPayloads[2]).handoff).toMatchObject({ reason:'quality', verified:'文件是 A.md', next:'核对文件名', corrections:['又看错文件了'] })
+})
+
+test('估算不能单独触发交接，手机可归档、恢复及指定下一次交接', async () => {
+  const decisions: Record<string, unknown>[] = [start]
+  const f = fixture(decisions)
+  f.send(1,'整理资料'); await waitFor(() => f.started() === 1)
+  const a = await finishSession(f,{inputTokens:185000,outputTokens:890,totalTokens:185890})
+  const list = (action='list',id?:string) => f.service.workSessions(f.bot.botId,'owner',action,id)
+  expect(() => f.service.workSessions(f.bot.botId,'other')).toThrow()
+  const first = list().items[0]
+  expect(first.context?.estimated).toBe(true)
+  expect(list('archive',first.id).items[0].archived).toBe(true)
+  expect(() => list('resume',first.id)).toThrow()
+  expect(list('restore',first.id).items[0].archived).toBe(false)
+  decisions.push({ ...start, newCase:undefined, caseId:a.caseId })
+  f.send(2,'继续核对'); await waitFor(() => f.started() === 2)
+  const b = await finishSession(f)
+  expect(list().items).toHaveLength(1)
+  expect(list('restart',first.id).choice).toEqual({taskId:b.id,mode:'restart'})
+  decisions.push({ ...start, newCase:undefined, caseId:a.caseId })
+  f.send(3,'再检查一次'); await waitFor(() => f.started() === 3)
+  expect(list().choice).toBeUndefined()
+  expect(JSON.parse(f.workerPayloads[2]).handoff.reason).toBe('restart')
+  expect(list().items.find(s=>s.id===first.id)?.transferred).toBe(true)
+})
 
 test('CLI 升级后原 Session 恢复失败，保留卷宗且不自动新开重跑', async () => {
   const decisions:Array<Record<string,unknown>>=[start]
@@ -130,7 +266,6 @@ test('CLI 升级后原 Session 恢复失败，保留卷宗且不自动新开重�
   await f.workerCall('work_finish',{noLessonReason:'本次仅按既有步骤核对材料，没有新增可复用方法。',revision:first.revision,text:'材料已整理',artifactIds:[],checks:['核对']})
   f.complete();await waitFor(()=>f.workerCloses()===1)
   const originalThread=f.store.runs(f.bot.botId).find(r=>r.taskId===first.id)?.threadId
-  // 会话属于工单:续接另一个工单的会话必须显式点名,不再靠"同卷宗"隐式继承。
   decisions.push({...start,newCase:undefined,caseId:first.caseId,relation:'revision',resumeSessionFrom:first.id})
   await waitFor(()=>f.store.runs(f.bot.botId).every(r=>r.state==='exited'))
   // 续接要求目标会话已经空出来:等宿主真正释放,而不是只等 run 标记 exited(释放发生在其后)。
@@ -194,12 +329,11 @@ for (const fullAccess of [false, true]) test(`工具参数升级后在原卷宗�
 
     decisions.push({ ...start, newCase: undefined, caseId: first.caseId, relation: 'revision' })
     f.send(3, '继续核对结论'); await waitFor(() => f.started() === 3)
-    // 会话属于工单:后续工单各自新开,不再因为"契约没变"就去续上一个工单的会话。
-    expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start', 'start'])
+    expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start', 'resume'])
   } finally { finish.inputSchema = currentSchema }
 })
 
-test('同一卷宗的后续工单新开会话，仍带入卷宗上下文', async () => {
+test('同一卷宗的后续工单自动续接，仍带入卷宗上下文', async () => {
   const decisions: Array<Record<string, unknown>> = [start]
   const f = fixture(decisions)
   f.send(1, '整理材料'); await waitFor(() => f.started() === 1)
@@ -208,7 +342,7 @@ test('同一卷宗的后续工单新开会话，仍带入卷宗上下文', async
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   decisions.push({ ...start, newCase: undefined, caseId: first.caseId, relation: 'revision' })
   f.send(2, '继续核对'); await waitFor(() => f.started() === 2)
-  expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start'])
+  expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'resume'])
   expect(f.store.cases(f.bot.botId)).toHaveLength(1)
   expect(JSON.parse(f.workerPayloads[1]).caseContext.previousTasks[0].id).toBe(first.id)
 })
@@ -538,9 +672,10 @@ test('项目总结→设计对比→修改另存：一个卷宗，读写工单�
   expect(readFileSync(join(f.dir, 'design-latest.md'), 'utf8')).toBe('已修订的新设计')
   expect(f.store.cases(f.bot.botId)).toHaveLength(1)
   expect(f.store.tasks(f.bot.botId).map(t => t.caseId)).toEqual([first.caseId, first.caseId, first.caseId])
-  expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start', 'start'])
-  expect(third.sessionOrigin).toBe('new')
-  expect(third.sessionReason).toContain('首次创建执行会话')
+  expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'resume', 'resume'])
+  expect(third.sessionOrigin).toBe('inherited')
+  expect(third.resumeSessionFrom).toBe(second.id)
+  expect(third.sessionReason).toContain('续接同一工作')
   expect(f.store.case(first.caseId)).toMatchObject({ title: '项目文档梳理与设计修订', aliases: ['项目文档总结'] })
   const payload = JSON.parse(f.workerPayloads[2])
   expect(payload.caseContext.goal).toContain('核对设计差异')
@@ -566,7 +701,7 @@ test('配置变化只换 Session，同卷宗旧成果仍可读取且不能读取
   const next = f.store.tasks(f.bot.botId)[1]
   expect(next.caseId).toBe(first.caseId)
   expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start'])
-  expect(next.sessionReason).toContain('首次创建执行会话')
+  expect(next.sessionReason).toContain('执行配置已变化')
   expect(JSON.parse(f.workerPayloads[1]).availableAttachments).toContainEqual(expect.objectContaining({ id: artifact.id, kind: 'artifact' }))
   expect(await f.workerCall('work_read_attachment', { attachmentId: artifact.id })).toMatchObject({ text: '前序交付的重要事实' })
   await expect(f.workerCall('work_read_attachment', { attachmentId: 'foreign-result' })).rejects.toThrow(/卷宗/)
@@ -594,7 +729,7 @@ test('全权限工单持久化软隔离约束，在原目录启动，追加和�
   f.complete(); await waitFor(() => f.workerCloses() === 1)
   decisions.push({ ...start, newCase: undefined, caseId: task.caseId })
   f.send(3, '继续补充说明'); await waitFor(() => f.started() === 2)
-  expect(f.workerThreads[1].method).toBe('start')
+  expect(f.workerThreads[1].method).toBe('resume')
   expect(f.workerThreads[1].instructions).toContain('Never modify any file outside the working directory')
 })
 

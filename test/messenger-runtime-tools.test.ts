@@ -29,7 +29,8 @@ test('Router discovers nine messaging tools and completes navigation, read, ack,
  let f!:Awaited<ReturnType<typeof fixture>>
  f=await fixture(async tool=>{if(['msg_read','msg_search'].includes(tool)){f.store.conversations.source({id:'source',botId:'bot',version:1,valid:true,audiences:['owner'],dependencies:[]});return{items:[{id:'source',messageRef:'evt_source',roomId:'dm',text:'history'}],coverageToken:'coverage',messageRefs:['evt_source']}}return tool==='msg_ack'?{acked:true,messageRefs:['evt_source']}:tool==='msg_revoke'?{revoked:true,messageRef:'evt_sent'}:{items:[],cursor:'cursor'}})
  try{
-  expect(f.specs.get('router')!.map(spec=>spec.name)).toEqual(expect.arrayContaining(names))
+  expect(f.specs.get('router')!.map(spec=>spec.name)).toContain('messages')
+  expect(await f.call('messages',{})).toEqual(expect.arrayContaining(names.map(action=>expect.objectContaining({action}))))
   for(const tool of ['msg_inbox','msg_rooms','msg_members','msg_read','msg_search','msg_watch'])await f.call(tool,{})
   expect(await f.call('msg_ack',{coverageToken:'coverage',messageRefs:['evt_source']})).toMatchObject({acked:true})
   await f.call('msg_revoke',{messageRef:'evt_sent',opKey:'withdraw'})

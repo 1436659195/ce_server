@@ -53,8 +53,8 @@ function fixture(options: { closeFailure?: boolean; closeFailureBeforeDone?: boo
     },
   })
   const deliveries: Array<{ taskId: string; text: string }> = []; const payloads = new Map<string, any>()
-  const enqueueFor = (selected: RuntimeBot, caseId?: string) => { const i = store.receive({ botId: selected.botId, groupId: selected.groupId, seq: ++seq, senderId: 'owner', memberId: 'owner-member', text: 'work', createdAt: Date.now() }); return store.acceptWork({ inputId: i.id, ...(caseId ? { caseId } : { newCase: { title: `case-${seq}`, object: 'test', goal: 'test' } }), goal: 'test', replies: [], acceptance: ['verify'], mandate: { mode: 'execute', ownerPhoneId: 'owner', directory: selected.directory, policyRevision: 1, allowedOps: ['read','edit','execute'], exclusions: [], executionMode: 'full-access' } }) }
-  const enqueue = (caseId?: string) => enqueueFor(bot,caseId)
+  const enqueueFor = (selected: RuntimeBot, caseId?: string, resumeSessionFrom?: string) => { const i = store.receive({ botId: selected.botId, groupId: selected.groupId, seq: ++seq, senderId: 'owner', memberId: 'owner-member', text: 'work', createdAt: Date.now() }); return store.acceptWork({ inputId: i.id, resumeSessionFrom, ...(caseId ? { caseId } : { newCase: { title: `case-${seq}`, object: 'test', goal: 'test' } }), goal: 'test', replies: [], acceptance: ['verify'], mandate: { mode: 'execute', ownerPhoneId: 'owner', directory: selected.directory, policyRevision: 1, allowedOps: ['read','edit','execute'], exclusions: [], executionMode: 'full-access' } }) }
+  const enqueue = (caseId?: string, from?: string) => enqueueFor(bot,caseId,from)
   const addBot = (id: string, child = false) => { const directory=child?join(dir,id):dir;mkdirSync(directory,{recursive:true});const other={...bot,botId:id,groupId:`g-${id}`,directory,sourceCwd:directory};bots.set(id,other);store.saveSettings({botId:id,mode:'router-worker',revision:1,profile:'',model:''});return ()=>enqueueFor(other) }
   const pump = () => (service as any).pump('b') as Promise<void>
   const finish = async (task: RuntimeTask) => { const w = workers.get(task.id)!; await w.call({ threadId: w.thread, turnId: '', callId: 'finish', tool: 'work_finish', arguments: { noLessonReason: '本次仅验证任务结果，没有新增可复用方法。', revision: task.revision, text: 'done', artifactIds: [], checks: ['verified'] } }); w.done({ id: '', status: 'completed' }) }
@@ -78,11 +78,23 @@ test('a follow-up task queues when all three slots are occupied and starts after
   const busy = Array.from({ length: 3 }, () => f.enqueue()); const continuation = f.enqueue(first.caseId)
   await f.pump(); await until(() => busy.every(t => f.workers.has(t.id))); expect(f.workers.has(continuation.id)).toBe(false)
   await f.finish(busy[0]); await until(() => f.workers.has(continuation.id))
-  // 会话属于工单:后续工单即使沿用同一卷宗,也是自己的新会话,不继承上一个。
   expect(f.workers.get(continuation.id)!.method).toBe('new')
 })
 
-test('same Case runs concurrently because each task owns its session', async () => {
+test('同会话串行交接，独立任务不受阻', async () => {
+  const f = fixture(), first = f.enqueue()
+  await f.pump(); await until(() => f.workers.has(first.id))
+  await f.finish(first); await until(() => f.store.lastThread(first.id)?.state === 'exited')
+  const a = f.enqueue(first.caseId, first.id), b = f.enqueue(first.caseId, first.id), other = f.enqueue(first.caseId)
+  await f.pump(); await until(() => f.workers.has(a.id) && f.workers.has(other.id))
+  expect(f.store.task(b.id)?.state).toBe('queued')
+  expect(f.workers.get(other.id)?.thread).not.toBe(f.workers.get(first.id)?.thread)
+  await f.finish(a); await until(() => f.workers.has(b.id))
+  expect(f.workers.get(b.id)?.thread).toBe(f.workers.get(first.id)?.thread)
+  expect(f.store.lastThread(a.id)?.state).toBe('exited')
+})
+
+test('independent work in the same case can run concurrently', async () => {
   const f = fixture({  }); const a = f.enqueue(), b = f.enqueue(a.caseId), c = f.enqueue(); await f.pump()
   await until(() => f.workers.has(a.id) && f.workers.has(b.id) && f.workers.has(c.id))
   expect(f.workers.get(b.id)!.method).toBe('new')

@@ -110,7 +110,6 @@ export function truncateText(plain: string, maxCols: number): string {
   return out + '…'
 }
 
-/** 路径过长时保留尾部目录(如 …/personal_xm/ce-server-repo),比截尾巴更有辨识度。 */
 export function truncatePath(pathStr: string, maxCols: number): string {
   if (displayWidth(pathStr) <= maxCols) return pathStr
   if (maxCols <= 2) return '…'

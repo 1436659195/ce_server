@@ -153,14 +153,14 @@ test('mixed human and Bot history retains actual authors and group members in Ro
 })
 
 test('routerTools and routerInstructions prune legacy chat, group-only, and disabled proactive surfaces cleanly', () => {
-  const soloTools = router.routerTools({ hasMessaging: true, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false }).map(t => t.name)
+  const soloTools = router.routerTools({ hasMessaging: true, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false }).flatMap(t => (t.inputSchema.properties as any)?.action?.enum ?? [t.name])
   expect(soloTools).toContain('msg_read')
   expect(soloTools).not.toContain('chat_read')
   expect(soloTools).not.toContain('conversation_list')
   expect(soloTools).not.toContain('work_group_board')
   expect(soloTools).not.toContain('history_share_propose')
 
-  const groupTools = router.routerTools({ hasMessaging: true, hasGroups: true, proactiveEnabled: false, isProactiveTurn: false }).map(t => t.name)
+  const groupTools = router.routerTools({ hasMessaging: true, hasGroups: true, proactiveEnabled: false, isProactiveTurn: false }).flatMap(t => (t.inputSchema.properties as any)?.action?.enum ?? [t.name])
   expect(groupTools).toContain('work_group_board')
   expect(groupTools).toContain('history_share_propose')
   expect(groupTools).not.toContain('chat_read')

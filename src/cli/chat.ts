@@ -554,6 +554,13 @@ export class ChatHub {
     } catch (error) { return { ok: false, error: (error as Error).message } }
   }
 
+  botSessions(nameOrId: string, actor: string, action?: string, id?: string) {
+    try {
+      if (!this.runtime) throw Error('请更新 CE 后查看工作会话')
+      return { ok: true, data: this.runtime.workSessions(this.runtimeBot(nameOrId).botId, actor, action, id) }
+    } catch (error) { return { ok: false, error: (error as Error).message } }
+  }
+
   botOntology(nameOrId: string, actor: string, action: string, args: unknown) {
     try {
       if (!this.runtime) throw Error('请更新 CE 后查看本体')

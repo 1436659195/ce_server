@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,25 @@ from types import SimpleNamespace
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/install-ce-supervision.py'
+
+
+@unittest.skipUnless(sys.platform == 'linux' and shutil.which('bun'), 'Linux Bun only')
+class WatchdogTest(unittest.TestCase):
+    def test_notify(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            path = str(Path(tmp) / 'notify')
+            sock.bind(path)
+            sock.setblocking(False)
+            code = """import {startWatchdog} from './src/shared/watchdog'
+              startWatchdog(() => process.env.READY === '1')"""
+            for ready, pid, expected in [('0', '', False), ('1', '1', False), ('1', '', True)]:
+                env = dict(os.environ, READY=ready, WATCHDOG_USEC='90000000', WATCHDOG_PID=pid, NOTIFY_SOCKET=path)
+                subprocess.run(['bun', '-e', code], cwd=SCRIPT.parents[1], env=env, check=True, timeout=5)
+                if expected:
+                    self.assertEqual(sock.recv(64), b'WATCHDOG=1')
+                else:
+                    with self.assertRaises(BlockingIOError):
+                        sock.recv(64)
 
 
 class SupervisionTest(unittest.TestCase):
@@ -63,7 +83,7 @@ class SupervisionTest(unittest.TestCase):
         self.assertEqual(observed['argv'], ['--daemon', '--jupyter=http://example.invalid',
                                             '--jupyter-token=synthetic-token'])
         unit = (self.state / 'ce-daemon.service').read_text()
-        for setting in ['Restart=on-failure', 'KillSignal=SIGINT', 'KillMode=mixed', 'TimeoutStopSec=45']:
+        for setting in ['Restart=on-failure', 'KillSignal=SIGINT', 'KillMode=mixed', 'TimeoutStopSec=45', 'WatchdogSec=90s', 'WatchdogSignal=SIGKILL']:
             self.assertIn(setting, unit)
         self.assertIn('%%', unit)
 

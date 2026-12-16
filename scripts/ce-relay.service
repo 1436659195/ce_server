@@ -13,6 +13,8 @@ WorkingDirectory=/data/AI-project/personal_xm/coding_everywhere_v2/ce-server-rep
 EnvironmentFile=/data/AI-project/personal_xm/coding_everywhere_v2/ce-server-repo/.env
 ExecStart=/root/.bun/bin/bun run src/relay/main.ts
 Restart=always
+WatchdogSec=90s
+WatchdogSignal=SIGKILL
 RestartSec=2
 TimeoutStopSec=10
 # 与 start.sh 时代保持同一个日志文件,排查习惯不变

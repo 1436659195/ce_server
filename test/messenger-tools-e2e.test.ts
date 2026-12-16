@@ -16,8 +16,11 @@ test('a new digital person discovers and calls all nine IM tools over real WebSo
     const target=await f.humanSend(f.groupRoomId,'项目资料：工具链验收标记 PROJECT-731',{actor:'colleague'})
     const observedButUnread=await f.humanSend(f.groupRoomId,'这条也可查看，但不要确认已读 SPARSE-733',{actor:'colleague'})
     await f.humanSend(f.dmRoomId,'请查项目讨论里的未读并只在私聊回复。私密口令 PRIVATE-OWNER-SECRET。')
-    const turn=await activeTurn(f,f.dmRoomId)
-    for(const name of imTools)expect(turn.toolNames).toContain(name)
+    const router=await activeTurn(f,f.dmRoomId)
+    expect(router.toolNames).toContain('messages')
+    const actions=await router.call('messages')
+    for(const name of imTools)expect(actions).toContainEqual(expect.objectContaining({action:name}))
+    const turn={call:(action:string,params={})=>router.call('messages',{action,params})}
     const rooms=await turn.call('msg_rooms'),project=rooms.items.find((item:any)=>item.name==='项目讨论')
     expect(roomId(project)).toBe(f.groupRoomId)
     const members=await turn.call('msg_members',{conversationId:roomId(project)})

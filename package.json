@@ -1,6 +1,6 @@
 {
   "name": "ce-server",
-  "version": "0.1.0-mori-engines.20261216.1",
+  "version": "0.1.0-mori-sessions.20261216.2",
   "private": true,
   "type": "module",
   "description": "Coding Everywhere 中继 + ce CLI(TS,Bun 构建)",
