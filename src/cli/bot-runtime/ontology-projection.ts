@@ -4,7 +4,7 @@ import type { BotRuntimeStore } from './store'
 import type { RuntimeBot, RuntimeInbox } from './types'
 import type { RuntimeConversation } from './conversations'
 import type { AnchorArgs } from './ontology'
-import { conversationAudience } from './conversations'
+import { conversationAudience, seqInConversationWindows } from './conversations'
 
 type Term = { id:string; label:string }
 export interface OntologyContext {
@@ -140,13 +140,21 @@ export function projectOntology(store:BotRuntimeStore, ctx:OntologyContext, anch
     return !policy || store.conversations.canUse(botId,id,audience)
   }
   const inputRefs=new Map<string,string>()
-  const addInput=(input:RuntimeInbox) => {
+  const addInput=(input:RuntimeInbox,ownerQuote?:string) => {
     const room=rooms.get(input.groupId), c=conversations.get(input.groupId)
-    if(!room || input.botId!==botId || input.revokedAt || !usable(input.id,input.groupId)) return
+    if(!room || input.botId!==botId || input.revokedAt) return
+    if(ownerQuote!==undefined) {
+      if(!ownerQuote || input.author==='bot' || input.senderId!==ownerPhoneId || !input.text.includes(ownerQuote))return
+      const policy=store.conversations.policy(botId,input.id,'owner')
+      if(policy && (!policy.valid || !policy.audiences.includes('owner')))return
+      if(c && (c.kind==='group' || input.seq>=0) && !seqInConversationWindows(c,input.conversationEpoch,input.sourceSeq??input.seq))return
+      if(store.conversations.messageRecord(botId,input.id)?.revoked)return
+    } else if(!usable(input.id,input.groupId))return
     if(c && input.conversationEpoch!==undefined && input.conversationEpoch!==c.epoch && !c.windows?.some(w=>w.epoch===input.conversationEpoch && (input.sourceSeq??input.seq)>=w.fromSeq && (w.toSeq===undefined || (input.sourceSeq??input.seq)<=w.toSeq))) return
     const messageRef=input.sourceMessageRef ?? store.messagingSourceRef(botId,input.id)
     const message=messageRef && imAccount ? im!.store.visibleMessage(botId,messageRef):undefined
     if(messageRef && imAccount && (!message || message.revokedAt || message.roomId!==input.groupId)) return
+    if(message && ownerQuote && !message.text?.includes(ownerQuote))return
     const author=participant(input.groupId,input.memberId) ?? (broad && input.senderId===ownerPhoneId && input.author!=='bot' ? me():undefined)
     const ref=node('Message',[input.groupId,messageRef || input.id],input.text || '附件消息',digest([input.text,input.createdAt]).slice(0,18),room)
     inputRefs.set(input.id,ref)
@@ -181,7 +189,7 @@ export function projectOntology(store:BotRuntimeStore, ctx:OntologyContext, anch
   const caseRows=review?selected(taskRows.map(t=>t.caseId),id=>store.case(id)):store.cases(botId)
   const cases=new Map(caseRows.map(c=>[c.id,c]))
   const tasks=new Map<string,string>()
-  const links=new Map<string,string>()
+  const links=new Map<string,Set<string>>()
   for(const t of taskRows) {
     const room=rooms.get(t.groupId)
     if(!room || !usable(t.id,t.groupId)) continue
@@ -199,7 +207,11 @@ export function projectOntology(store:BotRuntimeStore, ctx:OntologyContext, anch
       proof(caseRef,[rootRef])
     }
     if(t.state==='completed') proof(ref,[rootRef])
-    for(const e of t.experienceRefs ?? []) links.set(e.experienceId,ref)
+    for(const e of t.experienceRefs ?? []) {
+      const used=links.get(e.experienceId) ?? new Set<string>()
+      used.add(ref)
+      links.set(e.experienceId,used)
+    }
   }
   if(!review)for(const a of store.artifacts(botId)) {
     const task=tasks.get(a.taskId)
@@ -228,10 +240,13 @@ export function projectOntology(store:BotRuntimeStore, ctx:OntologyContext, anch
   }
   for(const m of review?selected(review.memoryIds,id=>store.memory(id)):store.memories(botId)) {
     const room=rooms.get(m.channel)
-    if(!room || m.status!=='active' || m.expiresAt && m.expiresAt<=now || m.startsAt && m.startsAt>now || !usable(m.id,m.channel)) continue
+    if(!room || !store.memoryLibrary.alive(m,now))continue
     const input=store.inbox(m.source.inboxId)
-    if(input && (input.botId!==botId || input.groupId!==m.channel || !inputRefs.has(input.id)&&!addInput(input))) continue
-    if(!broad && (!input || !store.conversations.policy(botId,m.id))) continue
+    if(broad) {
+      if(m.senderId!==ownerPhoneId || input && !addInput(input,m.source.quote))continue
+      if(!input && !m.source.inboxId.startsWith('owner_manual:') && (m.format===2 || !usable(m.id,m.channel)))continue
+    } else if(!input || input.groupId!==m.channel || !store.conversations.policy(botId,m.id) ||
+        !usable(m.id,m.channel) || !inputRefs.has(input.id)&&!addInput(input))continue
     const ref=node('Memory',m.id,m.topic || m.prompt,m.version ?? m.updatedAt,room)
     edge(rootRef,'remembers',ref,'有效记忆',room,m.updatedAt)
     edge(ref,'in_conversation',room,'记忆所属会话',room,m.updatedAt)
@@ -247,8 +262,7 @@ export function projectOntology(store:BotRuntimeStore, ctx:OntologyContext, anch
     const ref=node('Experience',e.id,e.title || e.object || e.goal,e.version ?? e.updatedAt,room)
     edge(rootRef,'learned',ref,'有效经验',room,e.updatedAt)
     if(source) edge(ref,'learned_from',source,'经验来源任务',room,e.createdAt)
-    const used=links.get(e.id)
-    if(used) edge(used,'used_experience',ref,'使用经验',nodes.get(used)?.scopeRef)
+    for(const used of links.get(e.id) ?? [])edge(used,'used_experience',ref,'使用经验',nodes.get(used)?.scopeRef)
     if(e.scope?.project) edge(ref,'about',project(e.scope.project,e.scope.project),'项目经验',room,e.updatedAt)
     proof(ref,[rootRef],source ?? ref)
   }
