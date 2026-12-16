@@ -34,6 +34,9 @@ test('rotateTokens: token 全换,旧 token 失效', () => {
   hub.rotateTokens()
   const after = hub.register('c1', fakeWs().ws).token // 同 cid 复用 → 拿到新 token
   expect(after).not.toBe(before)
+  const { sid } = hub.register('c1', fakeWs().ws)
+  expect(hub.joinPhone(sid, before, fakeWs().ws, 'phone')).toBe(false)
+  expect(hub.joinPhone(sid, after, fakeWs().ws, 'phone')).toBe(true)
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -106,6 +109,29 @@ test('cid 复用:同 cid 多次 register → 同 sid/token(ce 重连后配对码
   expect(r2.token).toBe(r1.token)
   const r3 = hub.register('machine-B', fakeWs().ws) // 不同机器 → 不同 sid
   expect(r3.sid).not.toBe(r1.sid)
+})
+
+test('中继重启，手机先于 CE 返回时等待原设备，恢复后只补发一次握手', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ce-early-phone-'))
+  try {
+    const state = join(dir, 'state.json')
+    const key = deriveStateKey('test')
+    const { sid, token } = new Hub(state, 10, key).register('device', fakeWs().ws)
+    const hub = new Hub(state, 10, key)
+    const phone = fakeWs(), ce = fakeWs()
+    expect(hub.joinPhone(sid, 'wrong', fakeWs().ws, 'other')).toBe(false)
+    expect(hub.joinPhone('unknown', token, fakeWs().ws, 'other')).toBe(false)
+    expect(hub.joinPhone(sid, token, phone.ws, 'mobile')).toBe(true)
+    expect(phone.sent).toEqual([JSON.stringify({ type: 'cliLeft' })])
+    hub.onMessage(phone.ws, 'handshake')
+    expect(hub.register('device', ce.ws)).toEqual({ sid, token })
+    await Bun.sleep(10)
+    expect(ce.sent).toEqual(['handshake'])
+    hub.onMessage(ce.ws, 'response')
+    expect(phone.sent.at(-1)).toBe('response')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('cid 持久化:新 Hub 读同一 state → 同 cid 复用 sid(模拟中继重启)', () => {

@@ -49,8 +49,7 @@ export interface RelayWS {
 }
 
 interface Session {
-  sid: string
-  token: string
+  entry: PersistEntry
   cli: RelayWS | null
   // 多 phone 共连:一台被控机可被多台手机同时连(各自 E2E 通道)。
   // Map:phone WS → phoneId(手机持久身份,来自 URL query)。
@@ -141,6 +140,7 @@ export class Hub {
   mobileReady(socket: RelayWS) { this.mobiles?.ready(socket) }
   private wsMeta = new Map<RelayWS, { sid: string; role: 'cli' | 'phone' | 'guest'; connectionId:string;phoneId?: string; cid?: string; groupId?: string }>()
   private cidToEntry = new Map<string, PersistEntry>()
+  private cidBySid = new Map<string, string>()
   private statePath: string | null
   private readonly maxEntries: number
   private readonly stateKey: Buffer | null
@@ -162,7 +162,7 @@ export class Hub {
       meta:socket=>{
         const connection=this.wsMeta.get(socket)
         if(!connection)return undefined
-        const sessionDeviceId=connection.role==='phone' ? [...this.cidToEntry].find(([,entry])=>entry.sid===connection.sid)?.[0] : undefined
+        const sessionDeviceId = connection.role === 'phone' ? this.cidBySid.get(connection.sid) : undefined
         return {...connection,sessionDeviceId}
       },
       deviceSocket:deviceId=>{const entry=this.cidToEntry.get(deviceId);return entry ? this.sessions.get(entry.sid)?.cli ?? undefined : undefined},
@@ -251,6 +251,17 @@ export class Hub {
     }
   }
 
+  private createSession(entry: PersistEntry, cli: RelayWS | null) {
+    const session: Session = { entry, cli, phones: new Map(), phoneBuffer: [], cliBuffer: [], directedBuffer: new Map() }
+    this.sessions.set(entry.sid, session)
+    return session
+  }
+
+  private remember(cid: string, entry: PersistEntry) {
+    this.cidToEntry.set(cid, entry)
+    this.cidBySid.set(entry.sid, cid)
+  }
+
   /** 轮换所有 token(手机需重新扫码);内存改 + 落盘。 */
   rotateTokens(): void {
     for (const e of this.cidToEntry.values()) e.token = randId(12)
@@ -262,6 +273,7 @@ export class Hub {
     while (this.cidToEntry.size > this.maxEntries) {
       const oldest = this.cidToEntry.keys().next().value as string | undefined
       if (oldest === undefined) break
+      this.cidBySid.delete(this.cidToEntry.get(oldest)!.sid)
       this.cidToEntry.delete(oldest)
     }
   }
@@ -279,7 +291,7 @@ export class Hub {
           plain = raw
         }
         const arr = JSON.parse(plain) as [string, PersistEntry][]
-        for (const [cid, e] of arr) this.cidToEntry.set(cid, e)
+        for (const [cid, e] of arr) this.remember(cid, e)
       }
     } catch {
       /* 损坏→空 */
@@ -309,16 +321,15 @@ export class Hub {
     let entry = this.cidToEntry.get(cid)
     if (!entry) {
       entry = { sid: randId(), token: randId(12) }
-      this.cidToEntry.set(cid, entry)
+      this.remember(cid, entry)
       this.pruneEntries()
       this.saveState()
     }
     const sid = entry.sid
     const token = entry.token
-    let s = this.sessions.get(sid)
+    const s = this.sessions.get(sid)
     if (!s) {
-      s = { sid, token, cli, phones: new Map(), phoneBuffer: [], cliBuffer: [], directedBuffer: new Map() }
-      this.sessions.set(sid, s)
+      this.createSession(entry, cli)
     } else {
       if(s.cli && s.cli!==cli) {
         this.federation?.detach(s.cli)
@@ -364,8 +375,11 @@ export class Hub {
    */
   joinPhone(sid: string, token: string, phone: RelayWS, phoneId: string): boolean {
     if (reservedMobileId(phoneId)) return false
-    const s = this.sessions.get(sid)
-    if (!s || s.token !== token) return false
+    const current = this.sessions.get(sid)
+    const cid = this.cidBySid.get(sid)
+    const entry = current?.entry ?? (cid && this.cidToEntry.get(cid))
+    if (!entry || entry.sid !== sid || entry.token !== token) return false
+    const s = current ?? this.createSession(entry, null)
     for (const [ws, pid] of s.phones) {
       if (pid === phoneId && ws !== phone) {
         this.federation?.detach(ws)
