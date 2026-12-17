@@ -132,7 +132,7 @@ async function finishSession(f: ReturnType<typeof fixture>, usage?: CodexTurn['u
 }
 
 test('主人私聊派工后最后一句可见正文只送达一次，随后仍收到结果', async () => {
-  const text = '我去对一下原始材料，查清了告诉你。'
+  const text = '有日志。\n\n我去对一下原始材料，查清了告诉你。'
   const f = fixture([{ ...start, replies: [] }], { routerFinal: async () => [{ type: 'agentMessage', phase: 'final_answer', text }] })
   const input = f.send(1, '帮我核对材料')
   await waitFor(() => f.started() === 1)
@@ -171,6 +171,7 @@ test('静默派工、已接话、工具输出和非最终正文都不补发', as
     [{ ownerRequestedSilence: true }, final, []],
     [{}, final, [start.replyText]],
     [{ replies: [] }, { ...final, text: '{"accepted":true}' }, []],
+    [{ replies: [] }, { ...final, text: '有日志。\n  {"accepted":true}' }, []],
     [{ replies: [] }, { ...final, phase: 'commentary' }, []],
     [{ replies: [] }, { type: 'reasoning', text: '内部信息' }, []],
   ] as const) {
@@ -431,6 +432,22 @@ test('工具描述变化也使旧会话失效，不仅比较工具名称', async
     f.send(2, '继续核对'); await waitFor(() => f.started() === 2)
     expect(f.workerThreads.map(t => t.method)).toEqual(['start', 'start'])
   } finally { report.description = description }
+})
+
+test('全权限设备的只读评估不向 Worker 开放本地或远程执行', async () => {
+  const f = fixture([{ ...start, feasibility: 'assess', allowedOps: ['read', 'execute'] }], { fullAccess: true })
+  f.bot.computers = [{ id: 'remote', label: '其他电脑', directory: '/project', directoryAbs: '/project' }]
+  f.send(1, '只看报告'); await waitFor(() => f.started() === 1)
+  expect(f.store.tasks()[0].mandate).toMatchObject({ mode: 'assess', allowedOps: ['read'] })
+  expect(f.workerOptions?.accessMode).toBeUndefined()
+  const tools = f.workerThreads[0].tools!.map(t => t.name)
+  expect(tools).toContain('project_read_file')
+  for (const name of ['project_edit_file', 'project_run_command', 'remote_run']) {
+    expect(tools).not.toContain(name)
+    await expect(f.workerCall(name)).rejects.toThrow(/授权/)
+  }
+  await expect(f.workerCall('remote_file', { operation: 'write' })).rejects.toThrow(/未授权/)
+  await expect(f.workerCall('project_read_file', { path: 'paper.txt' })).resolves.toHaveProperty('operationId')
 })
 
 test('只有固定执行规则变化时也不续接旧会话', async () => {

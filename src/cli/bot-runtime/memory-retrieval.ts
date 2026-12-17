@@ -6,10 +6,10 @@ export interface MemoryEmbedding { key: string; embed(texts: string[]): Promise<
 const validVector = (v: unknown): v is number[] => Array.isArray(v) && v.length > 0 && v.every(n => typeof n === 'number' && Number.isFinite(n)) && v.some(n => n !== 0)
 /** OpenAI-compatible endpoint; no SDK, model service or credentials are added to prompts. */
 export function createMemoryEmbedding(env: Record<string, string | undefined> = process.env): MemoryEmbedding | undefined {
-  const url = env.CE_MEMORY_EMBEDDING_URL ?? (env.OPENAI_API_KEY ? `${(env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1').replace(/\/$/, '')}/embeddings` : undefined)
+  const url = env.CE_MEMORY_EMBEDDING_URL
   if (!url) return undefined
   const model = env.CE_MEMORY_EMBEDDING_MODEL ?? 'text-embedding-3-small'
-  const key = env.CE_MEMORY_EMBEDDING_API_KEY ?? (env.CE_MEMORY_EMBEDDING_URL ? undefined : env.OPENAI_API_KEY)
+  const key = env.CE_MEMORY_EMBEDDING_API_KEY
   return { key: memoryHash([url, model]), async embed(input) {
     const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) }, body: JSON.stringify({ model, input }), signal: AbortSignal.timeout(2000) })
     if (!response.ok) throw new Error('Embedding service unavailable')
@@ -53,12 +53,14 @@ export class MemoryRetrieval {
   private async queryVector(query: string) {
     let vector: number[] | undefined; let warning: string | undefined = this.embedding ? undefined : '语义检索未配置，当前仅关键词检索；未命中不代表没有相关记忆'
     if (query && this.embedding) {
+      const unavailable = '语义检索暂不可用，已降级关键词检索；未命中不代表没有相关记忆'
       try {
         const key = memoryHash([this.embedding.key, query])
         let request = this.queries.get(key)
+        if (!request && Date.now() < this.retryAt) return { warning: unavailable }
         if (!request) { request = this.embedding.embed([query]).then(rows => { if (rows.length !== 1 || !validVector(rows[0])) throw new Error('Invalid query vector'); return rows[0] }); this.queries.set(key, request); request.catch(() => this.queries.delete(key)); if (this.queries.size > 64) this.queries.delete(this.queries.keys().next().value!) }
         vector = await request
-      } catch { warning = '语义检索暂不可用，已降级关键词检索；未命中不代表没有相关记忆' }
+      } catch { this.retryAt = Date.now() + 60_000; warning = unavailable }
     }
     return { vector, warning }
   }

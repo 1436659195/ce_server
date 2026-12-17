@@ -2,6 +2,19 @@
 
 本机数据目录的 `bot-runtime/router-detail.jsonl` 保存详细事件，默认路径为 `~/.ce/bot-runtime/router-detail.jsonl`。正常 Router 请求也会记录；每个事件立即落盘，可以在推理或工具尚未结束时检查已经提交的输入。`router-trace.jsonl` 继续保存每轮摘要，`router-diagnostics.jsonl` 保留异常诊断。
 
+## 检查工具成功率
+
+在 CE 源码目录运行下列命令。第二条可按数据目录、数字人和上线时间筛选，各选项均可省略。
+
+```sh
+bun scripts/bot-router-health.ts
+bun scripts/bot-router-health.ts --dir ~/.ce --bot BOT_ID --since 2026-12-17T10:00:00+08:00
+```
+
+命令只读取本机最近两份轨迹摘要，输出统计值。`tools` 统计最近 100 次模型工具调用，每次重试单独计算。`firstDecision` 统计最近 100 个有决策调用的回合中，首次提交就成功的比例。宿主代交和被新消息取代的调用不计入分母。`superseded` 记录被取代的调用数，`dropped` 记录摘要截断的调用数和损坏的行数。样本不足 100 或有缺失时，`meets90` 为 `null`。工具成功只代表工具被正常调用，任务交付要另查 Worker 结果。
+
+成功提交决策后，如果无需继续接话，宿主会主动停止多余生成。此时轮次可能显示 `interrupted`，以最终的 `finish.data.outcome=committed` 判断提交成功。
+
 ## 逐字核对
 
 `request.data.instructions` 是本轮使用的完整系统指令，`request.data.tools` 是工具定义。`request.data.inputText` 保留传给运行适配器的原始输入文本，包括空白、顺序和转义；`request.data.input` 是同一输入的结构化视图。原文的字符数和 SHA-256 分别保存在 `instructionsChars` / `instructionsSha256`、`inputChars` / `inputSha256`。
