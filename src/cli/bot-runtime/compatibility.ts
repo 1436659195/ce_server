@@ -159,9 +159,12 @@ export function checkCodexProtocol(read: (name: string) => Schema, fullAccess: b
 export function runtimeFailure(platform: string, error: unknown, fallback?: string): Error {
   if (error instanceof RuntimeDiagnosticError) return error
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
-  if (/401|unauthori[sz]ed|authentication|not logged|login required|invalid.api.key|oauth/i.test(message)) return new RuntimeDiagnosticError(`${platform} 登录或认证失效，请在运行 CE 的系统用户下重新登录或核对 API 配置`)
-  if (/429|quota|rate.limit|insufficient.*credit|billing/i.test(message)) return new RuntimeDiagnosticError(`${platform} 模型额度不足或请求受限，请核对账号额度后重试`)
+  if (/\b429\b|quota|rate.limit|insufficient.*credit|billing/i.test(message)) return new RuntimeDiagnosticError(`${platform} 模型额度不足或请求受限，请核对账号额度后重试`)
+  if (platform === 'Claude Code' && /\b403\b|permission_error/i.test(message)) return new RuntimeDiagnosticError('Claude Code 请求被拒绝，请核对模型访问权限')
+  if (platform === 'Claude Code' && /\b404\b|not_found_error/i.test(message)) return new RuntimeDiagnosticError('Claude Code 找不到模型或接口，请核对模型名称和服务地址')
   if (/ECONN|ENOTFOUND|ETIMEDOUT|fetch failed|network|timed? ?out|TLS|connection.*(fail|closed)/i.test(message)) return new RuntimeDiagnosticError(`${platform} 模型连接失败或超时，请检查网络后重试`)
+  if (/not logged|login required|no (?:api[ _-]?key|credentials)|missing (?:api[ _-]?key|credentials)|could not resolve authentication/i.test(message)) return new RuntimeDiagnosticError(`${platform} 未找到登录信息或 API 配置，请确认 CE 后台与终端使用同一系统账号和配置目录`)
+  if (/\b401\b|unauthori[sz]ed|authentication|invalid[ _-]?api[ _-]?key|(?:oauth|token).*(?:expired|invalid|revoked)/i.test(message)) return new RuntimeDiagnosticError(`${platform} 服务拒绝了当前登录凭据，请核对 API 地址和密钥是否匹配，或刷新账号登录`)
   if (/unknown (option|argument)|unrecognized (option|argument)|unsupported.*(parameter|method)|method not found/i.test(message)) return new RuntimeCompatibilityError(`${platform} 运行接口不兼容，请更新 CE 适配器；不是登录或网络问题`)
   return new RuntimeDiagnosticError(fallback ?? `${platform} 模型请求失败，请检查模型配置与工作设备上的运行日志`)
 }
