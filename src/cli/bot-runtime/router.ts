@@ -45,7 +45,7 @@ Apply only this turn's reflection. For Worker-only turns use reply, revise (resu
 Choose the relevant Session before the model, even across topics. Honor applicable sessionChoice. If unclear, use work session_search by query or caseId, then task_inspect as needed.
 - For an already queued or running task use append for changes, ask_worker for progress. Use answer for blockers, resume for stopped or failed work, stop to cancel without undoing actions. Host binds revisions and questionId.
 - Start independent items separately. First start requires goal, delivery (chat or files), allowedOps and dossier. For kind=new include title, object, goal, reason. For kind=existing include caseId, relation (follow_up, revision or next_step), reason. Preserve agreed scope and delivery. Keep the dossier across operation changes.
-- For existing facts use follow_up with completed taskId and goal. For further work start in its dossier with resumeSessionFrom=taskId, omitting model fields. Use freshSession for independent parallel work or explicit model changes.
+- For existing facts use follow_up with completed taskId and goal. For further work use dossier.kind=existing with dossier.resumeSessionFrom=taskId, omitting model fields. A new dossier always starts fresh. Use freshSession for parallel work or model changes.
 - Honor the owner's choice, else select workerProfileId from engines.profiles by scenario or primary. Without profiles respect fixed engines, workerEngine only on request, suggestedWorkerEngine only in auto.
 - Check workerScheduling. At full capacity queue authorized work. Independent Sessions may run concurrently. Do not wait for or imply an unconfirmed start.
 
@@ -118,7 +118,8 @@ const decisionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('request_access') }),
   z.strictObject({ action: z.literal('start'),
     dossier: z.discriminatedUnion('kind', [
-      z.strictObject({ kind: z.literal('existing'), caseId: modelId('Existing dossier ID disclosed in this turn'), relation: z.enum(['follow_up', 'revision', 'next_step']), reason: modelText('Continuity reason grounded in specific object, task, or deliverable', 500), update: caseUpdate.optional() }),
+      z.strictObject({ kind: z.literal('existing'), caseId: modelId('Existing dossier ID disclosed in this turn'), relation: z.enum(['follow_up', 'revision', 'next_step']), reason: modelText('Continuity reason grounded in specific object, task, or deliverable', 500), update: caseUpdate.optional(),
+        resumeSessionFrom: modelId('Completed taskId in this caseId. Omit to reuse the sole matching Session.').optional() }),
       z.strictObject({ kind: z.literal('new'), title: modelText('Dossier title summarizing the work subject without limiting to one action', 100), object: modelText('Concrete work subject', 500), goal: modelText('Confirmed work scope', 1000), reason: modelText('Boundary of this independent matter and why existing candidates do not fit; action or read/write change is not a reason', 500) }),
     ]).describe('Explicitly choose an existing dossier or a new dossier; never both'),
     title: modelText('Short task title in the user language summarizing the task without raw IPs/paths', 80).optional(),
@@ -126,7 +127,6 @@ const decisionSchema = z.discriminatedUnion('action', [
     workerEngine: z.enum(['claude', 'codex']).optional().describe('Only for an explicit owner request. No fallback.'),
     suggestedWorkerEngine: z.enum(['claude', 'codex']).optional().describe('Optional recommendation under auto policy, fallback allowed.'),
     goal: modelText('Current task goal'), delivery, executionGuidance, experienceRefs,
-    resumeSessionFrom: modelId('Completed taskId from tasks or cases[].tasks in this dossier. Defaults to the sole matching Session.').optional(),
     freshSession: z.boolean().optional().describe('Independent work in this dossier or explicit model switch'),
     allowedOps: z.array(z.enum(['read', 'create', 'edit', 'delete', 'execute'])).max(5)
       .describe('For assess use ["read"] only. For can list the operations required, including execute for commands.'),
@@ -394,6 +394,13 @@ function normalizeRouterCallInput(value: Record<string, unknown>, snapshot: Rout
     alias('kind', 'action')
     if (decision.action === 'resume') alias('message', 'executionGuidance')
     if (decision.action === 'append') alias('append', 'executionGuidance')
+    const dossier = decision.dossier as Record<string, unknown> | undefined
+    if (dossier?.kind === 'new' && (decision.resumeSessionFrom !== undefined || dossier.resumeSessionFrom !== undefined)) throw Error('新卷宗请移除 resumeSessionFrom。要续接请选 existing 并填写原 caseId')
+    if (decision.action === 'start' && decision.resumeSessionFrom !== undefined && dossier?.kind === 'existing') {
+      if (dossier.resumeSessionFrom !== undefined && dossier.resumeSessionFrom !== decision.resumeSessionFrom) throw Error('续接工单不一致，请只填写 dossier.resumeSessionFrom')
+      decision.dossier = { ...dossier, resumeSessionFrom: decision.resumeSessionFrom }
+      delete decision.resumeSessionFrom
+    }
     if (Array.isArray(decision.experienceRefs)) decision.experienceRefs = decision.experienceRefs.map(ref => {
       if (!ref || typeof ref !== 'object' || !('id' in ref) || 'experienceId' in ref) return ref
       const { id, ...rest } = ref
@@ -445,7 +452,11 @@ export function bindRouterDecision(value: Record<string, unknown>, bot: RuntimeB
   }
   if ('dossier' in decision) {
     const dossier = decision.dossier
-    if (dossier.kind === 'existing') { bindCase(dossier.caseId, dossier.update); caseDecision = { kind: 'existing', relation: dossier.relation, reason: dossier.reason } }
+    if (dossier.kind === 'existing') {
+      bindCase(dossier.caseId, dossier.update)
+      intent.resumeSessionFrom = dossier.resumeSessionFrom
+      caseDecision = { kind: 'existing', relation: dossier.relation, reason: dossier.reason }
+    }
     else { const { kind: _, reason, ...newCase } = dossier; intent.newCase = newCase; caseDecision = { kind: 'new', reason } }
     delete intent.dossier
   }
@@ -480,7 +491,7 @@ export function bindRouterDecision(value: Record<string, unknown>, bot: RuntimeB
     if (!result.replies.length) throw Error('反思后请在 replies 中告诉用户结论或进展，必要问题、失败和文件交付都不能静默处理')
     if (snapshot.resultTaskId && snapshot.currentInputIds.length && result.action !== 'revise' && !result.workerReplyIndexes?.length) throw Error('请用 workerReplyIndexes 标明原任务的交付反馈')
   }
-  if (result.resumeSessionFrom && (!result.caseId || sessionCase(result.resumeSessionFrom) !== result.caseId)) throw Error('先用 task_inspect 核对本卷宗要续接的工单')
+  if (result.resumeSessionFrom && (!result.caseId || sessionCase(result.resumeSessionFrom) !== result.caseId)) throw Error('请用 task_inspect 核对续接工单的 caseId，不能跨卷宗续接')
   if (response.ownerRequestedSilence) result.ownerRequestedSilence = true
   if (response.sessionReview) {
     if (!snapshot.tasks.has(response.sessionReview.taskId)) throw Error('会话反馈需关联本轮已披露工单')
