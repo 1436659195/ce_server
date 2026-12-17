@@ -96,9 +96,9 @@ CE_MEMORY_EMBEDDING_MODEL=your-embedding-model
 # 服务要求鉴权时设置 CE_MEMORY_EMBEDDING_API_KEY
 ```
 
-未显式配置 URL 且存在 `OPENAI_API_KEY` 时，使用 `OPENAI_BASE_URL`（默认 `https://api.openai.com/v1`）下的 `/embeddings`，默认模型 `text-embedding-3-small`。端点、密钥不进入模型上下文；记忆文本和查询会发送给配置的 Embedding 服务。
+默认在本机按关键词检索。仅设置 `OPENAI_API_KEY` 不会启用语义检索。显式配置 `CE_MEMORY_EMBEDDING_URL` 后，记忆文本和查询会发送给指定服务，默认模型为 `text-embedding-3-small`。端点和密钥不会进入模型上下文。
 
-向量在后台分批建立，按端点/模型及内容哈希缓存。查询向量最多等待两秒，并有有界缓存；失败时回退关键词，`retrieval.warning` 明确报告未配置、故障或索引尚未就绪，不假装语义召回完整。索引失败退避一分钟，正文变化/撤销会清除旧向量；迟到的索引结果重新核对当前记录，不能恢复已删除数据。
+向量在后台分批建立，按端点/模型及内容哈希缓存。查询向量最多等待两秒，并有有界缓存；失败时回退关键词，`retrieval.warning` 明确报告未配置、故障或索引尚未就绪，不假装语义召回完整。查询或索引失败后，两者共用一分钟的退避期。正文变化/撤销会清除旧向量；迟到的索引结果重新核对当前记录，不能恢复已删除数据。
 
 ## 验证场景
 

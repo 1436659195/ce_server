@@ -11,6 +11,22 @@ const schema = () => z.fromJSONSchema(router.ROUTER_TOOLS.find(t => t.name === '
 const bindings = (): RouterBindings => ({ policyRevision: 3, tasks: new Map([['t1', { revision: 2, questionId: 'q1', caseId: 'case-a' }]]), cases: new Map([['case-a', { revision: 3 }]]), currentInputIds: ['m1'], workerReplyId: undefined })
 const bind = (value: Record<string, unknown>, snapshot = bindings(), liveBot = bot) => router.bindRouterDecision(value, liveBot, snapshot)
 
+test('Router 兼容无歧义的字段别名，冲突、未知动作和无效版本仍被拒绝', () => {
+  expect(bind(call({ kind: 'reply' })).action).toBe('reply')
+  const append = { kind: 'append', taskId: 't1', append: '核对日期', experienceRefs: [{ id: 'e', version: 1 }] }
+  expect(bind(call(append))).toMatchObject({ action: 'append', expectedRevision: 2, executionGuidance: '核对日期', experienceRefs: [{ experienceId: 'e', version: 1 }] })
+  for (const decision of [{ ...append, action: 'stop' }, { kind: 'unknown' }, { ...append, taskId: 'other' }, { ...append, executionGuidance: '不必核对' },
+    { ...append, experienceRefs: [{ id: 'e', version: 0 }] }, { ...append, experienceRefs: [{ id: 'e', experienceId: 'other', version: 1 }] }])
+    expect(() => bind(call(decision))).toThrow()
+})
+
+test('只读评估去掉多报的执行权限，不补权限或放过写入', () => {
+  const request = (allowedOps: string[]) => ({ ...call({ kind: 'start', dossier: { kind: 'existing', caseId: 'case-a', relation: 'follow_up', reason: '核查' }, goal: '检查日志', delivery: 'chat', allowedOps }), feasibility: 'assess' })
+  expect(bind(request(['read', 'execute']))).toMatchObject({ feasibility: 'assess', allowedOps: ['read'] })
+  for (const ops of [['execute'], ['read','edit'], ['read','execute','delete'], ['read','other']]) expect(() => bind(request(ops))).toThrow()
+  expect(() => bind({ ...request(['read','execute']), feasibility: 'can' })).toThrow(/权限/)
+})
+
 test('模型工具仅要求意图参数，不要求抄写权限版本和工单版本', () => {
   const valid = call({ action: 'ask_worker', taskId: 't1' })
   expect(schema().safeParse(valid).success).toBe(true)
@@ -107,6 +123,10 @@ test('只把本轮对应结果的验收回话归为回复', () => {
   const snapshot = { ...bindings(), resultTaskId: 't1', workerReplyId: 'wr1', currentInputIds: [] }
   for (const action of ['accept', 'approve']) {
     expect(bind(call({ action, taskId: 't1' }), snapshot).action).toBe('reply')
+    expect(bind(call({ action }), snapshot)).toMatchObject({ action: 'reply', workerReplyId: 'wr1' })
+    expect(() => bind(call({ action }), { ...snapshot, workerReplyId: undefined })).toThrow()
+    expect(() => bind(call({ action }), { ...snapshot, currentInputIds: ['m2'] })).toThrow()
+    expect(() => bind({ ...call({ action }), replies: [] }, snapshot)).toThrow()
     expect(() => bind(call({ action, taskId: 'other' }), snapshot)).toThrow()
     expect(() => bind(call({ action, taskId: 't1' }))).toThrow()
   }

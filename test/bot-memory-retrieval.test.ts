@@ -60,6 +60,17 @@ test('query embedding errors fall back visibly and cache is invalidated by conte
   expect(changed.mid).toEqual([])
 })
 
+test('通用模型密钥不启用语义检索，显式配置的服务失败后共享退避', async () => {
+  expect(createMemoryEmbedding({ OPENAI_API_KEY: 'test' })).toBeUndefined()
+  const f = fixture(); f.put('logs', '服务日志')
+  let calls = 0
+  const r = new MemoryRetrieval(f.store.memoryLibrary, { key: 'down', embed: async () => { calls++; throw Error('offline') } })
+  expect((await r.disclose(f.audience, '服务日志')).mid[0].id).toBe('logs')
+  expect((await r.search(f.audience, { query: '日志' })).retrieval.mode).toBe('keyword')
+  await r.index(f.audience)
+  expect(calls).toBe(1)
+})
+
 test('embedding adapter uses compatible HTTP, validates vectors and supports out-of-order indexes', async () => {
   const server = Bun.serve({ port: 0, fetch: async req => { const b = await req.json() as { input: string[] }; return Response.json({ data: b.input.map((_, i) => ({ index: i, embedding: [i + 1, 1] })).reverse() }) } })
   cleanups.push(() => { server.stop(true) })

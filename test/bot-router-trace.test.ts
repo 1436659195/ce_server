@@ -8,6 +8,21 @@ import { RouterTrace } from '../src/cli/bot-runtime/router-trace'
 import type { CodexTurn } from '../src/cli/bot-runtime/codex'
 import type { RuntimeBot, RuntimeReply } from '../src/cli/bot-runtime/types'
 import { routerCall } from './helpers/router-decision'
+import { routerHealth } from '../scripts/bot-router-health'
+
+test('工具成功率保留重试失败，按轮独立统计首次决策，缺样本不报达标', () => {
+  const row = (startedAt: number, ok: boolean) => JSON.stringify({ botId: 'b', startedAt, tools: [{ tool: 'router_decide', ok, startedAt }] })
+  const retry = JSON.stringify({ botId: 'b', startedAt: 101, tools: [
+    { tool: 'router_decide', ok: true, origin: 'host', startedAt: 101 },
+    { tool: 'work', ok: true, result: { superseded: true }, startedAt: 102 },
+    { tool: 'router_decide', ok: false, startedAt: 103 }, { tool: 'router_decide', ok: true, startedAt: 104 },
+  ] })
+  const lines = [...Array.from({ length: 101 }, (_, i) => row(i, i >= 12)), retry]
+  expect(routerHealth(lines, 'b', 101)).toMatchObject({ tools: { total: 2, percent: 50, meets90: null }, firstDecision: { total: 1, success: 0 }, superseded: 1 })
+  expect(routerHealth(lines, 'b')).toMatchObject({ tools: { total: 100, percent: 90, meets90: true }, firstDecision: { total: 100, percent: 89, meets90: false } })
+  expect(routerHealth(lines, 'other').tools.total).toBe(0)
+  expect(routerHealth([...lines, '{']).tools.meets90).toBeNull()
+})
 
 const cleanups: Array<() => Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup() })

@@ -20,6 +20,7 @@ function fixture(seed?: (path: string) => void, bubbleGapMs = 0, acceptance: str
     permissions:{version:1,directory:'.',read:'allow',create:'allow',edit:'allow',delete:'deny',execute:'deny',commanders:'owner',allowedPhoneIds:[]} }
   store.saveSettings({...store.settings('b'),mode:'router-worker',revision:1,profile:'负责运维，跟用户自然聊天。'})
   const sent: RuntimeReply[]=[]
+  const interrupted:string[]=[]
   const turns: Array<{context:any; call:(tool:string,args:Record<string,unknown>)=>Promise<any>; decide:(args:Record<string,unknown>)=>Promise<any>;finish:(status?:string)=>void}>=[]
   const workerContexts: any[]=[]
   let offline=false
@@ -38,7 +39,7 @@ function fixture(seed?: (path: string) => void, bubbleGapMs = 0, acceptance: str
           const turnId=`turn-${turns.length}`;const done=new Promise<CodexTurn>(r=>{finish=r});const resolve=finish!
           turns.push({context:JSON.parse(text),call:(tool,args)=>options.onToolCall({threadId,turnId,callId:turnId,tool,arguments:args}),decide:args=>options.onToolCall({threadId,turnId,callId:turnId,tool:'router_decide',arguments:routerCall({action:'reply',feasibility:'can',...args})}),finish:(status='completed')=>resolve({id:turnId,status})})
           return{threadId,turnId,done}
-        },steer:async()=>'',interrupt:async()=>{},close:async()=>{finish?.({id:'closed',status:'interrupted'})}}
+        },steer:async()=>'',interrupt:async(_,id)=>{interrupted.push(id);finish?.({id,status:'interrupted'})},close:async()=>{finish?.({id:'closed',status:'interrupted'})}}
     }})
   let seq=0
   const send=(text:string)=>service.receive('b',{groupId:'dm',seq:++seq,text,senderId:'owner',memberId:'om',createdAt:Date.now()})
@@ -50,8 +51,24 @@ function fixture(seed?: (path: string) => void, bubbleGapMs = 0, acceptance: str
     return store.reply({botId:'b',groupId:'dm',author:'worker',purpose:'answer',text,policyRevision:1,inputId:origin.id,taskId:task.id,taskRevision:store.task(task.id)!.revision,key:crypto.randomUUID(),...extra})
   }
   cleanups.push(async()=>{await service.close();store.close();rmSync(dir,{recursive:true,force:true})})
-  return{store,bot,task,origin,service,sent,turns,workerContexts,send,output,setOffline:(v:boolean)=>{offline=v}}
+  return{store,bot,task,origin,service,sent,turns,interrupted,workerContexts,send,output,setOffline:(v:boolean)=>{offline=v}}
 }
+
+test('提交成功后结束多余生成，校验失败仍能修正，下一轮正常接话',async()=>{
+  const f=fixture()
+  f.output('核对完毕。',{purpose:'result'})
+  await f.service.flush('b');await until(()=>f.turns.length===1)
+  await expect(f.turns[0].decide({replies:[]})).rejects.toThrow(/反思/)
+  await new Promise<void>(resolve=>setImmediate(resolve))
+  expect(f.interrupted).toEqual([])
+  await f.turns[0].decide({replies:['已核实。']})
+  await until(()=>f.interrupted.length===1)
+  f.send('还在吗');await until(()=>f.turns.length===2)
+  await f.turns[1].decide({replies:['在。']});f.turns[1].finish()
+  await until(()=>f.sent.length===2)
+  expect(f.interrupted).toEqual(['turn-0'])
+  expect(f.sent.map(r=>r.text)).toEqual(['已核实。','在。'])
+})
 
 test.each([undefined, 'files'] as const)('task_inspect 披露原交付要求 %s，旧任务保持未知',async delivery=>{
   const f=fixture(undefined,0,['交付 TXT 文件'])

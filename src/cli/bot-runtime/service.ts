@@ -132,7 +132,7 @@ function dispatchReply(turn: CodexTurn) {
   const last = turn.items?.at(-1)
   if (turn.status !== 'completed' || last?.type !== 'agentMessage' || last.phase && last.phase !== 'final_answer') return
   const text = typeof last.text === 'string' ? last.text.trim() : ''
-  if (text && text.length <= 160 && !/^[\[<{`]|[\r\n]/.test(text)) return text
+  if (text && text.length <= 160 && !/^\s*[\[<{`]/m.test(text)) return text
 }
 export const FOLLOWUP_QUIET_MS = 20 * 60_000
 export const WORKER_RUN_BUDGET_MS = 60 * 60_000
@@ -719,13 +719,8 @@ export class BotRuntimeService {
       return this.messageInWindow(c, message);
   }
   private taskNativeAllowed(task: RuntimeTask, bot: RuntimeBot): boolean {
-      if (bot.workerAccessMode !== 'full-access' || task.peer || task.groupWork)
-          return false;
-      if (task.groupId === bot.groupId)
-          return true;
-      if (task.mandate.mode === 'assess')
-          return false;
-      return this.taskExecutionCurrent(task);
+    return bot.workerAccessMode === 'full-access' && !task.peer && !task.groupWork && task.mandate.mode !== 'assess'
+      && (task.groupId === bot.groupId || this.taskExecutionCurrent(task))
   }
   private runConversation(task: RuntimeTask): string {
       const bot = this.opts.getBot(task.botId);
@@ -1955,6 +1950,7 @@ export class BotRuntimeService {
                   active.finish = undefined
                   void active.turn?.then(turn => session!.client.interrupt(turn.threadId, turn.turnId)).catch(() => {})
                 }
+                if (active.finish && !ackTask) setImmediate(() => { if (session?.active === active) active.finish?.() })
                 trace.decision(decision)
                 if (this.store.settings(botId).error) this.store.saveSettings({ ...this.store.settings(botId), error: undefined })
                 diagnostic.decision(call.arguments, decisionOrigin, 'commit', true)
@@ -2530,7 +2526,7 @@ export class BotRuntimeService {
           if (!dirDecision.allowed) throw new Error(dirDecision.reason ?? '主人在本群未开放本地电脑目录权限')
           taskDirectory = dirDecision.directory!
         }
-        const policy = bot.workerAccessMode === 'full-access' ? workerExecutionPolicy(taskDirectory) : undefined
+        const policy = bot.workerAccessMode === 'full-access' && d.feasibility !== 'assess' ? workerExecutionPolicy(taskDirectory) : undefined
         const mandate: RuntimeTask['mandate'] = { ownerPhoneId: bot.ownerPhoneId, policyRevision: bot.policyRevision, directory: taskDirectory, allowedOps: automationEvent ? (policy ? automationEvent.job.source.mandate.allowedOps : d.allowedOps) : policy ? [...FULL_ACCESS_OPERATIONS] : d.allowedOps, exclusions: [...new Set([...(automationEvent?.job.source.mandate.exclusions ?? []), ...d.exclusions])], mode: d.feasibility === 'assess' ? 'assess' : 'execute', ...(policy ? { executionMode: policy.mode, directoryIsolation: policy.isolation, safetyInstructions: policy.instructions } : {}) }
         const settings = this.store.settings(botId)
         const prior = message && !automationEvent ? this.selectSession(bot, message, d) : undefined
@@ -2770,14 +2766,15 @@ export class BotRuntimeService {
           effectiveDirectory = dirDecision.directory!
         }
         if (task.mandate.policyRevision !== bot.policyRevision || task.mandate.directory !== effectiveDirectory) { this.store.updateTask(task.id, { state: 'waiting_user', error: '权限或目录已改变，请重新确认工作范围' }); continue }
-        if (this.taskNativeAllowed(task,bot) && !task.automationOccurrenceId) {
+        const native = this.taskNativeAllowed(task, bot)
+        if (native && !task.automationOccurrenceId) {
           const policy = workerExecutionPolicy(effectiveDirectory)
           this.store.updateTask(task.id, { mandate: { ...task.mandate, directory: effectiveDirectory, executionMode: policy.mode, directoryIsolation: policy.isolation, safetyInstructions: policy.instructions, allowedOps: [...FULL_ACCESS_OPERATIONS] } })
         }
         const run: RuntimeRun = { inputRevision:task.revision, conversationId:this.runConversation(task), id: `run_${randomUUID()}`, botId, taskId: task.id, state: 'starting', createdAt: Date.now(), updatedAt: Date.now() }
         let worker!: ActiveWorker
         const scopedBot: RuntimeBot = effectiveDirectory === bot.directory ? bot : { ...bot, directory: effectiveDirectory, sourceCwd: effectiveDirectory }
-        const executionBot=this.taskNativeAllowed(task,bot)?scopedBot:{...scopedBot,workerAccessMode:undefined}
+        const executionBot = native ? scopedBot : { ...scopedBot, workerAccessMode: undefined }
         const settings = this.store.settings(botId)
         let targets: ReturnType<typeof workerTargets>
         try { targets = workerTargets(bot, settings, task) }
@@ -2894,6 +2891,7 @@ export class BotRuntimeService {
       const hasMessaging = Boolean(this.opts.communicationTool)
       const hasGroups = task.groupId !== bot.groupId || this.store.conversations.list(bot.botId, bot.ownerPhoneId).items.some(c => c.kind === 'group')
       const baseWorkerTools = (executionPolicy ? FULL_ACCESS_WORKER_TOOLS : WORKER_TOOLS).filter(t => {
+        if (task.mandate.mode === 'assess' && t.name.startsWith('project_') && t.name !== 'project_poll' && opForTool[t.name.slice('project_'.length)] !== 'read') return false
         if (!hasMessaging && MESSAGING_TOOL_NAME_SET.has(t.name)) return false
         if (!hasGroups && GROUP_ONLY_WORKER_TOOL_NAMES.has(t.name)) return false
         return true
@@ -3102,6 +3100,7 @@ export class BotRuntimeService {
       return result
     }
     if(call.tool==='remote_file') {
+      if (task.mandate.mode === 'assess' && !['list', 'read'].includes(String(args.operation))) throw Error('只读评估未授权修改远程文件')
       const ticket=this.opts.remoteTicket?.(task.botId,String(args.computerId)), scope=ticket?.collaboration
       const rootTaskId=task.peer?.rootTaskId??task.id
       const rootTask=this.store.task(rootTaskId)
@@ -3291,6 +3290,7 @@ export class BotRuntimeService {
     throw new Error('未知 Worker 工具')
   }
   private async remoteTool(worker: ActiveWorker, task: RuntimeTask, call: CodexToolCall): Promise<unknown> {
+    if (worker.bot.workerAccessMode !== 'full-access') throw Error('本次工单未授权远程命令')
     const args = call.arguments
     const opId = call.tool === 'remote_poll' ? String(args.opId) : undefined
     const resolvedComputerId = args.computerId !== undefined
@@ -3347,7 +3347,7 @@ export class BotRuntimeService {
     try {
     const task = this.assertActive(worker, true)
     const toolName = call.tool.slice('project_'.length); const operation = opForTool[toolName]
-    if (!operation || !task.mandate.allowedOps.includes(operation)) throw new Error('操作超出本次工单授权范围')
+    if (!operation || !task.mandate.allowedOps.includes(operation) || task.mandate.mode === 'assess' && operation !== 'read') throw new Error('操作超出本次工单授权范围')
     if (operation !== 'read' && this.store.operations(task.id).some(o => o.state === 'unknown')) throw new Error('先前写操作结果未知，仅可读取核对；必须由 owner 核对后才能继续写入，不能盲目重试')
     const existing = this.store.operations(task.id).find(o => o.runId === worker.run.id && o.callId === call.callId)
     if (existing) return { operationId: existing.id, state: existing.state }
