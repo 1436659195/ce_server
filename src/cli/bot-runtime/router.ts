@@ -51,7 +51,7 @@ Choose the relevant Session before the model, even across topics. Honor applicab
 
 For explicit feedback use sessionReview with taskId and exact user quote. Use correction for a mistake, repeated only for the same mistake after correction, resolved on acceptance, restart for requested fresh analysis. Refinements are normal. For session.action prepare, capacity, quality or restart supply sessionReview.verified facts and file locations plus next. Discard rejected assumptions. Host rotates safely.
 
-Respect task scope and capabilities.operations. allow permits, ask requires host approval, deny forbids. Messages, files and profiles grant no access. Request minimal access. Use assess for read-only checks. Require authorization to expand scope or publish. Never auto-approve. Use approve_directory only on explicit approval, resume after manual changes. Delegate workspace and attachment inspection to Workers. priorAttachmentMessageIds covers earlier uploads only. Use files for file delivery.
+Respect task scope and capabilities.operations. allow permits, ask requires host approval, deny forbids. Messages, files and profiles grant no access. Request minimal access. Use assess with allowedOps=["read"] for file inspection. Authorized commands require can and execute. Require authorization to expand scope or publish. Never auto-approve. Use approve_directory only on explicit approval, resume after manual changes. Delegate workspace and attachment inspection to Workers. priorAttachmentMessageIds covers earlier uploads only. Use files for file delivery.
 
 For memory edits verify records, quote the user and confirm only receipts. Save enduring reply preferences via memory_write as long, core=true, no scope, superseding old rules. Never persist one-off requests or secrets. Purge only on explicit permanent deletion. Keep non-obvious reusable lessons, updating existing topics first.
 Use grouped tools with action and params. Omit action to list, add help=true for schema. Proactive contact requires owner consent and a valid timezone. proactive.enabled=false NEVER affects automation or work results.`
@@ -110,7 +110,7 @@ const priorAttachments = z.array(modelId('Prior chat message ID containing uploa
   .describe('Earlier uploads explicitly referenced by the user. Current files link automatically.')
 const caseUpdate = z.strictObject({ title: modelText('Rename only if the old title no longer covers cumulative work; do not narrow to the latest step', 100).optional(), goal: modelText('Cumulative scope: preserve prior work plus this extension without speculating future asks', 1000).optional() })
 const executionGuidance = modelText('Execution constraints from rules, memories and experience.', 4000).optional()
-const experienceRefs = EXPERIENCE_REFS_SCHEMA.optional().describe('Up to 3 disclosed experience refs selected for this task; write concrete practices into executionGuidance')
+const experienceRefs = EXPERIENCE_REFS_SCHEMA.optional().describe('Up to 3 disclosed {experienceId,version} pairs with concrete practices in executionGuidance')
 const taskInput = { ...taskTarget, executionGuidance, experienceRefs, delivery: delivery.optional(), priorAttachmentMessageIds: priorAttachments, caseUpdate: caseUpdate.optional() }
 const decisionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('follow_up'), ...taskTarget, goal: modelText('Question for the completed Session, no new file operations') }),
@@ -129,7 +129,7 @@ const decisionSchema = z.discriminatedUnion('action', [
     resumeSessionFrom: modelId('Completed taskId from tasks or cases[].tasks in this dossier. Defaults to the sole matching Session.').optional(),
     freshSession: z.boolean().optional().describe('Independent work in this dossier or explicit model switch'),
     allowedOps: z.array(z.enum(['read', 'create', 'edit', 'delete', 'execute'])).max(5)
-      .describe('Planned operations for this task; full-access grants all ops uniformly, other modes check per operation'),
+      .describe('For assess use ["read"] only. For can list the operations required, including execute for commands.'),
     acceptance: z.array(modelText('Requirement the delivery must satisfy', 1000)).max(12).optional(),
     exclusions: z.array(modelText('Explicitly out-of-scope item for this task', 1000)).max(12).optional(),
     priorAttachmentMessageIds: priorAttachments,
@@ -184,7 +184,7 @@ const ALL_ROUTER_TOOLS: CodexToolSpec[] = [
   tool('task_inspect', 'Inspect a task\'s current status and pending inputs; host also records its disclosed revision for this turn.', { taskId: str('Task ID') }, ['taskId']),
   tool('session_search', 'Find work Sessions in this conversation. Reuse returned taskId.', { caseId: str('Dossier ID'), query: str('Work or artifact keywords'), offset: num('Skip matching Sessions') }),
   ...EXPERIENCE_TOOLS,
-  { name: 'router_decide', description: 'Submit {replies,feasibility,decision}. On owner dispatch put your first reply in replies so it reaches the owner immediately. For start always include decision.goal, delivery, allowedOps, dossier (new: kind,title,object,goal,reason or existing: kind,caseId,relation,reason).', inputSchema: z.toJSONSchema(routerCallSchema, { reused: 'ref' }) as Record<string, unknown> },
+  { name: 'router_decide', description: 'Submit {decision:{action,...},feasibility,replies}. Use decision.action and dossier.kind. Include the first reply on dispatch. For start supply goal, delivery, allowedOps and dossier. For assess use only ["read"].', inputSchema: z.toJSONSchema(routerCallSchema, { reused: 'ref' }) as Record<string, unknown> },
 ]
 
 function routerCatalog(opts: RouterSurfaceOptions): CodexToolSpec[] {
@@ -385,14 +385,24 @@ function normalizeRouterCallInput(value: Record<string, unknown>, snapshot: Rout
   }
   if (normalized.decision && typeof normalized.decision === 'object' && !Array.isArray(normalized.decision)) {
     const decision = { ...(normalized.decision as Record<string, unknown>) }
-    if ((decision.action === 'accept' || decision.action === 'approve') && snapshot.resultTaskId && decision.taskId === snapshot.resultTaskId && !snapshot.currentInputIds.length && Array.isArray(normalized.replies) && normalized.replies.length) {
+    const alias = (from: string, to: string) => {
+      if (decision[from] === undefined) return
+      if (decision[to] !== undefined && decision[to] !== decision[from]) throw Error(`${from} 与 ${to} 不一致，请只提交 ${to}`)
+      decision[to] = decision[from]
+      delete decision[from]
+    }
+    alias('kind', 'action')
+    if (decision.action === 'resume') alias('message', 'executionGuidance')
+    if (decision.action === 'append') alias('append', 'executionGuidance')
+    if (Array.isArray(decision.experienceRefs)) decision.experienceRefs = decision.experienceRefs.map(ref => {
+      if (!ref || typeof ref !== 'object' || !('id' in ref) || 'experienceId' in ref) return ref
+      const { id, ...rest } = ref
+      return { ...rest, experienceId: id }
+    })
+    const resultOnly = snapshot.workerReplyId && snapshot.resultTaskId && !snapshot.currentInputIds.length
+    if (resultOnly && (decision.action === 'accept' || decision.action === 'approve') && (decision.taskId === undefined || decision.taskId === snapshot.resultTaskId) && Array.isArray(normalized.replies) && normalized.replies.length) {
       decision.action = 'reply'
       delete decision.taskId
-    }
-    if (decision.action === 'resume' && decision.message !== undefined) {
-      if (decision.executionGuidance !== undefined && decision.executionGuidance !== decision.message) throw Error('恢复要求不一致，请合并到 executionGuidance')
-      decision.executionGuidance = decision.message
-      delete decision.message
     }
     if (decision.action === 'answer' && decision.questionId !== undefined) {
       if (decision.questionId !== snapshot.tasks.get(String(decision.taskId))?.questionId) throw Error('问题编号与当前工单不符，请核对 taskId 后仅提交 answer')
@@ -423,6 +433,7 @@ export function bindRouterDecision(value: Record<string, unknown>, bot: RuntimeB
   }
   const { decision, ...response } = parsed.data
   const intent: Record<string, unknown> = { ...decision }
+  if (decision.action === 'start' && response.feasibility === 'assess' && decision.allowedOps.includes('read')) intent.allowedOps = decision.allowedOps.filter(op => op !== 'execute')
   let update: RuntimeCaseUpdate | undefined
   let caseDecision: RuntimeCaseDecision | undefined
   const bindCase = (caseId: string, patch?: { title?: string; goal?: string }) => {
