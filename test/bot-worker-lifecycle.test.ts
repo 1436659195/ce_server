@@ -147,7 +147,7 @@ test('先接话再派工不重复，恢复原工单可独立接话', async () =>
   let first = true
   const f = fixture(decisions, {
     routerReads: async call => {
-      if (first) await call('messages', { action: 'reply_now', params: { text: '我先核对。' } })
+      if (first) await call('reply_now', { text: '我先核对。' })
     },
     routerFinal: async () => [{ type: 'agentMessage', text: first ? '已开始。' : '我接着核对。' }],
   })
@@ -926,10 +926,11 @@ test('活动 Worker 中追加原话立即 steer；前台不等待完成，专业
   const f = fixture(decisions)
   f.send(1, '写论文 A 报告'); await waitFor(() => f.started() === 1)
   const task = f.store.tasks()[0]
-  decisions.push({ action: 'append', taskId: task.id, expectedRevision: 1, replyText: '可以，加上局限分析。' })
+  decisions.push({ action: 'append', taskId: task.id, message: '核对样本偏差', replyText: '可以，加上局限分析。' })
   f.send(2, '加一节局限分析')
   await waitFor(() => f.steers.length === 1)
   expect(f.steers[0]).toContain('加一节局限分析')
+  expect(f.steers[0]).toContain('核对样本偏差')
   expect(f.store.task(task.id)?.state).toBe('running')
   const addition = f.store.inputs(task.id)[0]
   await f.workerCall('work_consume_input', { inputId: addition.id })
@@ -956,15 +957,16 @@ test('长工具执行中追问进度进入原 Worker，答案从统一出口发�
     expect(f.sent.length).toBe(sentBeforeReport)
     const operation = await f.workerCall('project_read_file', { path: 'paper.txt' }) as { operationId: string }
     await waitFor(() => f.store.operation(operation.operationId)?.state === 'running')
-    decisions.push({ action: 'ask_worker', taskId: task.id, expectedRevision: 1, replyText: '我确认一下现在的进展。' })
-    f.send(2, '现在做到哪了？')
+    decisions.push({ action: 'ask_worker', taskId: task.id, message: '报告正文读取进度', ownerRequestedSilence: true, replyText: '我确认一下现在的进展。' })
+    f.send(2, '现在做到哪了？问清楚再回。')
     await waitFor(() => f.steers.length === 1)
     expect(inspections[0]).toMatchObject({ summaryUpdatedAt: expect.any(Number), observedAt: expect.any(Number), activeOperations: [{ id: operation.operationId, state: 'running' }] })
     const input = f.store.inputs(task.id)[0]
-    expect(input.kind).toBe('ask_worker')
+    expect(input).toMatchObject({ kind: 'ask_worker', text: '现在做到哪了？问清楚再回。', executionGuidance: '报告正文读取进度' })
     await f.workerCall('work_consume_input', { inputId: input.id })
     await f.workerCall('work_reply', { replyToInputId: input.id, text: '材料清单已核对，正文读取仍在执行，尚未开始写报告。' })
     await waitFor(() => f.sent.includes('材料清单已核对，正文读取仍在执行，尚未开始写报告。'))
+    expect(f.sent).not.toContain('我确认一下现在的进展。')
     expect(f.store.operation(operation.operationId)?.state).toBe('running')
     expect(f.store.task(task.id)?.state).toBe('running')
     expect(f.started()).toBe(1); expect(f.store.runs()[0].id).toBe(runId)

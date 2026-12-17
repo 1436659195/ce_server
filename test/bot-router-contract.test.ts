@@ -120,12 +120,22 @@ test('权限变化不自动升级快照，Worker来源由宿主绑定且禁止�
   expect(() => bind({ ...call({ action: 'reply' }), workerReplyId: 'forged' })).toThrow()
 })
 
-test('恢复要求兼容 message 和 executionGuidance，代答仅容忍匹配的冗余编号', () => {
-  for (const key of ['message', 'executionGuidance']) {
-    expect(bind(call({ action: 'resume', taskId: 't1', [key]: '改用今天的报表' })).executionGuidance).toBe('改用今天的报表')
+test('追加、追问和恢复统一用 message，兼容旧字段且拒绝歧义', () => {
+  const model = schema()
+  for (const [action, alias] of [['append','instruction'], ['ask_worker','question'], ['resume','executionGuidance']]) {
+    const decision = { action, taskId: 't1', message: '核对今天的报表' }
+    expect(model.safeParse(call(decision)).success).toBe(true)
+    expect(model.safeParse(call({ ...decision, executionGuidance: '其他' })).success).toBe(false)
+    expect(bind(call(decision))).toMatchObject({ action, taskId: 't1', expectedRevision: 2, executionGuidance: decision.message })
+    expect(bind(call({ action, taskId: 't1', [alias]: decision.message })).executionGuidance).toBe(decision.message)
+    expect(() => bind(call({ ...decision, [alias]: '其他' }))).toThrow(/不一致/)
+    expect(() => bind(call({ ...decision, message: '字'.repeat(4001) }))).toThrow()
   }
-  expect(() => bind(call({ action: 'resume', taskId: 't1', message: '先停', executionGuidance: '继续' }))).toThrow(/不一致/)
-  expect(() => bind(call({ action: 'resume', taskId: 't1', extra: true }))).toThrow(/可用字段.*executionGuidance/)
+  expect(() => bind(call({ action: 'resume', taskId: 't1', extra: true }))).toThrow(/可用字段.*message/)
+  expect(() => bind(call({ action: 'approve_directory', taskId: 't1', message: '同意' }))).toThrow()
+})
+
+test('代答仅容忍匹配的冗余编号', () => {
   expect(bind(call({ action: 'answer', taskId: 't1', questionId: 'q1', answer: '第二份' })).questionId).toBe('q1')
   expect(() => bind(call({ action: 'answer', taskId: 't1', questionId: 'q2' }))).toThrow(/编号/)
 })
@@ -159,6 +169,9 @@ test('回答必要问题或专业追问也能明确选择历史附件并要求�
 
 test('执行约束作为任务参数传递，返工意见与版本由宿主绑定', () => {
   const snapshot = {...bindings(), workerReplyId:'source', workerSource:{worker:true,files:false}}
+  const revision = { action: 'revise', taskId: 't1', message: '核对空输入用例' }
+  expect(bind(call(revision), snapshot)).toMatchObject({ feedback: revision.message, workerReplyId: 'source' })
+  expect(() => bind(call({ ...revision, feedback: '无须核对' }), snapshot)).toThrow(/不一致/)
   expect(bind(call({action:'revise',taskId:'t1',feedback:'原需求缺少局限分析',executionGuidance:'保留原始引用'}),snapshot)).toMatchObject({action:'revise',taskId:'t1',expectedRevision:2,workerReplyId:'source',executionGuidance:'保留原始引用',feedback:'原需求缺少局限分析'})
   for (const action of ['append','ask_worker','answer']) expect(bind(call({action,taskId:'t1',executionGuidance:'本次结论保留原始引用'})).executionGuidance).toBe('本次结论保留原始引用')
   expect(()=>bind(call({action:'append',taskId:'t1',executionGuidance:'字'.repeat(4001)}))).toThrow()
@@ -223,6 +236,7 @@ test('mixed human and Bot history retains actual authors and group members in Ro
 })
 
 test('routerTools and routerInstructions prune legacy chat, group-only, and disabled proactive surfaces cleanly', () => {
+  expect(router.ROUTER_TOOLS.find(t => t.name === 'reply_now')?.inputSchema.required).toEqual(['text'])
   const soloTools = router.routerTools({ hasMessaging: true, hasGroups: false, proactiveEnabled: false, isProactiveTurn: false }).flatMap(t => (t.inputSchema.properties as any)?.action?.enum ?? [t.name])
   expect(soloTools).toContain('msg_read')
   expect(soloTools).not.toContain('chat_read')
