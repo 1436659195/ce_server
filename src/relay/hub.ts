@@ -110,9 +110,9 @@ export class Hub {
     const next = new Federation(config, groups, socket => {
       const mobile = this.mobiles?.get(socket)
       if (mobile) return { role: 'phone', id: mobile }
-      const actor = this.wsMeta.get(socket)
+      const actor = this.identity(socket)
       if (actor?.role === 'phone' && actor.phoneId) return {role: 'phone', id: actor.phoneId}
-      if (actor?.role === 'cli' && actor.cid) return {role: 'cli', id: actor.cid, phones: [...(this.sessions.get(actor.sid)?.phones.values() ?? [])]}
+      if (actor?.role === 'cli' && actor.cid) return {role: 'cli', id: actor.cid, phones: this.owners(actor.sid)}
     }, (socket, env) => {
       if (env.op === 'group-control-get' && this.messagingEvents?.handle(socket, env)) return
       groups.handle(socket, JSON.stringify(env))
@@ -138,6 +138,17 @@ export class Hub {
   }
 
   mobileReady(socket: RelayWS) { this.mobiles?.ready(socket) }
+  private account = new WeakMap<RelayWS, string>()
+  private identity(socket: RelayWS) {
+    const meta = this.wsMeta.get(socket)
+    const owner = this.account.get(socket)
+    return owner && meta ? { ...meta, phoneId: owner } : meta
+  }
+
+  private owners(sid: string) {
+    return Array.from(this.sessions.get(sid)?.phones ?? [], ([socket, id]) => this.account.get(socket) ?? id)
+  }
+
   private wsMeta = new Map<RelayWS, { sid: string; role: 'cli' | 'phone' | 'guest'; connectionId:string;phoneId?: string; cid?: string; groupId?: string }>()
   private cidToEntry = new Map<string, PersistEntry>()
   private cidBySid = new Map<string, string>()
@@ -160,7 +171,7 @@ export class Hub {
     const messagingControl=statePath?(control??new MessagingControl(this.localControl=new LocalSqliteControlStore(`${statePath}.control.sqlite`))):undefined
     this.custody = statePath ? new RelayCustodyController(`${statePath}.messaging.sqlite`,{
       meta:socket=>{
-        const connection=this.wsMeta.get(socket)
+        const connection=this.identity(socket)
         if(!connection)return undefined
         const sessionDeviceId = connection.role === 'phone' ? this.cidBySid.get(connection.sid) : undefined
         return {...connection,sessionDeviceId}
@@ -185,7 +196,7 @@ export class Hub {
               const foreign = this.federation?.actors.get(ws)
               if (foreign) return foreign.role === 'cli' && !!foreign.phones?.includes(ownerId)
               const meta = this.wsMeta.get(ws)
-              return meta?.role === 'cli' && [...(this.sessions.get(meta.sid)?.phones.values() ?? [])].includes(ownerId)
+              return meta?.role === 'cli' && this.owners(meta.sid).includes(ownerId)
             },
             signedState: roomId => this.messagingEvents!.control.room(roomId),
             meta: ws => this.groupMeta(ws),
@@ -220,7 +231,7 @@ export class Hub {
     this.messagingEvents=this.groups?new RelayMessagingEventsController({path:`${statePath}.events.sqlite`,control:messagingControl,ctx:{
       meta:socket=>this.groupMeta(socket),
       send:(socket,envelopeJson)=>{try{socket.send(JSON.stringify({type:FrameType.GroupFrame,payload:Buffer.from(envelopeJson).toString('base64')}))}catch{}},
-      ownsRoom:(socket,roomId)=>{const meta=this.wsMeta.get(socket);return meta?.role==='phone'&&!!meta.phoneId&&this.groups!.ownsRoom(meta.phoneId,roomId)},
+      ownsRoom:(socket,roomId)=>{const meta=this.identity(socket);return meta?.role==='phone'&&!!meta.phoneId&&this.groups!.ownsRoom(meta.phoneId,roomId)},
       isMember:(socket,roomId,memberId)=>this.groups!.connectionIsMember(socket,roomId,memberId),
       roomState:roomId=>this.groups!.controlRoomState(roomId),
       hydrateEvent:(ownerId,roomId,eventId,digest)=>this.custody!.readPublished(ownerId,roomId,eventId,digest),
@@ -235,7 +246,7 @@ export class Hub {
     const mobile = this.mobiles?.get(socket)
     if (mobile) return { role: 'phone' as const, phoneId: mobile }
     const foreign = this.federation?.actors.get(socket)
-    if (!foreign) return this.wsMeta.get(socket)
+    if (!foreign) return this.identity(socket)
     return foreign.role === 'cli' ? { role: 'cli' as const, cid: foreign.id } : { role: 'phone' as const, phoneId: foreign.id }
   }
   onPong(socket:RelayWS):void { if(!this.closed)this.custody?.touch(socket) }
@@ -442,6 +453,20 @@ export class Hub {
     }
     const meta = this.wsMeta.get(src)
     if (!meta) return
+    if (meta.role === 'cli' && data.startsWith('{"type":"mori-route",')) {
+      const { id, owner } = JSON.parse(data)
+      for (const [socket, route] of this.sessions.get(meta.sid)?.phones ?? []) {
+        if (route !== id) continue
+        if (owner === null) {
+          this.onClose(socket)
+          socket.close?.(1008, 'device revoked')
+        } else if (/^pc_[a-f0-9]{64}$/.test(id) && typeof owner === 'string' && /^[\w-]{8,128}$/.test(owner) && !reservedMobileId(owner)) {
+          this.account.set(socket, owner)
+          socket.send('{"type":"mori-ready"}')
+        }
+      }
+      return
+    }
     this.custody?.touch(src)
     // 群聊帧(GroupFrame=9):信封明文,委托 GroupRegistry(正文密文,本层不解析)。
     // 置于 session 路由之前:群跨 session,不走 phone↔ce 隧道。
@@ -449,6 +474,7 @@ export class Hub {
       try {
         const frame = decodeFrame(new TextEncoder().encode(data))
         if (frame.type === FrameType.GroupFrame) {
+          if (meta.role === 'phone' && meta.phoneId?.startsWith('pc_') && !this.account.has(src)) return
           const envelopeJson = new TextDecoder().decode(frame.payload)
           const envelope = JSON.parse(envelopeJson)
           if (this.federation?.route(src, envelope)) return

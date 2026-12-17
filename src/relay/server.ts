@@ -3,6 +3,7 @@ import { createServer as createHttpsServer } from 'node:https'
 import { readFileSync } from 'node:fs'
 import type { Socket } from 'node:net'
 import { WebSocketServer, WebSocket } from 'ws'
+import { DeviceLinks } from './device-link'
 import { Hub, type RelayWS } from './hub'
 import { randomUUID } from 'node:crypto'
 import { connectionEvent, connectionError } from '../shared/connection-diagnostics'
@@ -351,7 +352,7 @@ export function createRelayServer(
   // 注册限流:每 IP 每分钟上限,防匿名 cid 刷爆 cidToEntry/state(正常 ce 重连复用 cid,远低于上限)。
   const REGISTER_MAX = 20
   const registerHits = new Map<string, { t: number; n: number }>()
-  const allowRegister = (ip: string): boolean => {
+  const allowRegister = (ip: string, limit = REGISTER_MAX): boolean => {
     const now = Date.now()
     const e = registerHits.get(ip)
     if (!e || now - e.t > 60_000) {
@@ -359,7 +360,7 @@ export function createRelayServer(
       return true
     }
     e.n++
-    return e.n <= REGISTER_MAX
+    return e.n <= limit
   }
 
   // 雇佣码防爆破(Pachat 入口同款):错码 3 次/IP → 锁 24h。内存态(v1 取舍:relay 重启清零,
@@ -376,6 +377,7 @@ export function createRelayServer(
 
   // 心跳默认值(生产 30s/2;测试经 opts.heartbeat 注入小值)
   const hb = opts?.heartbeat ?? { intervalMs: 30_000, maxMissed: 2 }
+  const links = new DeviceLinks()
   const contexts = new WeakMap<WebSocket, Record<string, unknown>>()
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
@@ -396,6 +398,11 @@ export function createRelayServer(
     startHeartbeat(ws)
     const path = u.pathname.replace(/\/+$/, '') // 去尾斜杠:'/' → ''
     const token = u.searchParams.get('token') ?? ''
+    if (path.startsWith('/link/')) {
+      context.role = 'device-link'
+      if (!allowRegister('link:' + req.socket.remoteAddress, 120)) return ws.close(1013, 'busy')
+      return links.accept(ws, path)
+    }
     if (path.startsWith('/federation/')) {
       if (!hub.federation) return ws.terminate()
       return hub.federation.accept(ws, path.slice('/federation/'.length))

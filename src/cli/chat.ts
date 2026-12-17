@@ -103,7 +103,7 @@ type BotRetireResult = { ok: boolean; data?: { retired: true; purged?: true; dmG
 export interface AgentRec {
   importedBy?: string
   /** 新 BOT 与来源 Agent 的运行上下文分离；legacy join 不设置此标记。 */
-  bot?: { id?: string; sourceSessionId: string; executionSessions?: BotExecutionSession[]; computers?: StoredRemoteComputer[]; dmGroupId?: string; policy?: StoredBotPolicy; onboarding?: DigitalPersonState; retirement?: BotRetirement }
+  bot?: { id?: string; sourceSessionId: string; executionSessions?: BotExecutionSession[]; computers?: StoredRemoteComputer[]; dmGroupId?: string; policy?: StoredBotPolicy; lost?: boolean; archives?: { roomId: string; owner: string }[]; onboarding?: DigitalPersonState; retirement?: BotRetirement }
   platform?: string
   cwd?: string
   joinedAt: number
@@ -170,7 +170,12 @@ export interface ChatMsg {
 /** RPC 式群操作的默认超时(relay 未应答 → 报错不挂死 CLI)。 */
 const RPC_TIMEOUT_MS = 10_000
 
+export interface RecoveryRequest {
+  op: string; botId?: string; code?: string; groupId?: string; cursor?: string; index?: number
+}
+
 export interface ChatHubOpts {
+  allowRecovery?: (old: string, next: string) => boolean
   answerGuest?: typeof answerGuest
   messagingHost?: MessagingHost
   primaryRelayUrl?: string
@@ -334,9 +339,98 @@ export class ChatHub {
     await bridge?.close()
   }
 
+  private recovering = new Set<string>()
+
+  async recover(owner: string, sources: string[], request: RecoveryRequest): Promise<{ ok: boolean; data?: unknown; error?: string }> {
+    const candidates = Object.entries(this.state.agents).filter(([, rec]) =>
+      rec.bot?.id && rec.bot.policy && !rec.bot.retirement && sources.includes(rec.bot.policy.ownerPhoneId) &&
+      !this.messenger.store.setting('move-frozen:' + rec.bot.id))
+    if (request.op === 'freeze') {
+      for (const [name, rec] of candidates) {
+        const bot = rec.bot!, id = bot.id!
+        if (!bot.lost) {
+          bot.lost = true
+          this.opts.onBotPolicyChanged?.(name)
+          this.save(true)
+        }
+        await this.runtime?.stopBot(id)
+        this.messenger.authority.revokeAccount(id)
+        const account = this.messenger.store.account(id)
+        if (!account || account.disabled) continue
+        const rooms = this.messenger.identity(id).groups
+        this.messenger.store.transaction(() => {
+          for (const m of this.messenger.store.memberships(id)) this.messenger.store.setMembership({ ...m, active: false })
+          this.messenger.store.saveSetting('bindings:' + id, {})
+          this.messenger.store.saveSetting('join-intents:' + id, [])
+        })
+        for (const gid of Object.keys(rooms)) this.registerBotConversation(rec, gid)
+      }
+      return { ok: true }
+    }
+    const { botId, groupId, code } = request
+    if (request.op === 'account.candidates') return { ok: true, data: candidates.flatMap(([name, rec]) =>
+      rec.bot?.lost ? [{ name, botId: rec.bot.id }] : []) }
+    const existing = botId && this.resolveBot(botId)?.bot
+    if (request.op === 'account.archive') {
+      if (!existing || existing.id !== botId || existing.lost || existing.retirement || existing.policy?.ownerPhoneId !== owner) throw new Error('无权读取旧私聊')
+      const archive = existing.archives?.[request.index ?? 0]
+      if (!archive) return { ok: true, data: { items: [] } }
+      const page = this.messenger.store.read(botId, archive.roomId, { limit: 60, cursor: request.cursor })
+      const items = page.items.flatMap(m => m.revokedAt || m.application || !m.text ? [] : [{ text: m.text, ts: m.timestamp, self: m.authorAccountId === archive.owner || m.authorMemberId === archive.owner }])
+      return { ok: true, data: { items, cursor: page.cursor, more: existing.archives!.length > (request.index ?? 0) + 1 } }
+    }
+    if (request.op !== 'account.recover' || !botId || !groupId || !code || !owner) throw new Error('找回请求不完整')
+    if (existing && existing.id === botId && !existing.lost && existing.policy?.ownerPhoneId === owner && existing.dmGroupId === groupId) return { ok: true }
+    const target = candidates.find(([, r]) => r.bot?.id === botId)
+    if (!target || !target[1].bot?.lost || this.recovering.has(botId)) throw new Error('请在电脑上确认由这台新手机找回数字人')
+    const [name, rec] = target, bot = rec.bot!, policy = bot.policy!
+    const old = this.messenger.store.account(botId)
+    if (!old || old.disabled || old.ownerId !== policy.ownerPhoneId) throw new Error('原数字人归属不匹配')
+    this.recovering.add(botId)
+    try {
+      const response = await this.rpc('group-join', undefined, { inviteCode: code, member: {
+        name, botId, ownerPhoneId: owner, protocol: 2, platform: rec.platform, machineId: this.opts.cid,
+        pubKey: Buffer.from(this.opts.pubKey).toString('base64'),
+      } })
+      if (!response.ok) throw new Error(response.error?.message || '新会话连接失败')
+      const data = response.data as { groupId: string; snapshot: import('../shared/group').GroupSnapshot }
+      const { meta, members } = data.snapshot
+      const member = members.find(m => !m.human && m.machineId === this.opts.cid && m.name === name)
+      if (!member || data.groupId !== groupId || meta.createdBy !== owner || members.length !== 2 ||
+          !members.some(m => m.human && !m.guest && m.phoneId === owner) || bot.retirement || rec.bot !== bot ||
+          !this.opts.allowRecovery?.(policy.ownerPhoneId, owner)) {
+        if (member) void this.rpc('group-leave', data.groupId, { memberId: member.memberId }).catch(() => undefined)
+        throw new Error('请在新手机建立独立私聊，并在电脑上确认找回')
+      }
+      const previous = rec.groups
+      const archives = bot.archives ?? []
+      rec.bot = {
+        ...bot, lost: false, dmGroupId: groupId, computers: [],
+        archives: bot.dmGroupId ? [{ roomId: bot.dmGroupId, owner: policy.ownerPhoneId }, ...archives] : archives,
+        policy: { ...policy, ownerPhoneId: owner, revision: policy.revision + 1,
+          permissions: { ...policy.permissions, commanders: 'owner', allowedPhoneIds: [] } },
+      }
+      rec.groups = { [groupId]: { memberId: member.memberId, groupName: meta.name, lastReadSeq: 0 } }
+      try {
+        this.messenger.store.transaction(() => {
+          this.messenger.store.upsertAccount({ ...old, ownerId: owner })
+          this.messenger.importBinding(botId, groupId, { memberId: member.memberId, meta, members, active: true, groupName: meta.name })
+          this.save(true)
+        })
+      } catch (e) {
+        rec.bot = bot
+        rec.groups = previous
+        throw e
+      }
+      this.registerBotConversation(rec, groupId)
+      this.opts.onBotPolicyChanged?.(name)
+      return { ok: true }
+    } finally { this.recovering.delete(botId) }
+  }
+
   digitalPersonActive(id: string): boolean {
     const rec = this.resolveBot(id)
-    return !!rec?.bot && !rec.bot.retirement && (!rec.bot.onboarding || rec.bot.onboarding.status === 'ready') && !this.executorUnbindings.has(id) && !this.messenger.store.setting(`move-frozen:${rec.bot.id}`)
+    return !!rec?.bot && !rec.bot.lost && !rec.bot.retirement && (!rec.bot.onboarding || rec.bot.onboarding.status === 'ready') && !this.executorUnbindings.has(id) && !this.messenger.store.setting(`move-frozen:${rec.bot.id}`)
   }
 
   /** 本机权威 Bot 信息；显示名仅用于首次定位，持久 ID 不随名字改变。 */
@@ -345,6 +439,7 @@ export class ChatHub {
     if (!entry) throw new Error('找不到本地 Bot')
     const [name, rec] = entry; const policy = rec.bot?.policy
     if (!rec.bot || rec.bot.retirement || !policy || !rec.cwd) throw new Error('Bot 未配置 owner 权限或已注销')
+    if (rec.bot.lost) throw Error('数字人等待新手机找回')
     if (this.messenger.store.setting(`move-frozen:${rec.bot.id}`)) throw Error('数字人已迁移或正在迁移')
     if (!rec.bot.id) { rec.bot.id = randomUUID(); this.save(true) }
     return { botId: rec.bot.id, name, groupId: rec.bot.dmGroupId ?? Object.keys(this.groupsOf(rec))[0], ownerPhoneId: policy.ownerPhoneId, sourceCwd: rec.cwd, directory: resolveBotDirectory(rec.cwd, policy.permissions), permissions: fullAccessPermissions(policy.permissions), policyRevision: policy.revision, commandSandbox: false, workerAccessMode: 'full-access', platform: rec.platform ?? 'claude' , ...(rec.bot.computers?.length ? { computers: rec.bot.computers.map(c => ({ ...(c.collaboration ? { collaboration: c.collaboration } : {}), id: c.id, label: c.label, directory: c.directory, directoryAbs: c.directoryAbs, ...(c.platform ? { platform: c.platform } : {}) })) } : {}) }
@@ -1274,6 +1369,7 @@ export class ChatHub {
   }
 
   private botCommander(rec: AgentRec, gid: string, memberId: string): boolean {
+    if (rec.bot?.lost) return false
     const policy = rec.bot?.policy
     const member = this.groupsOf(rec)[gid]?.botMembers?.find(row => row.memberId === memberId)
     if (!policy || !member?.phoneId || member.human !== true || member.guest) return false

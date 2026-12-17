@@ -24,6 +24,7 @@ export class MobileDevices {
     chmodSync(path, 0o600)
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS devices(root TEXT,device TEXT,certificate TEXT,revoked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(root,device));
+      CREATE TABLE IF NOT EXISTS revocations(root TEXT,device TEXT,signature TEXT,PRIMARY KEY(root,device));
       CREATE TABLE IF NOT EXISTS mailbox(root TEXT,recipient TEXT,sender TEXT,id TEXT,ct TEXT,created INTEGER,PRIMARY KEY(root,recipient,sender,id));
       CREATE INDEX IF NOT EXISTS mailbox_expiry ON mailbox(created);
     `)
@@ -47,9 +48,12 @@ export class MobileDevices {
     return this.db.query<DeviceRow, [string, string]>('SELECT * FROM devices WHERE root=? AND device=?').get(root, device)
   }
 
-  private disconnect(ws: RelayWS, key: string, reason: string) {
+  private disconnect(ws: RelayWS, key: string, reason: string, root?: string) {
     this.detach(ws)
-    if (reason === 'device revoked') send(ws, { type: 'device-revoked', deviceKey: key })
+    if (root) {
+      const proof = this.db.query<{ signature: string }, string[]>('SELECT signature FROM revocations WHERE root=? AND device=?').get(root, key)
+      send(ws, { type: 'device-revoked', deviceKey: key, signature: proof?.signature })
+    }
     ws.close?.(1008, reason)
   }
 
@@ -59,7 +63,7 @@ export class MobileDevices {
     const { rootKey, deviceKey, certificate } = c
     if (certificate) {
       if (this.device(rootKey, deviceKey)?.revoked) {
-        this.disconnect(ws, deviceKey, 'device revoked')
+        this.disconnect(ws, deviceKey, 'device revoked', rootKey)
         return
       }
       this.db.query(`INSERT INTO devices(root,device,certificate) VALUES(?,?,?)
@@ -133,11 +137,12 @@ export class MobileDevices {
     if (type === 'device-revoke') {
       if (root !== sender || !signed(root, JSON.stringify(['mori-revoke-v1', root, to]), signature)) return 'root signature required'
       this.db.transaction(() => {
+        this.db.query('INSERT OR REPLACE INTO revocations VALUES(?,?,?)').run(root, to, String(signature))
         this.db.query('INSERT INTO devices(root,device,revoked) VALUES(?,?,1) ON CONFLICT(root,device) DO UPDATE SET revoked=1').run(root, to)
         this.db.query('DELETE FROM mailbox WHERE root=? AND (recipient=? OR sender=?)').run(root, to, to)
       })()
       for (const peer of this.roots.get(root) ?? []) {
-        if (this.connections.get(peer)?.deviceKey === to) this.disconnect(peer, to, 'device revoked')
+        if (this.connections.get(peer)?.deviceKey === to) this.disconnect(peer, to, 'device revoked', root)
       }
       this.broadcast(root)
       return

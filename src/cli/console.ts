@@ -27,6 +27,7 @@ interface PairedPhone {
   workspaceId?: string
 }
 interface State {
+  recoveries?: { id: string; target?: string }[]
   running: boolean; pid: number; version: string; relay: string; workdir: string
   ptyHost?: { ok: boolean; pid?: number; platform?: string; terminalCount?: number }
   pairingMode: string; pin: string; phones: { id: string; name: string }[]; paired: PairedPhone[]
@@ -647,6 +648,8 @@ async function whitelist(d: DaemonInfo): Promise<Notice | null> {
       lines.push(`${C.cyan}[${i}]${C.reset} ${C.bold}${p.name || '(未命名设备)'}${C.reset} ${kindTag} ${badge}${wsTag}  ${C.dim}${when}${C.reset}`)
     })
     lines.push('')
+    for (const [i, r] of (st.recoveries ?? []).entries()) lines.push(`丢失手机 L${i} · ${r.id.slice(-6)}${r.target ? ' → ' + r.target.slice(-6) : ''}`)
+    lines.push('输入 lost 手机序号 挂失，输入 recover 旧序号 新序号 允许找回数字人')
     lines.push(`${C.dim}操作：输入序号解绑（如 1）；输入 m 源序号 目标序号 共享工作区（如 m 1 0）${C.reset}`)
   }
   const card = renderCard({
@@ -664,6 +667,20 @@ async function whitelist(d: DaemonInfo): Promise<Notice | null> {
   const input = await prompt(`${C.cyan}输入操作（直接回车返回）: ${C.reset}`)
   if (!input) return null
 
+  const loss = /^lost (\d+)$/i.exec(input)
+  const recovery = /^recover L?(\d+) (\d+)$/i.exec(input)
+  if (loss || recovery) {
+    const target = st.paired[Number(recovery?.[2] ?? loss?.[1])]
+    const old = st.recoveries?.[Number(recovery?.[1])]
+    if (!target || (recovery && !old)) return { kind: 'err', text: '请核对设备序号' }
+    const action = recovery ? '授权这台新手机找回数字人' : '解绑丢失手机，保留数字人并更新 PIN'
+    if ((await prompt(action + ' · ' + target.id.slice(-6) + ' [y/N] ')).toLowerCase() !== 'y') return null
+    const result = await api<{ ok: boolean; error?: string }>(d, recovery ? '/control/recover' : '/control/unpair', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(recovery ? { from: old!.id, to: target.id } : { phoneId: target.id, lost: true }),
+    })
+    return result.ok ? { kind: 'ok', text: recovery ? '请在新手机「身份与设备」中找回数字人' : '已挂失，请绑定新手机' } : { kind: 'err', text: result.error || '操作失败' }
+  }
   const mergeMatch = /^m\s+(\d+)\s+(\d+)$/i.exec(input)
   if (mergeMatch) {
     const src = st.paired[Number(mergeMatch[1])]
