@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createSdkMcpServer, query, tool, type Options as SDKOptions, type Query, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { z } from 'zod/v4'
 import { CodexToolOutput, type CodexActiveTurn, type CodexToolCall, type CodexToolSpec, type CodexTurn } from './codex'
@@ -12,9 +12,23 @@ import { cliVersion, compatibilityKey, rememberCompatible, requireCliOptions, Ru
 function claudeFailure(message: Extract<SDKMessage, { type: 'result' }>) {
   if (message.subtype !== 'success') return runtimeFailure('Claude Code', message.errors?.join('\n'))
   const status = message.api_error_status
-  if (status === 403) return runtimeFailure('Claude Code', '', 'Claude Code 请求被拒绝，请核对模型访问权限')
-  if (status === 404) return runtimeFailure('Claude Code', '', 'Claude Code 找不到模型或接口，请核对模型名称和服务地址')
-  return runtimeFailure('Claude Code', status === 401 || status === 429 ? String(status) : message.result)
+  return runtimeFailure('Claude Code', status && [401, 403, 404, 429].includes(status) ? String(status) : message.result)
+}
+
+export const useClaudeUserSettings = (env = process.env) => env.CE_CLAUDE_USER_SETTINGS !== '0'
+
+function claudeEnvironment() {
+  const env: NodeJS.ProcessEnv = { ...process.env, CLAUDECODE: undefined }
+  if (env.CLAUDE_CONFIG_DIR) env.CLAUDE_CONFIG_DIR = resolve(env.CLAUDE_CONFIG_DIR)
+  return env
+}
+
+function controlledOptions(guest = false) {
+  return {
+    settingSources: !guest && useClaudeUserSettings() ? ['user'] : [],
+    tools: [], allowedTools: [], strictMcpConfig: true, skills: [], agents: {}, plugins: [],
+    settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} },
+  } satisfies Partial<SDKOptions>
 }
 
 interface Options {
@@ -70,9 +84,7 @@ export class ClaudeRuntime {
     const abortController = new AbortController()
     const client = query({ prompt, options: {
       cwd, pathToClaudeCodeExecutable: executable, abortController, persistSession: false,
-      tools: [], settingSources: ['user'], strictMcpConfig: true, skills: [], agents: {}, plugins: [],
-      settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} },
-      env: { ...process.env, CLAUDECODE: undefined }, stderr: () => {},
+      ...controlledOptions(), env: claudeEnvironment(), stderr: () => {},
     } })
     const timer = setTimeout(() => abortController.abort(), 6000)
     try { return await client.supportedModels() }
@@ -202,7 +214,7 @@ export class ClaudeRuntime {
       this.conversation = (this.options.query ?? query)({ prompt: this.inputs, options: {
         cwd: this.options.cwd, pathToClaudeCodeExecutable: this.executable, abortController: this.abort,
         ...(fullAccess ? { tools: { type: 'preset' as const, preset: 'claude_code' as const }, settingSources: ['user', 'project', 'local'] as SDKOptions['settingSources'], sandbox: { enabled: false } }
-          : { tools: [], allowedTools: [], settingSources: !this.options.guest && process.env.CE_CLAUDE_USER_SETTINGS === '1' ? ['user'] : [], strictMcpConfig: true, skills: [], agents: {}, plugins: [], settings: { disableAllHooks: true, autoMemoryEnabled: false, enabledPlugins: {} } }),
+          : controlledOptions(this.options.guest)),
         mcpServers: { ce_runtime: createSdkMcpServer({ name: 'ce_runtime', version: '1', tools }) },
         canUseTool: async (name, input) => this.initVerified && (fullAccess || allowed.has(name)) && !!this.active && !this.closing && !this.active.interrupted
           ? { behavior: 'allow', updatedInput: input } : { behavior: 'deny', message: '数字人只能使用当前宿主明确授权的工具' },
@@ -210,8 +222,7 @@ export class ClaudeRuntime {
         systemPrompt: fullAccess ? { type: 'preset', preset: 'claude_code', append: thread.instructions } : thread.instructions, ...(thread.resume ? { resume: thread.id } : { sessionId: thread.id }),
         persistSession: !thread.ephemeral, model: this.options.model, effort: this.options.effort === 'auto' ? undefined : (this.options.effort ?? 'low') as SDKOptions['effort'],
         includePartialMessages: true, extraArgs: { 'replay-user-messages': null },
-        env: { ...process.env, TMPDIR: temporaryDirectory, TMP: temporaryDirectory, TEMP: temporaryDirectory,
-          CLAUDECODE: undefined, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' },
+        env: { ...claudeEnvironment(), TMPDIR: temporaryDirectory, TMP: temporaryDirectory, TEMP: temporaryDirectory, CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: 'false' },
         stderr: () => { /* SDK stderr may contain auth configuration; do not forward it. */ },
       } })
     } catch (error) { this.removeTemporaryDirectory(); throw error }
@@ -223,6 +234,9 @@ export class ClaudeRuntime {
     try {
       for await (const message of conversation) {
         if (this.closing) break
+        if (message.type === 'system' && message.subtype === 'api_retry' && message.attempt >= 2 && allowed.has('mcp__ce_runtime__ce_runtime_check') && [401, 403, 404].includes(message.error_status ?? 0)) {
+          throw runtimeFailure('Claude Code', String(message.error_status))
+        }
         if (message.type === 'system' && message.subtype === 'init') {
           if (message.session_id !== thread.id || !Array.isArray(message.tools) || (this.options.accessMode !== 'full-access' && message.tools.some(name => !allowed.has(name)))) throw new RuntimeCompatibilityError('CC 运行环境包含未授权工具或会话不匹配')
           if ([...allowed].some(name => !message.tools.includes(name))) throw new RuntimeCompatibilityError(`Claude Code ${this.version} 未提供必要宿主工具，不能开始数字人工作`)

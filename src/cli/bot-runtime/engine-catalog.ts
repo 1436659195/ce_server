@@ -1,7 +1,7 @@
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { botCliAvailable } from '../bot-cli'
-import { ClaudeRuntime } from './claude'
+import { ClaudeRuntime, useClaudeUserSettings } from './claude'
 import { CodexAppServer } from './codex'
 import { efforts, modelId } from './engines'
 import type { Effort, RuntimeEngine } from './types'
@@ -34,7 +34,7 @@ export async function engineModels(engine: RuntimeEngine, dir: string, live?: Aw
   }
   let model: string | undefined
   if (engine === 'claude') {
-    const config = await read(join(dir,'settings.json'))
+    const config = useClaudeUserSettings(env) ? await read(join(dir,'settings.json')) : {}
     const configured = (key: string) => env[key] ?? config.env?.[key]
     const allowed = config.availableModels
     model = config.model || configured('ANTHROPIC_MODEL')

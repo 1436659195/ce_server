@@ -47,6 +47,14 @@ test('Claude honors user restrictions, model aliases and models without adjustab
   expect((await engineModels('claude',dir,rows,{})).models).toEqual([])
 })
 
+test('Claude 显式隔离时列表只采用后台环境与 CLI 提供的模型',async()=>{
+  const dir=temp()
+  await Bun.write(join(dir,'settings.json'),JSON.stringify({model:'ignored',env:{ANTHROPIC_MODEL:'other',ANTHROPIC_AUTH_TOKEN:'private'}}))
+  const result=await engineModels('claude',dir,[],{CE_CLAUDE_USER_SETTINGS:'0',ANTHROPIC_MODEL:'daemon'})
+  expect(result.models.map(m=>m.id)).toEqual(['daemon'])
+  expect(result.model).toBe('daemon')
+})
+
 test('missing engines are omitted and concurrent device requests share discovery',async()=>{
   const missing=join(temp(),'missing')
   const get=engineCatalog({claude:missing,codex:missing})
