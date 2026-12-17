@@ -2314,7 +2314,7 @@ export class BotRuntimeService {
       if (!source || source.caseId !== d.caseId || !workSession(source, room) || source.state !== 'completed' || (head.conversationId ?? room) !== room) continue
       const state = this.store.sessionState(botId, sessionKey(head))
       if (state.archived || state.successor || head.state === 'unknown' || !this.taskVisible(source, room)) continue
-      if (candidate) throw Error('此卷宗有多条工作会话，请指定 resumeSessionFrom 或为独立工作设置 freshSession')
+      if (candidate) throw Error('此卷宗有多条工作会话，请指定 dossier.resumeSessionFrom 或为独立工作设置 freshSession')
       candidate = head
       if (manual) {
         if (manual.mode === 'restart') this.store.saveSessionState(botId, sessionKey(head), { ...state, restart: true })
