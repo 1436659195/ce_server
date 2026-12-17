@@ -88,6 +88,17 @@ test('摘要披露的已完成工单可以在原卷宗续接，不授予改动�
   expect(() => bind(call({ action: 'stop', taskId: 'job2' }), snapshot)).toThrow(/披露/)
 })
 
+test('模型仅可在原卷宗中指定续接会话，旧字段和新字段不得冲突', () => {
+  const start = { action: 'start', goal: '复查', delivery: 'chat', allowedOps: ['read'] }
+  const dossier = { kind: 'existing', caseId: 'case-a', relation: 'next_step', reason: '继续', resumeSessionFrom: 't1' }
+  const independent = { kind: 'new', title: '项目检查', object: '报表', goal: '检查', reason: '独立事项' }
+  expect(schema().safeParse(call({ ...start, dossier })).success).toBe(true)
+  expect(bind(call({ ...start, dossier }))).toMatchObject({ caseId: 'case-a', resumeSessionFrom: 't1' })
+  expect(() => bind(call({ ...start, dossier, resumeSessionFrom: 't2' }))).toThrow(/不一致/)
+  expect(() => bind(call({ ...start, dossier: independent, resumeSessionFrom: 't1' }))).toThrow(/新卷宗.*resumeSessionFrom/)
+  expect(() => bind(call({ ...start, dossier: { ...independent, resumeSessionFrom: 't1' } }))).toThrow()
+})
+
 test('工单与问题只绑定本轮已披露快照，不能凭空引用其他任务', () => {
   expect(bind(call({ action: 'ask_worker', taskId: 't1' }))).toMatchObject({ action: 'ask_worker', taskId: 't1', expectedRevision: 2, policyRevision: 3 })
   expect(bind(call({ action: 'answer', taskId: 't1' }))).toHaveProperty('questionId', 'q1')
