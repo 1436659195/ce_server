@@ -1909,10 +1909,10 @@ export class BotRuntimeService {
               try { decision = bindRouterDecision(call.arguments, this.opts.getBot(botId), bindings) }
               catch (error) { diagnostic.decision(call.arguments, decisionOrigin, 'validation', false, error); throw error }
               const dispatch = ownerTurn && (decision.action === 'start' || decision.action === 'resume')
-              if (dispatch && decision.ownerRequestedSilence) {
+              if (ownerTurn && decision.ownerRequestedSilence && (dispatch || decision.action === 'append' || decision.action === 'ask_worker')) {
                 decision.replies = []
                 decision.replyText = ''
-              } else if (earlyReply && !workerMessage && decision.replies[0] === earlyReply.text && this.store.replyRecord(earlyReply.id)?.state === 'sent') {
+              } else if (earlyReply && !workerMessage && decision.replies[0] === earlyReply.text && this.store.replyRecord(earlyReply.id)?.attemptedAt !== undefined) {
                 decision.replies.shift()
                 decision.replyText = decision.replies.join('')
               }
