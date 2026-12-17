@@ -1,6 +1,7 @@
 import { MessageChannel, type MessagePort, Worker, parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { Controllers } from './controllers'
 import { loadPaired } from './pairing'
 import { createMemoryEmbedding } from './bot-runtime/memory-retrieval'
 import { ChatHub, type ChatHubOpts, type GroupAgentRunner } from './chat'
@@ -26,6 +27,7 @@ interface Launch {
 type Host = Required<NonNullable<ChatHubOpts['localCollaborationProvider']>> & GroupAgentRunner & Required<Pick<ChatHubOpts, 'sendEnvelope' | 'rosterSessions'>>
 type LocalRequest = { url: string; method: string; headers: [string,string][]; body?: ArrayBuffer }
 type Consumer = {
+  recover: ChatHub['recover']
   authorize(owner: string): void
   endpoint(value: string): void
   envelope(env: Parameters<ChatHub['onEnvelope']>[0]): void
@@ -80,6 +82,7 @@ async function createConsumer({cid, identity, root, relayUrl, claudeBin, enabled
   })
   const chatHub: ChatHub = new ChatHub({
     messagingHost,
+    allowRecovery: (old, next) => new Controllers(join(directory, 'mori-controllers.json'), '').sources(next).includes(old),
     primaryRelayUrl: relayUrl,
     cid,
     privKey: identity.privateKey,
@@ -152,6 +155,7 @@ async function createConsumer({cid, identity, root, relayUrl, claudeBin, enabled
   const streams = new Map<number, Pick<ReadableStreamDefaultReader<Uint8Array>, 'read' | 'cancel'>>()
   const dispatchDomainRpc = createDomainRpcRouter({ chatHub, claudeExecutable: claudeBin ?? undefined })
   return {
+    recover: (owner, sources, req) => chatHub.recover(owner, sources, req),
     authorize(owner) { messagingHost.vaultApi.authorizeOwner(owner); messagingHost.custody.authorizeOwner(owner) },
     endpoint(value) { botToolEndpoint = value },
     boot() { chatHub.bootSync() },
@@ -246,6 +250,7 @@ export function digitalPersonThread(options: Launch, handlers: Host, owners: Set
   }
   launch()
   return {
+    recover: (...args: Parameters<ChatHub['recover']>) => call('recover', ...args).catch(error => ({ ok: false, error: error.message })),
     authorize(owner: string) { send('authorize', owner) },
     endpoint(value: string) { send('endpoint', endpoint = value) },
     boot() { registered = true; send('boot') },
