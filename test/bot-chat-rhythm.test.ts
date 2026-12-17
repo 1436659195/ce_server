@@ -17,7 +17,7 @@ async function until(check: () => boolean) {
   expect(check()).toBe(true)
 }
 /** 不传参数用测试节奏；传 'defaults' 则不覆盖，走生产默认的安静期与封顶。 */
-function fixture(timing: { routerQuietMs?: number; routerMaxWaitMs?: number } | 'defaults' = { routerQuietMs: 40, routerMaxWaitMs: 100 }) {
+function fixture(timing: { routerQuietMs?: number; routerMaxWaitMs?: number } | 'defaults' = { routerQuietMs: 40, routerMaxWaitMs: 100 }, delivery?: Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), 'ce-chat-rhythm-'))
   const store = new BotRuntimeStore(join(dir, 'runtime.sqlite'))
   const bot: RuntimeBot = { botId: 'b', name: '小林', groupId: 'dm', ownerPhoneId: 'owner', sourceCwd: dir, directory: dir, platform: 'codex', policyRevision: 1, commandSandbox: false,
@@ -25,7 +25,7 @@ function fixture(timing: { routerQuietMs?: number; routerMaxWaitMs?: number } | 
   const turns: Array<{ context: any; decide: (args: Record<string, unknown>) => Promise<any>; call: (tool: string, action: string, params: Record<string, unknown>) => Promise<any>; finish: () => void }> = []
   const sent: RuntimeReply[] = []
   const service = new BotRuntimeService({ store, rootDir: dir, ...(timing === 'defaults' ? {} : timing), bubbleGapMs: 100,
-    getBot: () => bot, sendReply: async reply => { sent.push(reply) }, checkAccess: async () => { throw new Error('no worker') }, openTools: () => { throw new Error('no worker') },
+    getBot: () => bot, sendReply: async reply => { sent.push(reply); return delivery }, checkAccess: async () => { throw new Error('no worker') }, openTools: () => { throw new Error('no worker') },
     createClient: (role, options: RuntimeClientOptions) => {
       if (role === 'worker') throw new Error('test leaves tasks queued')
       if (role === 'memory') return silentMemoryClient()
@@ -61,6 +61,22 @@ test('按模型原话先接一句，重复调用和重试不刷屏，后续问�
   await until(() => f.sent.length === 2)
   expect(f.sent.map(r => r.text)).toEqual([text, '没找到附件，能再发一下吗？'])
   expect(f.store.inbox(input.id)?.state).toBe('routed')
+})
+
+test('接话与决策并发时只排队一次，保留后续答复', async () => {
+  const delivery = Promise.withResolvers<void>()
+  const f = fixture(undefined, delivery.promise), text = '我先核对。'
+  f.send('帮我核对附件')
+  await until(() => f.turns.length === 1)
+  const turn = f.turns[0]
+  const sending = turn.call('messages', 'reply_now', { text })
+  await until(() => f.sent.length === 1)
+  const decision = turn.decide({ action: 'reply', replies: [text, '缺少附件。'] })
+  await until(() => f.store.pendingInbox('b').length === 0).finally(delivery.resolve)
+  await Promise.all([sending, decision])
+  turn.finish()
+  await until(() => f.sent.some(r => r.text === '缺少附件。'))
+  expect(f.sent.map(r => r.text)).toEqual([text, '缺少附件。'])
 })
 
 test('主人指定回复时机后，无关话题仍能读到长期偏好', async () => {
