@@ -21,9 +21,9 @@ const cleanups:Array<()=>Promise<void>>=[]
 const cliHelp = '--print --input-format --output-format --replay-user-messages --include-partial-messages --tools --allowedTools --setting-sources --settings --strict-mcp-config --mcp-config --system-prompt --append-system-prompt --agents --disable-slash-commands --resume --session-id --no-session-persistence --permission-mode'
 afterEach(async()=>{for(const cleanup of cleanups.splice(0))await cleanup()})
 async function until(p:()=>boolean) { for(let i=0;i<100&&!p();i++)await Bun.sleep(2);expect(p()).toBe(true) }
-function fixture(handler: (call: { tool:string;arguments:Record<string,unknown> })=>Promise<unknown> = async()=>({ok:true}), accessMode?: 'full-access', emitInit = true) {
+function fixture(handler: (call: { tool:string;arguments:Record<string,unknown> })=>Promise<unknown> = async()=>({ok:true}), accessMode?: 'full-access', emitInit = true, guest = false) {
   const dir=mkdtempSync(join(tmpdir(),'ce-claude-test-'));const events=new Queue<SDKMessage>();const inputs:SDKUserMessage[]=[];let options!:Options;let closes=0;let interrupts=0
-  const runtime=new ClaudeRuntime({cwd:dir,accessMode,onToolCall:handler,probe:async(args=['--version'])=> args[0]==='--version' ? '2.1.220 (Claude Code)' : cliHelp,query:({prompt,options:o})=>{
+  const runtime=new ClaudeRuntime({cwd:dir,accessMode,guest,onToolCall:handler,probe:async(args=['--version'])=> args[0]==='--version' ? '2.1.220 (Claude Code)' : cliHelp,query:({prompt,options:o})=>{
     options=o
     if(emitInit) events.push({type:'system',subtype:'init',session_id:o.resume??o.sessionId!,permissionMode:'default',tools:Object.keys((o.mcpServers!.ce_runtime as any).instance._registeredTools).map(name=>'mcp__ce_runtime__'+name)} as unknown as SDKMessage)
     void(async()=>{for await(const input of prompt){inputs.push(input);events.push({...input,session_id:o.resume??o.sessionId!} as SDKMessage)}})()
@@ -47,14 +47,30 @@ test('全权限 CC 使用原生工具和默认系统提示，Shell 自动许可�
  expect(await f.options.canUseTool!('Bash',{command:'pwd'},context)).toMatchObject({behavior:'deny'})
 })
 
-test('CC starts with only explicit host tools and no inherited settings, MCP, hooks or skills',async()=>{
+test('CC loads user settings by default without project settings, native tools, MCP, hooks or skills',async()=>{
  const f=fixture();const thread=await f.runtime.startThread({instructions:'Only host tools',tools:[spec]});const turn=await f.runtime.startTurn(thread,'hello')
  await until(()=>f.inputs.length===1)
  const {tools,settingSources,strictMcpConfig,skills,permissionMode,systemPrompt,settings}=f.options
- expect({tools,settingSources,strictMcpConfig,skills,permissionMode,systemPrompt,settings}).toEqual({tools:[],settingSources:[],strictMcpConfig:true,skills:[],permissionMode:'default',systemPrompt:'Only host tools',settings:{disableAllHooks:true,autoMemoryEnabled:false,enabledPlugins:{}}})
+ expect({tools,settingSources,strictMcpConfig,skills,permissionMode,systemPrompt,settings}).toEqual({tools:[],settingSources:['user'],strictMcpConfig:true,skills:[],permissionMode:'default',systemPrompt:'Only host tools',settings:{disableAllHooks:true,autoMemoryEnabled:false,enabledPlugins:{}}})
  expect(f.options.allowedTools).toEqual([])
  expect(await f.options.canUseTool!('Bash',{command:'touch /tmp/escape'},{signal:new AbortController().signal,toolUseID:'x',requestId:'request'})).toMatchObject({behavior:'deny'})
  f.events.push(result(thread));expect((await turn.done).status).toBe('completed')
+})
+
+test('CC 访客和显式关闭用户配置的设备保持隔离',async()=>{
+ const previous=process.env.CE_CLAUDE_USER_SETTINGS
+ try {
+  for (const guest of [false, true]) {
+   process.env.CE_CLAUDE_USER_SETTINGS=guest?'1':'0'
+   const f=fixture(undefined,undefined,true,guest)
+   const id=await f.runtime.startThread({instructions:'host',tools:[]})
+   await f.runtime.startTurn(id,'hello')
+   expect(f.options.settingSources).toEqual([])
+  }
+ } finally {
+  if(previous===undefined) delete process.env.CE_CLAUDE_USER_SETTINGS
+  else process.env.CE_CLAUDE_USER_SETTINGS=previous
+ }
 })
 
 test('CC host tool has schema validation, real image blocks and refuses calls after turn ends',async()=>{
@@ -105,6 +121,37 @@ test('CC model authentication errors remain distinct from protocol failures and 
  const final=await turn.done
  expect(final.error?.message).toMatch(/登录|认证/)
  expect(final.error?.message).not.toMatch(/private-test-key|版本/)
+})
+
+test.each([
+ ['Not logged in · Please run /login', /未找到.*登录/],
+ ['401 authentication failed', /拒绝.*凭据/],
+ ['OAuth token refresh failed: ETIMEDOUT', /网络/],
+ ['OAuth service returned 429', /额度|受限/],
+ ['403 Forbidden', /访问权限/],
+ ['404 Not Found', /模型名称/],
+] as const)('CC 识别 %s，原始错误不暴露给手机',async(message,expected)=>{
+ const f=fixture()
+ const id=await f.runtime.startThread({instructions:'host',tools:[]})
+ const turn=await f.runtime.startTurn(id,'hello')
+ f.events.push({...result(id,'error_during_execution'),errors:[message+' token=private-test']} as unknown as SDKMessage)
+ const failed=await turn.done
+ expect(failed.error?.message).toMatch(expected)
+ expect(JSON.stringify(failed)).not.toContain('private-test')
+})
+
+test('CC 初始化连续认证被拒时保留首次恢复机会，不再等到连接超时',async()=>{
+ for (const repeated of [false,true]) {
+  const f=fixture()
+  const id=await f.runtime.startThread({instructions:'host',tools:[{...spec,name:'ce_runtime_check'}]})
+  const turn=await f.runtime.startTurn(id,'hello')
+  const retry={type:'system',subtype:'api_retry',error:'authentication_failed',error_status:401,session_id:id} as const
+  f.events.push({...retry,attempt:1} as SDKMessage)
+  if(repeated) f.events.push({...retry,attempt:2} as SDKMessage)
+  f.events.push(result(id))
+  if(repeated) await expect(turn.done).rejects.toThrow(/拒绝.*凭据/)
+  else expect((await turn.done).status).toBe('completed')
+ }
 })
 
 test('onboarding checks both roles with actual model turns before enabling CC',async()=>{
