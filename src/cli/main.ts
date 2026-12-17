@@ -1,4 +1,5 @@
 import { isMainThread } from 'node:worker_threads'
+import { Controllers } from './controllers'
 import { digitalPersonThread, runDigitalPersonThread } from './digital-person-thread'
 /**
  * ce —— 跑在被控机的 CLI。编排:
@@ -544,6 +545,7 @@ async function main(): Promise<void> {
   // 中继按 cid 复用 sid/token、手机存的 cliPub 长期有效,不必重扫。
   const cliPriv = identity.privateKey
   const cliPubB64 = b64(identity.publicKey)
+  const controllers = new Controllers(join(homedir(), '.ce', 'mori-controllers.json'), cliPubB64)
   const cid = identity.cid
 
   // 群聊枢纽(agent-group S1 底座):本机 agent 注册表 + 群钥 + GroupFrame 收发。
@@ -558,7 +560,7 @@ async function main(): Promise<void> {
   let ws: WebSocket | null = null
   // 多手机共连:每台手机一条独立 E2E 通道(phoneId → 派生 sharedKey + 显示名)。
   // 握手按 frame.sourcePhoneId(hub 注入)分通道;加密按 targetPhoneId、解密按 sourcePhoneId 寻路。
-  const phoneKeys = new Map<string, { sharedKey: Uint8Array; name: string; grant?: { id: string; directory: string } }>()
+  const phoneKeys = new Map<string, { sharedKey: Uint8Array; name: string; owner?: string; grant?: { id: string; directory: string } }>()
   // 远程授权(其他电脑连接):另一台机器上的 ce 带着数字人,以 grant-<hex> 为编号连到本机,只能操作终端。
   // 凭证表落盘 ~/.ce/remote-grants.json;握手只认「密钥对本次临时公钥的 HMAC」,不带密钥明文。
   const remoteGrants = new RemoteGrants(join(homedir(), '.ce', 'remote-grants.json'))
@@ -672,6 +674,8 @@ async function main(): Promise<void> {
     sessions: () => agentRunner.sessions(),
     writeStdin: (sid, text) => agentRunner.writeStdin(sid, text),
   }, authorized)
+  const lost = controllers.recoveries().map(r => r.id)
+  if (lost.length) void domain.recover('', lost, { op: 'freeze' })
   let shuttingDownRuntime = false
   let restartRequested = false
   const stopRuntime = () => {
@@ -785,6 +789,7 @@ async function main(): Promise<void> {
           running: true, pid: process.pid, version: VERSION,
           relay: relayUrl, jupyter: baseUrl, pairingMode,
           pin: currentPin,
+          recoveries: controllers.recoveries(),
           phones: [...phoneKeys.entries()].filter(([, v]) => !v.grant).map(([id, v]) => ({ id, name: v.name })),
           paired: loadPaired(), // 带名字+配对时间(控制台白名单页用;此前只是内存 id 集,重启前配对的不显示)
           wsConnected: ws?.readyState === WebSocket.OPEN,
@@ -809,9 +814,26 @@ async function main(): Promise<void> {
         savePin(pin) // 2026-09-21:改 PIN 也落盘(此前只在内存,重启即回旧值,用户以为改了)
         return json({ ok: true, pin: currentPin })
       }
+      if (path === '/control/recover' && req.method === 'POST') {
+        if (req.headers.get('origin') || !req.headers.get('content-type')?.startsWith('application/json')) return json({ ok: false }, 403)
+        const { from, to } = await req.json() as { from: string; to: string }
+        if (!authorized.has(to)) return json({ ok: false, error: '请先配对新手机' }, 400)
+        controllers.permit(from, to)
+        return json({ ok: true })
+      }
       if (path === '/control/unpair' && req.method === 'POST') {
-        const { phoneId } = await req.json() as { phoneId?: string }
+        const { phoneId, lost } = await req.json() as { phoneId?: string; lost?: boolean }
         if (!phoneId) return json({ ok: false, error: '缺 phoneId' }, 400)
+        if (lost) {
+          if (!authorized.has(phoneId) || req.headers.get('origin')) return json({ ok: false, error: '请在本机选择已配对手机' }, 403)
+          controllers.detach(phoneId)
+          if (currentPin) savePin(currentPin = randomPin())
+        }
+        disconnectControllers(phoneId, true)
+        if (lost) {
+          const frozen = await domain.recover('', [phoneId], { op: 'freeze' })
+          if (!frozen.ok) return json(frozen, 500)
+        }
         removeAuthorized(phoneId)
         authorized.delete(phoneId) // 内存同步:此前踢掉的手机在 ce 不重启期间仍能白名单命中重连
         // 释放该手机的全部终端归属(防被踢/离职手机把终端锁死在归属态;finger 保留 → 终端
@@ -900,6 +922,13 @@ async function main(): Promise<void> {
     })
   } catch (e) {
     console.warn('[ce] CC hooks 接收器启动失败(审查功能不可用,终端/文件/管家不受影响):', (e as Error).message)
+  }
+
+  function disconnectControllers(owner: string, all = false) {
+    for (const [id, peer] of phoneKeys) if (peer.owner === owner && (all || !controllers.active(owner, id))) {
+      phoneKeys.delete(id)
+      if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'mori-route', id, owner: null }))
+    }
   }
 
   function sendFrame(f: Frame): void {
@@ -1267,14 +1296,16 @@ async function main(): Promise<void> {
           let phonePubB64 = ''
           let name = ''
           let framePin: string | undefined
+          let account: string | undefined
           let grantClaim: unknown
           if (text.startsWith('{')) {
-            const obj = JSON.parse(text) as { k?: string; n?: string; pin?: string; g?: unknown }
+            const obj = JSON.parse(text) as { k?: string; n?: string; pin?: string; g?: unknown; account?: string }
             if (!obj.k || typeof obj.k !== 'string') throw new Error('handshake json missing k')
             phonePubB64 = obj.k
             name = obj.n ?? ''
             framePin = obj.pin
             grantClaim = obj.g
+            account = obj.account
           } else {
             phonePubB64 = text // 老格式:纯 b64 公钥
           }
@@ -1298,8 +1329,12 @@ async function main(): Promise<void> {
             return
           }
           // 认证门禁:open 模式直放;pin 模式下白名单内 phoneId 放行,否则需正确 PIN 首次配对。
-          const auth = authorize({ mode: pairingMode, phoneId, authorized, pin: framePin, currentPin })
-          if (!auth.allow) {
+          const sharedKey = sharedSecret(cliPriv, unb64(phonePubB64))
+          const claim = account ? JSON.parse(dec.decode(open(sharedKey, unb64(account)))) : undefined
+          const auth = authorize({ mode: pairingMode, phoneId, authorized, pin: claim?.pin ?? framePin, currentPin })
+          const owner = controllers.authenticate(phoneId, phonePubB64, claim, auth.allow)
+          if (!owner || owner !== phoneId && !authorized.has(owner)) {
+            phoneKeys.delete(phoneId)
             connectionEvent('peer.rejected', { connectionId, peerId: phoneId, reason: auth.denyReason }, true)
             // 拒绝必回因(2026-09-21:此前静默丢帧,手机只能 15s 超时、无从分辨)。
             // 明文:握手未成无共享密钥;载荷只有粗粒度原因,不含任何秘密。旧手机端不识
@@ -1314,17 +1349,18 @@ async function main(): Promise<void> {
             }
             return
           }
-          if (auth.pair) {
+          if (owner === phoneId && (auth.pair || claim && !authorized.has(owner))) {
             addAuthorized(phoneId, name)
             authorized.add(phoneId) // 内存同步:同进程内该手机断线重连(杀 app 重开)白名单直接命中
-          } else if (name) {
+          } else if (owner === phoneId && name) {
             // 白名单命中也刷新名字(手机端改名由此传播到落盘)
             addAuthorized(phoneId, name)
           }
-          const sharedKey = sharedSecret(cliPriv, unb64(phonePubB64))
-          phoneKeys.set(phoneId, { sharedKey, name })
+          disconnectControllers(owner)
+          phoneKeys.set(phoneId, { sharedKey, name, owner })
+          if (claim) ws?.send(JSON.stringify({ type: 'mori-route', id: phoneId, owner }))
           connectionEvent('peer.authenticated', { connectionId, peerId: phoneId, remote: false })
-          domain.authorize(phoneId)
+          domain.authorize(owner)
           butlers.markPhoneBack(phoneId) // 手机(重)连 → 取消其孤儿回收计时(管家续用、保留上下文)
           agentRunner.markPhoneBack(phoneId)
           // 审批卡断线加固(甲方案):手机重连 → 把该 phone 的 pending approval-request 经
@@ -1358,6 +1394,13 @@ async function main(): Promise<void> {
           const grant = currentPeerGrant(srcPhone)
           if (marker && (!grantUsable(grant) || !grantRpcAllowed(req.op, grant))) {
             resp = { ok: false, error: '远程授权已失效或不允许此操作' }
+          } else if (['account.candidates', 'account.recover', 'account.archive'].includes(req.op)) {
+            resp = phoneKeys.get(srcPhone)?.owner === srcPhone
+              ? await domain.recover(srcPhone, controllers.sources(srcPhone), req)
+              : { ok: false, error: '请在新手机上操作' }
+          } else if (req.op === 'account.status') {
+            const owner = phoneKeys.get(srcPhone)?.owner
+            resp = { ok: true, data: { protocol: 1, sources: owner === srcPhone ? controllers.sources(owner) : [] } }
           } else if (req.op === 'remoteGrantSelfRevoke') {
             try {
               if (!grant?.collaboration) throw new Error('只能撤销当前连接自己的协作授权')
@@ -1714,7 +1757,7 @@ async function main(): Promise<void> {
           } else if (req.op === 'host.metrics') {
             resp = await sampleHostMetrics(hostMetrics)
           } else {
-            const domainResp = /^(chat|msg|vault)\./.test(req.op) ? await domain.rpc(req, srcPhone) : null
+            const domainResp = /^(chat|msg|vault)\./.test(req.op) ? await domain.rpc(req, phoneKeys.get(srcPhone)?.owner ?? srcPhone) : null
             resp = domainResp ?? (await handleRpc(jupyter, req))
           }
           // RPCResp 按发起方 phoneId 定向加密(谁问的回谁;srcPhone 来自 frame.sourcePhoneId,

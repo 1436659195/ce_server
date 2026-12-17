@@ -19,6 +19,7 @@ import { saveWorkdir } from './config'
 
 interface PairedPhone { id: string; name: string; pairedAt: number }
 interface State {
+  recoveries?: { id: string; target?: string }[]
   running: boolean; pid: number; version: string; relay: string; jupyter: string
   pairingMode: string; pin: string; phones: { id: string; name: string }[]; paired: PairedPhone[]
   wsConnected: boolean
@@ -271,7 +272,25 @@ async function whitelist(d: DaemonInfo): Promise<void> {
       `  ${i}  ${p.name || '(未命名)'}  ${when}${online.has(p.id) ? ' ' + C.green + '●在线' + C.reset : ''}  ${C.dim}${p.id}${C.reset}`,
     )
   })
-  const idx = await prompt('\n踢掉第几个?(数字,留空取消): ')
+  for (const [i, r] of (st.recoveries ?? []).entries()) console.log(`丢失手机 L${i} · ${r.id.slice(-6)}${r.target ? ' → ' + r.target.slice(-6) : ''}`)
+  console.log('输入 lost 手机序号 挂失，输入 recover 旧序号 新序号 允许找回数字人')
+  const idx = await prompt('\n输入操作或解绑序号，回车返回: ')
+  const loss = /^lost (\d+)$/i.exec(idx)
+  const recovery = /^recover L?(\d+) (\d+)$/i.exec(idx)
+  if (loss || recovery) {
+    const target = st.paired[Number(recovery?.[2] ?? loss?.[1])]
+    const old = st.recoveries?.[Number(recovery?.[1])]
+    if (!target || (recovery && !old)) { console.log('请核对设备序号'); await sleep(1500); return }
+    const action = recovery ? '授权这台新手机找回数字人' : '解绑丢失手机，保留数字人并更新 PIN'
+    if ((await prompt(action + ' · ' + target.id.slice(-6) + ' [y/N] ')).toLowerCase() !== 'y') return
+    const result = await api<{ ok: boolean; error?: string }>(d, recovery ? '/control/recover' : '/control/unpair', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(recovery ? { from: old!.id, to: target.id } : { phoneId: target.id, lost: true }),
+    })
+    console.log(result.ok ? recovery ? '请在新手机「身份与设备」中找回数字人' : '已挂失，请绑定新手机' : result.error)
+    await sleep(2200)
+    return
+  }
   if (!idx) return
   const p = st.paired[Number(idx)]
   if (!p) { console.log(C.red + '序号无效' + C.reset); await sleep(1500); return }
