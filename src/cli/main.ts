@@ -971,7 +971,14 @@ async function main(): Promise<void> {
 
   /** 终端死亡通知:Control{op:'termGone'}。手机据此把对应 tab 标死(死面板)+ 清该编号的
    *  持久改名/类型(实例没了,编号可能被新终端复用,不许错粘)。 */
+  function shareControl(k: string, name: string, source: string) {
+    for (const id of phoneKeys.keys()) {
+      if (id !== source && accountOf(id) === accountOf(source)) offerControl(k, name, id)
+    }
+  }
+
   function offerControl(k: string, name: string, device: string) {
+    if (termRegistry.ownerOf(k)?.id !== accountOf(device)) return
     const control = termRegistry.control(k, device)
     if (control) encryptThenSend(FrameType.Control, enc.encode(JSON.stringify({
       op: 'termControl', name, finger: termRegistry.fingerOf(k), control,
@@ -1002,8 +1009,8 @@ async function main(): Promise<void> {
     for (const phoneId of phoneKeys.keys()) sendTermGone(name, phoneId)
   }
 
-  function claimTerm(name: string, id: string) {
-    termRegistry.setOwner(name, { id: accountOf(id), driver: id, name: phoneKeys.get(id)?.name ?? '' })
+  function claimTerm(name: string, id: string, title?: string) {
+    termRegistry.setOwner(name, { id: accountOf(id), driver: id, name: phoneKeys.get(id)?.name ?? '' }, title)
   }
 
   async function refreshRegistry(): Promise<void> {
@@ -1415,6 +1422,17 @@ async function main(): Promise<void> {
             } catch (error) {
               resp = { ok: false, error: (error as Error).message }
             }
+          } else if (req.op === 'renameTerminal') {
+            const { name, finger, titleRevision } = req as RpcRequest & { name: string; finger: string; titleRevision: number }
+            const owner = accountOf(srcPhone)
+            const k = name
+            if (typeof name === 'string' && termRegistry.rename(k, owner, finger, titleRevision, req.title)) {
+              shareControl(k, name, srcPhone)
+              resp = { ok: true, data: termRegistry.control(k, srcPhone) }
+            } else {
+              offerControl(k, name, srcPhone)
+              resp = { ok: false, error: '终端名称未保存，请刷新后重试' }
+            }
           } else if (req.op === 'takeTerminal') {
             const { name, finger, revision } = req as RpcRequest & { name: string; finger: string; revision: number }
             const owner = accountOf(srcPhone)
@@ -1581,8 +1599,9 @@ async function main(): Promise<void> {
               ) {
                 const newName = (resp.data as { name: string }).name
                 const finger = termRegistry.assign(newName) // 新实例入册(分配指纹)
-                claimTerm(newName, srcPhone)
+                claimTerm(newName, srcPhone, req.title)
                 managedTerms.add(newName) // 新建即经手 → managed
+                if (termType === 'terminal') shareControl(newName, newName, srcPhone)
                 resp = { ok: true, data: { name: newName, finger, control: termRegistry.control(newName, srcPhone) } }
               }
             }

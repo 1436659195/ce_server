@@ -31,7 +31,7 @@ export interface TermRecord {
   finger: string
   /** 归属态属主(undefined = 游离态):手机 id + 配对时的显示名(name 必须落盘 ——
    *  phoneKeys 是内存态,relay 重连即清,显示名要活过重启)。 */
-  owner?: { id: string; name: string; driver?: string; revision?: number }
+  owner?: { id: string; name: string; driver?: string; revision?: number; title?: string; titleRevision?: number }
 }
 
 /** 归属记录的属主(id + 显示名)。 */
@@ -106,20 +106,36 @@ export class TermRegistry {
   }
 
   /** 归属:接管/创建成功时记属主(游离 → 归属态;已是同属主 → 幂等)。 */
-  setOwner(name: string, owner: TermOwner): void {
+  setOwner(name: string, owner: TermOwner, title?: string): void {
     const rec = this.map.get(name)
     if (!rec) return // 不在册 = 不在 live 列表,不凭空造记录(下次 observe 会处理)
     if (rec.owner?.id === owner.id) return
-    rec.owner = owner
+    const text = this.title(title)
+    rec.owner = text ? { ...owner, title: text, titleRevision: 1 } : owner
     this.save()
   }
 
   /** 释放(软移除):归属 → 游离;finger 保留(终端还活着,凭 finger 找回改名)。 */
+  private title(value?: string) {
+    return typeof value === 'string' && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value) ? value.trim() : ''
+  }
+
+  rename(name: string, account: string, finger: string, revision: number, title?: string) {
+    const rec = this.map.get(name)
+    const owner = rec?.owner
+    const text = this.title(title)
+    if (!text || !rec || !owner || owner.id !== account || rec.finger !== finger || (owner.titleRevision ?? 0) !== revision) return false
+    rec.owner = { ...owner, title: text, titleRevision: revision + 1 }
+    if (this.save()) return true
+    rec.owner = owner
+    return false
+  }
+
   control(name: string, device: string) {
     const owner = this.ownerOf(name)
     if (!owner) return
     const driver = owner.driver ?? (device.startsWith('pc_') ? owner.id : device)
-    return { holder: driver === device ? 'here' : driver.startsWith('pc_') ? 'desktop' : 'phone', revision: owner.revision ?? 0 }
+    return { holder: driver === device ? 'here' : driver.startsWith('pc_') ? 'desktop' : 'phone', revision: owner.revision ?? 0, title: owner.title, titleRevision: owner.titleRevision ?? 0 }
   }
 
   take(name: string, account: string, device: string, finger: string, revision: number) {
@@ -172,14 +188,15 @@ export class TermRegistry {
     if (changed) this.save()
   }
 
-  private save(): void {
+  private save(): boolean {
     try {
       writeFileSync(
         this.path,
         JSON.stringify(Object.fromEntries(this.map), null, 0),
       )
+      return true
     } catch {
-      /* 写失败 → 忽略(本次内存有效,下次变更再试) */
+      return false
     }
   }
 }
