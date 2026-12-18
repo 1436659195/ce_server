@@ -762,6 +762,20 @@ async function main(): Promise<void> {
 
   /** 终端死亡通知:Control{op:'termGone'}。手机据此把对应 tab 标死(死面板)+ 清该编号的
    *  持久改名/类型(实例没了,编号可能被新终端复用,不许错粘)。 */
+  function offerControl(k: string, name: string, device: string) {
+    const control = termRegistry.control(k, device)
+    if (control) encryptThenSend(FrameType.Control, enc.encode(JSON.stringify({
+      op: 'termControl', name, finger: termRegistry.fingerOf(k), control,
+    })), { targetPhoneId: device })
+  }
+
+  function canDrive(k: string, name: string, device: string) {
+    const control = termRegistry.control(k, device)
+    if (!control || control.holder === 'here') return true
+    offerControl(k, name, device)
+    return false
+  }
+
   function sendTermGone(name: string, phoneId: string): void {
     encryptThenSend(
       FrameType.Control,
@@ -802,13 +816,23 @@ async function main(): Promise<void> {
   }
 
   /** 登记同工作区设备为当前终端在线查看者(同工作区多设备无感镜像接力,不互报抢占)。 */
+  async function driveTerminal(wsId: string, name: string, id: string) {
+    const k = termKey(wsId, name)
+    if (!canDrive(k, name, id)) return false
+    const owner = termRegistry.ownerOf(k)
+    if (owner && !owner.driver) termRegistry.setOwner(k, { ...owner, driver: id })
+    joinTermViewer(wsId, name, id)
+    await ensureTermAttached(wsId, name, id)
+    return workspaceViewers.get(k)?.has(id) && phoneKeys.has(id) && wsOf(id) === wsId
+  }
+
   function joinTermViewer(wsId: string, name: string, deviceId: string): void {
     const k = termKey(wsId, name)
     let set = workspaceViewers.get(k)
     if (!set) workspaceViewers.set(k, (set = new Set()))
     set.add(deviceId)
     if (!termRegistry.ownerOf(k)) {
-      termRegistry.setOwner(k, { id: wsId, name: phoneKeys.get(deviceId)?.name ?? '' })
+      termRegistry.setOwner(k, { id: wsId, driver: deviceId, name: phoneKeys.get(deviceId)?.name ?? '' })
     }
   }
 
@@ -967,6 +991,7 @@ async function main(): Promise<void> {
     if (existing) return existing
     const task = (async () => {
       const snapshot = await ptyClient.attach(name, wsId)
+      if (!workspaceViewers.get(k)?.has(deviceId)) return
       attachedTerms.add(k)
       managedTerms.add(k)
       let set = replayedFor.get(k)
@@ -1100,8 +1125,7 @@ async function main(): Promise<void> {
                 sendTermGone(frame.sid, srcPhone)
               } else {
                 const wsId = wsOf(srcPhone)
-                joinTermViewer(wsId, frame.sid, srcPhone)
-                await ensureTermAttached(wsId, frame.sid, srcPhone)
+                if (!await driveTerminal(wsId, frame.sid, srcPhone)) return
                 await ptyClient.resize(frame.sid, msg.cols, msg.rows, wsId).catch(() => {})
               }
             }
@@ -1241,6 +1265,21 @@ async function main(): Promise<void> {
             } catch (error) {
               resp = { ok: false, error: (error as Error).message }
             }
+          } else if (req.op === 'takeTerminal') {
+            const { name, finger, revision } = req as RpcRequest & { name: string; finger: string; revision: number }
+            const owner = wsOf(srcPhone)
+            const k = termKey(owner, name)
+            if (typeof name === 'string' && termRegistry.take(k, owner, srcPhone, finger, revision)) {
+              workspaceViewers.delete(k)
+              replayedFor.delete(k)
+              for (const id of phoneKeys.keys()) {
+                if (wsOf(id) === owner) offerControl(k, name, id)
+              }
+              resp = { ok: true, data: termRegistry.control(k, srcPhone) }
+            } else {
+              if (termRegistry.ownerOf(k)?.id === owner) offerControl(k, name, srcPhone)
+              resp = { ok: false, error: '终端状态已变化，请刷新后重试' }
+            }
           } else if (req.op === 'listTerminals' && req.probeOnly === true) {
             resp = { ok: true }
           } else if (req.op === 'listTerminals') {
@@ -1291,12 +1330,13 @@ async function main(): Promise<void> {
                 ...t,
                 finger: termRegistry.fingerOf(k),
                 ownedByMe: true,
+                control: termRegistry.control(k, srcPhone),
                 occupiedBy: termRegistry.ownerOf(k)?.name ?? null,
               }
             })
             for (const a of agentRunner.forPhone(srcPhone)) {
               if (!terminals.some((t) => t.name === a.sid)) {
-                terminals.push({ name: a.sid, lastActivityAt: Date.now(), managed: true, occupiedBy: null, cwd: a.cwd, finger: a.sid, ownedByMe: true })
+                terminals.push({ name: a.sid, lastActivityAt: Date.now(), managed: true, occupiedBy: null, cwd: a.cwd, finger: a.sid, ownedByMe: true, control: undefined })
               }
             }
             resp = { ok: true, data: { terminals } }
@@ -1309,6 +1349,8 @@ async function main(): Promise<void> {
               resp = { ok: true }
             } else if (grant && !grantTerminalAllowed(owner, srcPhone, termName, grant)) {
               resp = { ok: false, error: '远程授权只能关闭自己创建的终端' }
+            } else if (owner && !canDrive(k, termName, srcPhone)) {
+              resp = { ok: false, error: '请先接管终端' }
             } else if (termName.startsWith('cc-')) {
               agentRunner.stop(termName)
               resp = { ok: true }
@@ -1333,7 +1375,7 @@ async function main(): Promise<void> {
             } else {
               workspaceViewers.get(k)?.delete(srcPhone)
               replayedFor.get(k)?.delete(srcPhone)
-              if (!workspaceViewers.get(k)?.size) {
+              if (!(req as { refresh?: boolean }).refresh && !workspaceViewers.get(k)?.size && canDrive(k, termName, srcPhone)) {
                 await ptyClient.detach(termName, wsId).catch(() => {})
                 attachedTerms.delete(k)
                 managedTerms.remove(k)
@@ -1368,9 +1410,9 @@ async function main(): Promise<void> {
                 const k = termKey(wsId, newName)
                 joinTermViewer(wsId, newName, srcPhone)
                 const finger = termRegistry.assign(k)
-                termRegistry.setOwner(k, { id: wsId, name: phoneKeys.get(srcPhone)?.name ?? '' })
+                termRegistry.setOwner(k, { id: wsId, driver: srcPhone, name: phoneKeys.get(srcPhone)?.name ?? '' })
                 managedTerms.add(k)
-                resp = { ok: true, data: { name: newName, finger } }
+                resp = { ok: true, data: { name: newName, finger, control: termRegistry.control(k, srcPhone) } }
               } catch (e) {
                 resp = { ok: false, error: (e as Error).message }
               }
@@ -1663,8 +1705,7 @@ async function main(): Promise<void> {
             sendTermGone(name, srcPhone)
             break
           }
-          joinTermViewer(wsId, name, srcPhone)
-          await ensureTermAttached(wsId, name, srcPhone)
+          if (!await driveTerminal(wsId, name, srcPhone)) break
           await ptyClient.write(name, text, wsId).catch(() => {})
           break
         }

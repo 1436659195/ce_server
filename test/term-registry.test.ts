@@ -121,3 +121,22 @@ test('gateAttach:数字人占用的终端,人可以旁观(裁决 view,不改归�
   // 旁观也要对得上实例:指纹不符 → gone
   expect(gateAttach({ owner: ownerAgent, finger: 'f1', presentedFinger: 'f-old', phoneId: 'phone-B', agentOwned: true })).toEqual({ verdict: 'gone' })
 })
+
+test('only the current account and revision can transfer an existing shell', () => {
+  const path = tmpFile()
+  const r = new TermRegistry(path)
+  const finger = r.assign('1')
+  r.setOwner('1', { id: 'a', name: 'A', driver: 'phone' })
+  expect(r.control('1', 'pc_a')?.holder).toBe('phone')
+  expect(r.take('1', 'b', 'pc_b', finger, 0)).toBe(false)
+  expect(r.take('1', 'a', 'pc_a', finger, 0)).toBe(true)
+  expect(r.take('1', 'a', 'pc_b', finger, 0)).toBe(false)
+  const restored = new TermRegistry(path)
+  expect(restored.control('1', 'phone')).toEqual({ holder: 'desktop', revision: 1 })
+  expect(restored.control('1', 'pc_a')?.holder).toBe('here')
+  expect(restored.take('1', 'a', 'phone', finger, 1)).toBe(true)
+  expect(restored.control('1', 'pc_a')?.holder).toBe('phone')
+  restored.assign('1')
+  restored.setOwner('1', { id: 'a', name: 'A' })
+  expect(restored.take('1', 'a', 'pc_b', finger, 0)).toBe(false)
+})
