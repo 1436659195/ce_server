@@ -421,7 +421,7 @@ async function main(): Promise<void> {
   })
   let qrPrinted = false
   const domain = digitalPersonThread({
-    entry: import.meta.url, cid, identity, root, relayUrl, claudeBin,
+    cid, identity, root, relayUrl, claudeBin,
     enabled: !process.argv.includes('--communication-only') && process.env.CE_DIGITAL_PEOPLE !== '0',
   }, {
     sid: () => relaySid,
@@ -572,7 +572,7 @@ async function main(): Promise<void> {
           connectionCode = readFileSync(join(homedir(), '.ce', 'connection-code.json'), 'utf8')
         } catch { /* 文件还没写 */ }
         return json({
-          running: true, pid: process.pid, version: VERSION,
+          running: true, pid: process.pid, version: VERSION, messagingReady: domain.ready,
           relay: relayUrl, workdir: root,
           ptyHost: await ptyClient.health(),
           pairingMode,
@@ -668,8 +668,9 @@ async function main(): Promise<void> {
     const hookServer = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
-      async fetch(req) {
+      async fetch(req, server) {
         const url = new URL(req.url)
+        if (url.pathname === '/control/update') server.timeout(req, 180)
         if (url.pathname.startsWith('/control/')) return controlRoute(req, url)
         if (url.pathname.startsWith('/msg/v1/') || url.pathname === '/bot/tool') return domain.http(req)
         if (url.pathname === '/chat/op' && req.method === 'POST') {
