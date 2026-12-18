@@ -971,6 +971,20 @@ async function main(): Promise<void> {
 
   /** 终端死亡通知:Control{op:'termGone'}。手机据此把对应 tab 标死(死面板)+ 清该编号的
    *  持久改名/类型(实例没了,编号可能被新终端复用,不许错粘)。 */
+  function offerControl(k: string, name: string, device: string) {
+    const control = termRegistry.control(k, device)
+    if (control) encryptThenSend(FrameType.Control, enc.encode(JSON.stringify({
+      op: 'termControl', name, finger: termRegistry.fingerOf(k), control,
+    })), { targetPhoneId: device })
+  }
+
+  function canDrive(k: string, name: string, device: string) {
+    const control = termRegistry.control(k, device)
+    if (!control || control.holder === 'here') return true
+    offerControl(k, name, device)
+    return false
+  }
+
   function sendTermGone(name: string, phoneId: string): void {
     encryptThenSend(
       FrameType.Control,
@@ -989,7 +1003,7 @@ async function main(): Promise<void> {
   }
 
   function claimTerm(name: string, id: string) {
-    termRegistry.setOwner(name, { id: accountOf(id), name: phoneKeys.get(id)?.name ?? '' })
+    termRegistry.setOwner(name, { id: accountOf(id), driver: id, name: phoneKeys.get(id)?.name ?? '' })
   }
 
   async function refreshRegistry(): Promise<void> {
@@ -1019,6 +1033,7 @@ async function main(): Promise<void> {
     if (gate.verdict === 'denied') return denyAttach(name, id, gate.occupiedBy)
     if (gate.verdict === 'gone' || gate.verdict === 'unknown') return sendTermGone(name, id)
     if (gate.verdict === 'ok' && !owner) claimTerm(name, id)
+    if (gate.verdict === 'ok' && !canDrive(name, name, id)) return
     const tws = ensureTerm(name)
     let viewers = termViewers.get(name)
     if (!viewers) termViewers.set(name, viewers = new Set())
@@ -1400,6 +1415,20 @@ async function main(): Promise<void> {
             } catch (error) {
               resp = { ok: false, error: (error as Error).message }
             }
+          } else if (req.op === 'takeTerminal') {
+            const { name, finger, revision } = req as RpcRequest & { name: string; finger: string; revision: number }
+            const owner = accountOf(srcPhone)
+            const k = name
+            if (typeof name === 'string' && termRegistry.take(k, owner, srcPhone, finger, revision)) {
+              termViewers.delete(k)
+              for (const id of phoneKeys.keys()) {
+                if (accountOf(id) === owner) offerControl(k, name, id)
+              }
+              resp = { ok: true, data: termRegistry.control(k, srcPhone) }
+            } else {
+              if (termRegistry.ownerOf(k)?.id === owner) offerControl(k, name, srcPhone)
+              resp = { ok: false, error: '终端状态已变化，请刷新后重试' }
+            }
           } else if (req.op === 'listTerminals' && req.probeOnly === true) {
             resp = { ok: true }
           } else if (req.op === 'listTerminals') {
@@ -1436,6 +1465,7 @@ async function main(): Promise<void> {
               ...t,
               finger: termRegistry.fingerOf(t.name),
               ownedByMe: termRegistry.ownerOf(t.name)?.id === accountOf(srcPhone),
+              ...(termRegistry.ownerOf(t.name)?.id === accountOf(srcPhone) && { control: termRegistry.control(t.name, srcPhone) }),
               occupiedBy: termRegistry.ownerOf(t.name)?.name ?? null,
             }))
             // CC 对话 agent 会话(cc-*)不是 Jupyter 终端 → 补进列表让手机恢复(标 managed=true,
@@ -1463,6 +1493,8 @@ async function main(): Promise<void> {
               resp = { ok: false, error: '远程授权只能关闭自己创建的终端' }
             } else if (owner && owner.id !== accountOf(srcPhone) && !ownedByAgent(owner.id)) {
               resp = { ok: false, error: '只能关闭自己的终端' }
+            } else if (owner && !ownedByAgent(owner.id) && !canDrive(termName, termName, srcPhone)) {
+              resp = { ok: false, error: '请先接管终端' }
             } else if (termName.startsWith('cc-')) {
               // CC 对话 agent 会话:停 agent-runner(非 Jupyter 终端,无 terminado/DELETE)
               agentRunner.stop(termName)
@@ -1487,7 +1519,7 @@ async function main(): Promise<void> {
               resp = { ok: true }
             } else if (termOwner && termOwner.id !== accountOf(srcPhone) && !ownedByAgent(termOwner.id)) {
               resp = { ok: false, error: '只能移除自己的终端' }
-            } else if (ownedByAgent(termOwner?.id) || (req as { refresh?: boolean }).refresh || viewers?.size) {
+            } else if (ownedByAgent(termOwner?.id) || (req as { refresh?: boolean }).refresh || viewers?.size || !canDrive(termName, termName, srcPhone)) {
               resp = { ok: true }
             } else if (termName.startsWith('cc-')) {
               agentRunner.stop(termName) // CC agent 软移除 = 停(无「Jupyter 终端保留」语义)
@@ -1551,7 +1583,7 @@ async function main(): Promise<void> {
                 const finger = termRegistry.assign(newName) // 新实例入册(分配指纹)
                 claimTerm(newName, srcPhone)
                 managedTerms.add(newName) // 新建即经手 → managed
-                resp = { ok: true, data: { name: newName, finger } }
+                resp = { ok: true, data: { name: newName, finger, control: termRegistry.control(newName, srcPhone) } }
               }
             }
           } else if (req.op === 'remoteGrants') {

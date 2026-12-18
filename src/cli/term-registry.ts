@@ -31,7 +31,7 @@ export interface TermRecord {
   finger: string
   /** 归属态属主(undefined = 游离态):手机 id + 配对时的显示名(name 必须落盘 ——
    *  phoneKeys 是内存态,relay 重连即清,显示名要活过重启)。 */
-  owner?: { id: string; name: string }
+  owner?: { id: string; name: string; driver?: string; revision?: number }
 }
 
 /** 归属记录的属主(id + 显示名)。 */
@@ -115,6 +115,22 @@ export class TermRegistry {
   }
 
   /** 释放(软移除):归属 → 游离;finger 保留(终端还活着,凭 finger 找回改名)。 */
+  control(name: string, device: string) {
+    const owner = this.ownerOf(name)
+    if (!owner) return
+    const driver = owner.driver ?? (device.startsWith('pc_') ? owner.id : device)
+    return { holder: driver === device ? 'here' : driver.startsWith('pc_') ? 'desktop' : 'phone', revision: owner.revision ?? 0 }
+  }
+
+  take(name: string, account: string, device: string, finger: string, revision: number) {
+    const owner = this.ownerOf(name)
+    if (!owner || owner.id !== account || this.fingerOf(name) !== finger || (owner.revision ?? 0) !== revision) return false
+    owner.driver = device
+    owner.revision = revision + 1
+    this.save()
+    return true
+  }
+
   releaseOwner(name: string): void {
     const rec = this.map.get(name)
     if (!rec?.owner) return
