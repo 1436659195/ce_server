@@ -146,6 +146,16 @@ export class TermRegistry {
     this.save()
   }
 
+  adopt(account: string, includes: (id: string) => boolean) {
+    let changed = false
+    for (const { owner } of this.map.values()) {
+      if (!owner || !includes(owner.id)) continue
+      owner.id = account
+      changed = true
+    }
+    if (changed) this.save()
+  }
+
   private save(): void {
     try {
       writeFileSync(

@@ -37,6 +37,11 @@ export class TermBuffers {
   }
 
   /** 所有有缓冲的终端名。 */
+  clear(name: string): void {
+    this.lines.delete(name)
+    this.pending.delete(name)
+  }
+
   list(): string[] {
     return [...this.lines.keys()]
   }

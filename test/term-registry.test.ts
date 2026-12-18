@@ -121,3 +121,17 @@ test('gateAttach:数字人占用的终端,人可以旁观(裁决 view,不改归�
   // 旁观也要对得上实例:指纹不符 → gone
   expect(gateAttach({ owner: ownerAgent, finger: 'f1', presentedFinger: 'f-old', phoneId: 'phone-B', agentOwned: true })).toEqual({ verdict: 'gone' })
 })
+
+test('已授权电脑的旧终端归入同一账号，保留指纹并隔离其他账号', () => {
+  const file = tmpFile()
+  const registry = new TermRegistry(file)
+  const finger = registry.assign('1')
+  registry.assign('2')
+  registry.setOwner('1', { id: 'pc_1', name: 'PC' })
+  registry.setOwner('2', { id: 'pc_2', name: 'PC' })
+  registry.adopt('owner', id => id === 'pc_1')
+  const fresh = new TermRegistry(file)
+  expect(fresh.fingerOf('1')).toBe(finger)
+  expect(fresh.ownerOf('1')?.id).toBe('owner')
+  expect(fresh.ownerOf('2')?.id).toBe('pc_2')
+})

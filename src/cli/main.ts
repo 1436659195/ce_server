@@ -38,8 +38,7 @@ import { generateHooksConfig, handleHookBody } from './cc-hooks'
 import { TermBuffers } from './term-buffers'
 import { loadOrCreateIdentity } from './identity'
 import { handleHttpProxy, type HttpProxyRequest } from './http-proxy'
-import { tryAcquire } from './ownership'
-import { TermRegistry, gateAttach, type AttachGate } from './term-registry'
+import { TermRegistry, gateAttach } from './term-registry'
 import { RemoteGrants, cwdWithinGrant, grantHandshake, grantUsable, grantRpcAllowed, grantTerminalAllowed, grantTicket, normalizeLogical, resolveGrantDirectory, type RemoteGrant, type RemoteCollaborationScope } from './remote-grants'
 import { sameCollaborationScope } from './remote-peer'
 import { collaborationGrantScope } from './bot-runtime/collaboration'
@@ -586,8 +585,8 @@ async function main(): Promise<void> {
   const authorized = loadAuthorized()
   let currentPin = pairingMode === 'pin' ? (arg('pin') ?? loadPin() ?? randomPin()) : ''
   if (currentPin) savePin(currentPin) // 显式 --pin 也落盘:下次不带参启动沿用同一枚,手机记住的 PIN 不作废
-  // 终端占用:terminalName → owner phoneId。Task 4 的 tryAcquire 接入填充;此处先声明供输出寻路 + phoneLeft 清理。
-  const terminalOwner = new Map<string, string>()
+  const accountOf = (id: string) => phoneKeys.get(id)?.owner ?? id
+  const termReplay = new Map<string, string>()
   const terms = new Map<string, WebSocket>() // terminalName → 本地 terminado WS(跨重连复用)
 
   // managed 终端集落盘(~/.ce/managed-terminals.json):terms 是内存态,daemon 重启即空 →
@@ -928,6 +927,7 @@ async function main(): Promise<void> {
   function disconnectControllers(owner: string, all = false) {
     for (const [id, peer] of phoneKeys) if (peer.owner === owner && (all || !controllers.active(owner, id))) {
       phoneKeys.delete(id)
+      for (const viewers of termViewers.values()) viewers.delete(id)
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'mori-route', id, owner: null }))
     }
   }
@@ -982,46 +982,59 @@ async function main(): Promise<void> {
   /** 广播 termGone 给所有已配对手机(死亡是全局事实,谁知道谁清理;不按 terminalOwner 定向
    *  —— 死亡时该映射已被 terminado close 清掉,定向必丢)。 */
   function broadcastTermGone(name: string): void {
+    termViewers.delete(name)
+    termReplay.delete(name)
+    buffers.clear(name)
     for (const phoneId of phoneKeys.keys()) sendTermGone(name, phoneId)
   }
 
-  /** 接管成功登记:transient 占用(输出寻路用)+ 持久归属(游离 → 归属态;幂等)。 */
-  function acquireTerm(name: string, phoneId: string): boolean {
-    if (!tryAcquire(terminalOwner, name, phoneId).ok) return false
-    termRegistry.setOwner(name, { id: phoneId, name: phoneKeys.get(phoneId)?.name ?? '' })
-    return true
+  function claimTerm(name: string, id: string) {
+    termRegistry.setOwner(name, { id: accountOf(id), name: phoneKeys.get(id)?.name ?? '' })
   }
 
-  /** 现拉一次 Jupyter live 列表并 observe。接管验活的 unknown 兜底:不在册可能只是对账陈旧
-   *  (终端刚在 PC 端创建),刷新一次再判;失败静默(维持旧 registry,失败 ≠ 全死)。 */
   async function refreshRegistry(): Promise<void> {
     try {
-      termRegistry.observe((await listTerminalsRetry(jupyter)).map((t) => t.name))
+      for (const name of termRegistry.observe((await listTerminalsRetry(jupyter)).map(t => t.name))) broadcastTermGone(name)
     } catch {
       /* Jupyter 不可达/重启中:维持旧对账结果 */
     }
   }
 
-  /** 终端输出寻路:发给属主;属主是远程数字人时,同时发给正在看的人(归属不变)。 */
   function sendTermOutput(name: string, out: string): void {
-    const owner = terminalOwner.get(name)
-    if (owner) encryptThenSend(FrameType.TermOutput, enc.encode(out), { sid: name, targetPhoneId: owner })
-    for (const viewer of termViewers.get(name) ?? []) {
-      if (viewer !== owner && phoneKeys.has(viewer)) encryptThenSend(FrameType.TermOutput, enc.encode(out), { sid: name, targetPhoneId: viewer })
+    const stream = (termReplay.get(name) ?? '') + out
+    termReplay.set(name, stream.length > 98304 ? stream.slice(-65536) : stream)
+    const bytes = enc.encode(out)
+    for (const targetPhoneId of termViewers.get(name) ?? []) encryptThenSend(FrameType.TermOutput, bytes, { sid: name, targetPhoneId })
+  }
+
+  async function writeTerm(name: string, id: string, command: unknown[], finger?: string) {
+    const peer = phoneKeys.get(id)
+    if (!peer) return
+    if (!termRegistry.fingerOf(name)) await refreshRegistry()
+    if (peer !== phoneKeys.get(id)) return
+    const owner = termRegistry.ownerOf(name)
+    const grant = currentPeerGrant(id)
+    if (peer.grant && (!grantUsable(grant) || !grantTerminalAllowed(owner, id, name, grant))) return denyAttach(name, id, '')
+    const gate = gateAttach({ owner, finger: termRegistry.fingerOf(name), presentedFinger: finger, phoneId: accountOf(id), agentOwned: ownedByAgent(owner?.id) })
+    if (gate.verdict === 'denied') return denyAttach(name, id, gate.occupiedBy)
+    if (gate.verdict === 'gone' || gate.verdict === 'unknown') return sendTermGone(name, id)
+    if (gate.verdict === 'ok' && !owner) claimTerm(name, id)
+    const tws = ensureTerm(name)
+    let viewers = termViewers.get(name)
+    if (!viewers) termViewers.set(name, viewers = new Set())
+    if (!viewers.has(id)) {
+      viewers.add(id)
+      const replay = termReplay.get(name)
+      if (replay) encryptThenSend(FrameType.TermOutput, enc.encode(replay), { sid: name, targetPhoneId: id })
     }
+    tws.send(JSON.stringify(command))
   }
-  /** 旁观者登记:人打开数字人占用的终端时调用,输出从此也发给他。 */
-  function addViewer(name: string, phoneId: string): void {
-    let set = termViewers.get(name)
-    if (!set) termViewers.set(name, (set = new Set()))
-    set.add(phoneId)
-  }
-  /** 硬删一个 Jupyter 终端:关 ce 侧 WS、出册、清旁观者、Jupyter DELETE。cc 会话不走这里。 */
+
   async function destroyTerminal(name: string): Promise<void> {
     const tws = terms.get(name)
-    if (tws) expectedCloses.add(name)
+    if (tws) expectedCloses.add(tws)
     try { await deleteJupyterTerminal(baseUrl, token, name) }
-    catch (error) { expectedCloses.delete(name); throw error }
+    catch (error) { if (tws) expectedCloses.delete(tws); throw error }
     if (tws) {
       try {
         tws.close()
@@ -1030,29 +1043,11 @@ async function main(): Promise<void> {
       }
       terms.delete(name)
     }
-    terminalOwner.delete(name) // 释放占用(终端已删,owner 无意义)
     termRegistry.remove(name) // 硬删 → 出册(指纹/归属随终端一起消失)
     managedTerms.remove(name) // 硬删 → 不再 managed(杀 app 重开不恢复)
-    termViewers.delete(name)
+    broadcastTermGone(name)
   }
-  /**
-   * 接上某终端前的统一裁决(resize 与 stdin 共用):
-   *  - 远程数字人(带凭证的对端)只能动自己建的终端,cc 会话与别人的终端一律不行;
-   *  - 属主是远程数字人、来的是人 → view(旁观:输出也发给他,归属不变);
-   *  - 其余沿用 gateAttach:别人的归属拒;指纹不符判死;不在册待刷新。
-   */
-  async function judgeAttach(name: string, srcPhone: string, presentedFinger?: string): Promise<AttachGate> {
-    const owner = termRegistry.ownerOf(name)
-    if (peerGrant(srcPhone) && (!grantUsable(currentPeerGrant(srcPhone)) || !grantTerminalAllowed(owner, srcPhone, name, currentPeerGrant(srcPhone)))) return { verdict: 'denied', occupiedBy: owner?.name ?? '' }
-    const input = { owner, finger: termRegistry.fingerOf(name), presentedFinger, phoneId: srcPhone, agentOwned: ownedByAgent(owner?.id) }
-    let gate = gateAttach(input)
-    if (gate.verdict === 'unknown') {
-      await refreshRegistry()
-      gate = gateAttach({ ...input, owner: termRegistry.ownerOf(name), finger: termRegistry.fingerOf(name) })
-    }
-    return gate
-  }
-  /** 撤销远程授权:通知对端、关它的终端、清通道。之后这个对端编号只认凭证,而凭证已失效。 */
+
   async function revokeGrant(grant: RemoteGrant): Promise<void> {
     remoteGrants.revoke(grant.id)
     encryptThenSend(FrameType.Control, enc.encode(JSON.stringify({ op: 'grantRevoked', grantId: grant.id })), { targetPhoneId: grant.peerId })
@@ -1092,7 +1087,7 @@ async function main(): Promise<void> {
   //    事件)→ 非预期断开立刻点名,死亡发现从「≤60s」提到秒级 —— 堵「电脑端杀旧建新同号
   //    复用挤进轮询间隙」的错粘窗口。预期内的关闭(ce 主动 detach/硬删)不点名,见
   //    expectedCloses;close 成串(Jupyter 重启断全部 WS)由 CloseProbe 合并成一次点名。
-  const expectedCloses = new Set<string>()
+  const expectedCloses = new WeakSet<WebSocket>()
   const closeProbe = new CloseProbe(() => reconcileTerminals())
 
   // 按 terminal name 懒开/重连 terminado WS(路径无 /api 前缀);输出加密回传。
@@ -1106,6 +1101,8 @@ async function main(): Promise<void> {
     // syncSize/resize 落在 CONNECTING 窗口会各自新开一条 terminado WS,多条 WS 各自把同一份
     // 输出转给手机 → 重复输出 N 次(只有 CLOSING/CLOSED 才重连)。
     if (cached && (cached.readyState === WebSocket.OPEN || cached.readyState === WebSocket.CONNECTING)) return cached
+    termReplay.delete(name)
+    buffers.clear(name)
     const tws = new WebSocket(`${wsBase}/terminals/websocket/${name}?token=${token}`)
     const pending: string[] = [] // CONNECTING 期间缓冲,防 set_size/stdin 丢失
     const origSend = tws.send.bind(tws)
@@ -1120,6 +1117,7 @@ async function main(): Promise<void> {
       pending.length = 0
     })
     tws.on('message', (data) => {
+      if (terms.get(name) !== tws) return
       try {
         const msg = JSON.parse(dec.decode(data as Uint8Array))
         if (!Array.isArray(msg)) return
@@ -1141,12 +1139,13 @@ async function main(): Promise<void> {
       // 守卫:仅当关闭的仍是 terms 当前登记的本条 WS 才释放 —— ensureTerm 重连时,
       // 旧 WS 的延迟 close 不应误清刚由新 WS 的 attach 设上的新 owner。
       if (terms.get(name) !== tws) return
-      terminalOwner.delete(name)
+      terms.delete(name)
+      termReplay.delete(name)
       termViewers.delete(name)
       // 即时死亡点名:非预期断开(不是 ce 主动 detach/硬删)= 终端多半死了。当场对账:
       // name 已不在 live 列表 → 秒级出册 + 广播 termGone;还在 → 只是 app 侧刷新的
       // detach(终端活着),不动。极端竞态(名单更新略晚于挂断)由 60s 轮询兜底。
-      if (expectedCloses.delete(name)) return // ce 主动关的:终端没死(硬删已在 RPC 分支就地出册)
+      if (expectedCloses.delete(tws)) return // ce 主动关的:终端没死(硬删已在 RPC 分支就地出册)
       closeProbe.trigger()
     })
     tws.on('error', (e) => {
@@ -1208,9 +1207,6 @@ async function main(): Promise<void> {
             // 【保留 phoneKeys(sharedKey)】:让 ce 在手机离线期间仍能加密推 AgentEvent 帧 → 中继 per-phone
             //   缓冲 → 手机重连补发(治「锁屏丢回复」)。sharedKey 配对时建立、持久,重连复用同一把,保留无安全风险
             //   (中继零信任只转密文、不解密)。重连握手时 phoneKeys 被同 key 覆盖,无残留。
-            for (const [tname, owner] of terminalOwner) {
-              if (owner === notice.phoneId) terminalOwner.delete(tname) // 终端占用随连接重置
-            }
             for (const viewers of termViewers.values()) viewers.delete(notice.phoneId) // 旁观关系随连接重置
             // 【不杀管家/agent】。手机瞬时断连(后台/切应用致 WS 冻结重连)极常见,此时杀进程会让重连后接到
             //   已死 sid → 发消息无响应。留活,重连后续接同一会话。「移除服务器不回来」→ 6h 回收计时兜底(重连取消)。
@@ -1266,25 +1262,7 @@ async function main(): Promise<void> {
               typeof msg.rows === 'number' &&
               typeof msg.cols === 'number'
             ) {
-              // 接管门禁(归属 + 验活):① 别人的归属终端 → attachDenied(防抢);
-              // ② 指纹不符 / 不在册(刷新后仍不在)= 终端已死或被同名重建 → termGone,
-              //    不 ensureTerm(治「+ 面板陈列表接管死终端变白屏」)。
-              const gate = await judgeAttach(frame.sid, srcPhone, msg.finger)
-              if (gate.verdict === 'denied') {
-                denyAttach(frame.sid, srcPhone, gate.occupiedBy)
-              } else if (gate.verdict === 'gone' || gate.verdict === 'unknown') {
-                sendTermGone(frame.sid, srcPhone)
-              } else if (gate.verdict === 'view') {
-                // 旁观:输出同时发给来人,归属不变;尺寸跟随来人(他看到的就是这个尺寸)
-                addViewer(frame.sid, srcPhone)
-                ensureTerm(frame.sid).send(JSON.stringify(['set_size', msg.rows, msg.cols]))
-              } else if (acquireTerm(frame.sid, srcPhone)) {
-                const tws = ensureTerm(frame.sid)
-                tws.send(JSON.stringify(['set_size', msg.rows, msg.cols])) // ensureTerm 自缓冲(CONNECTING 时)
-              } else {
-                // gate 放行后仍抢输 = 极窄竞态(另一手机同刻先 acquire):按原先到先得拒
-                denyAttach(frame.sid, srcPhone, phoneKeys.get(terminalOwner.get(frame.sid) ?? '')?.name ?? '?')
-              }
+              await writeTerm(frame.sid, srcPhone, ['set_size', msg.rows, msg.cols], msg.finger)
             }
             return
           } catch {
@@ -1358,6 +1336,7 @@ async function main(): Promise<void> {
             addAuthorized(phoneId, name)
           }
           disconnectControllers(owner)
+          if (claim) termRegistry.adopt(owner, id => id.startsWith('pc_') && !!controllers.active(owner, id))
           phoneKeys.set(phoneId, { sharedKey, name, owner })
           if (claim) ws?.send(JSON.stringify({ type: 'mori-route', id: phoneId, owner }))
           connectionEvent('peer.authenticated', { connectionId, peerId: phoneId, remote: false })
@@ -1456,7 +1435,7 @@ async function main(): Promise<void> {
             const terminals = toRemoteTerminals(all, managedSet).map((t) => ({
               ...t,
               finger: termRegistry.fingerOf(t.name),
-              ownedByMe: termRegistry.ownerOf(t.name)?.id === srcPhone,
+              ownedByMe: termRegistry.ownerOf(t.name)?.id === accountOf(srcPhone),
               occupiedBy: termRegistry.ownerOf(t.name)?.name ?? null,
             }))
             // CC 对话 agent 会话(cc-*)不是 Jupyter 终端 → 补进列表让手机恢复(标 managed=true,
@@ -1482,6 +1461,8 @@ async function main(): Promise<void> {
               resp = { ok: true }
             } else if (grant && !grantTerminalAllowed(owner, srcPhone, termName, grant)) {
               resp = { ok: false, error: '远程授权只能关闭自己创建的终端' }
+            } else if (owner && owner.id !== accountOf(srcPhone) && !ownedByAgent(owner.id)) {
+              resp = { ok: false, error: '只能关闭自己的终端' }
             } else if (termName.startsWith('cc-')) {
               // CC 对话 agent 会话:停 agent-runner(非 Jupyter 终端,无 terminado/DELETE)
               agentRunner.stop(termName)
@@ -1496,15 +1477,17 @@ async function main(): Promise<void> {
             //   Jupyter 终端仍在(GET /api/terminals 仍返回)→「+」面板可见、可重新接管。
             const termName = (req as { name?: string }).name!
             const termOwner = termRegistry.ownerOf(termName)
+            const viewers = termViewers.get(termName)
+            viewers?.delete(srcPhone)
             if (grant && !grantTerminalAllowed(termOwner, srcPhone, termName, grant)) {
               resp = { ok: false, error: '远程授权只能移除自己创建的终端' }
             } else if (grant) {
               // 数字人「移除」自己的终端 = 关掉(它不该留着孤儿会话)
               await destroyTerminal(termName)
               resp = { ok: true }
-            } else if (!termName.startsWith('cc-') && ownedByAgent(termOwner?.id)) {
-              // 人在看数字人的终端时关掉页面:只取消旁观,不动数字人的会话(要真关用「关闭终端」)
-              termViewers.get(termName)?.delete(srcPhone)
+            } else if (termOwner && termOwner.id !== accountOf(srcPhone) && !ownedByAgent(termOwner.id)) {
+              resp = { ok: false, error: '只能移除自己的终端' }
+            } else if (ownedByAgent(termOwner?.id) || (req as { refresh?: boolean }).refresh || viewers?.size) {
               resp = { ok: true }
             } else if (termName.startsWith('cc-')) {
               agentRunner.stop(termName) // CC agent 软移除 = 停(无「Jupyter 终端保留」语义)
@@ -1512,7 +1495,7 @@ async function main(): Promise<void> {
             } else {
               const tws = terms.get(termName)
               if (tws) {
-                expectedCloses.add(termName) // 主动关闭:close 处理器据此跳过「死亡点名」
+                expectedCloses.add(tws) // 主动关闭:close 处理器据此跳过「死亡点名」
                 try {
                   tws.close()
                 } catch {
@@ -1520,7 +1503,9 @@ async function main(): Promise<void> {
                 }
                 terms.delete(termName)
               }
-              terminalOwner.delete(termName) // 软移除也释放占用:别人可从「+」面板重新接管
+              termViewers.delete(termName)
+              termReplay.delete(termName)
+              buffers.clear(termName)
               termRegistry.releaseOwner(termName) // 释放归属(归属 → 游离,别人可接管);finger 保留 —— 终端还活着,属主再接管凭它找回改名
               managedTerms.remove(termName) // 软移除 = 用户显式不要 → 不再 managed(同硬删语义)
               resp = { ok: true }
@@ -1563,9 +1548,8 @@ async function main(): Promise<void> {
                 typeof (resp.data as { name?: string }).name === 'string'
               ) {
                 const newName = (resp.data as { name: string }).name
-                terminalOwner.set(newName, srcPhone)
                 const finger = termRegistry.assign(newName) // 新实例入册(分配指纹)
-                termRegistry.setOwner(newName, { id: srcPhone, name: phoneKeys.get(srcPhone)?.name ?? '' }) // 创建者即属主
+                claimTerm(newName, srcPhone)
                 managedTerms.add(newName) // 新建即经手 → managed
                 resp = { ok: true, data: { name: newName, finger } }
               }
@@ -1792,27 +1776,7 @@ async function main(): Promise<void> {
           }
           // 接管门禁(同 resize):归属校验(防抢)+ 验活(死了/被同名重建 → termGone,不懒开)。
           // stdin 不带指纹(旧协议就是裸文本),指纹校验由「在册与否」承担。
-          const gate = await judgeAttach(name, srcPhone)
-          if (gate.verdict === 'denied') {
-            denyAttach(name, srcPhone, gate.occupiedBy)
-            break
-          }
-          if (gate.verdict === 'gone' || gate.verdict === 'unknown') {
-            sendTermGone(name, srcPhone)
-            break
-          }
-          if (gate.verdict === 'view') {
-            // 旁观者也能敲字(插手);归属不变
-            addViewer(name, srcPhone)
-            ensureTerm(name).send(JSON.stringify(['stdin', text]))
-            break
-          }
-          if (!acquireTerm(name, srcPhone)) {
-            denyAttach(name, srcPhone, phoneKeys.get(terminalOwner.get(name) ?? '')?.name ?? '?')
-            break
-          }
-          const tws = ensureTerm(name)
-          tws.send(JSON.stringify(['stdin', text])) // ensureTerm 自缓冲(CONNECTING 时)
+          await writeTerm(name, srcPhone, ['stdin', text])
           break
         }
         case FrameType.ButlerStdin: {
@@ -1900,7 +1864,7 @@ async function main(): Promise<void> {
       if (ws !== curWs || shuttingDownRuntime) return
       console.log(`[ce] 中继断开,${reconnectDelay}ms 后重连`)
       phoneKeys.clear() // 中继断了:所有 phone 通道失效,重连后手机重新握手派生
-      terminalOwner.clear() // 占用随连接重置(手机重连后重新 attach/tryAcquire)
+      termViewers.clear()
       // 【不清 termRegistry】:指纹/归属是磁盘态,跨断连/重启存活 —— 归属保护不因中继抖动失效。
       approvals.cancelAll('deny') // 挂起的 hook 审批全拒:手机此刻不可达,deny 让 CC 早结(不干等 55s 超时)
       // 【不杀管家】(同 phoneLeft 理由:管家是 ce 侧长驻进程)。中继重连后手机也重连,管家按 owner 续接;
