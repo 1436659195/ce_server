@@ -74,3 +74,22 @@ test('backend opens the same deterministic attachment vector as the App',()=>{
  const manifest={v:2 as const,kind:'blob' as const,cipher:'xsalsa20-poly1305' as const,cipherHash:'56d32b32ec216a9095f2353ebed1ff688febdb4b212095f86391fc71eea141e3',plainHash:'0b03e56ee1e0d861f2023dcc0554f0197910c8cc4548e3f9f851a58bba3deeda',fileKey:'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=',plainSize:30,cipherSize:70,name:'fixture.txt',mime:'text/plain',hosts:[],access:[]}
  expect(new TextDecoder().decode(decryptBlob(manifest,cipherBytes))).toBe('Agent_NET encrypted attachment')
 })
+
+test('message references survive expiry and quota pressure without extending read grants',()=>{
+ let now=10
+ const {vault}=fixture({now:()=>now,ttlMs:100,draftTtlMs:50,maxBytes:120})
+ const put=(id:string)=>{
+  const {manifest,cipherBytes}=encryptBlob(plain,{name:id,mime:'text/plain'})
+  const grant=()=>vault.issueCapability({ownerId:'owner',cipherHash:manifest.cipherHash,cipherSize:manifest.cipherSize,actions:['upload','read','claim'],expiresAt:now+150})
+  const cap=grant()
+  vault.put(cap,cipherBytes,{requestId:id})
+  return {cap,grant,cipherBytes}
+ }
+ const sent=put('sent')
+ vault.claim(sent.cap,'room:1')
+ now+=200
+ expect(vault.gc().removed).toBe(0)
+ expect(()=>vault.read(sent.cap)).toThrow()
+ expect(()=>put('new')).toThrow('storage_full')
+ expect(vault.read(sent.grant())).toEqual(sent.cipherBytes)
+})

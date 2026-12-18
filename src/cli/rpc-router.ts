@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { RpcRequest, RpcResponse } from './bridge'
 import type { ChatHub } from './chat'
 import type { HostMetricsSampler } from './host-metrics'
@@ -72,8 +73,12 @@ export function createDomainRpcRouter(deps: DomainRpcDeps): (req: RpcRequest, ct
 
     'chat.botMigrate': (req, { srcPhone }) => chatHub.botMigrate(req as unknown as Parameters<ChatHub['botMigrate']>[0], srcPhone),
     'chat.botRuntime': async (req, { srcPhone }) => {
-      const q = req as { name?: string; botId?: string; conversationId?: string }
-      return chatHub.botRuntime(q.botId ?? q.name ?? '', srcPhone, q.conversationId)
+      const q = req as { name?: string; botId?: string; conversationId?: string; ifNoneMatch?: string }
+      const result = await chatHub.botRuntime(q.botId ?? q.name ?? '', srcPhone, q.conversationId)
+      if (typeof q.ifNoneMatch !== 'string' || !result.ok || !result.data) return result
+      const { updatedAt, ...view } = result.data
+      const etag = createHash('sha256').update(JSON.stringify(view)).digest('hex')
+      return { ok: true, data: q.ifNoneMatch === etag ? { etag, updatedAt } : { etag, ...result.data } }
     },
 
     'chat.botOnboardingRetry': async (req, { srcPhone }) => {

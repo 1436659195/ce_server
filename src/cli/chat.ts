@@ -39,6 +39,7 @@ import { fullAccessPermissions } from './bot-runtime/worker-policy'
 import { initialEngines, type InitialEngines } from './bot-runtime/engines'
 import { digitalPersonDirectory, digitalPersonProfile, digitalPersonPublicRole, validateDigitalPerson, type DigitalPersonState } from './bot-onboarding'
 import { isBlindAttachment } from './messaging/attachment-transport'
+import { BLOB_CHUNK_BYTES } from '../shared/blob-protocol'
 import { MessagingHost } from './messaging/host'
 import { DigitalPersonMessagingBridge } from './bot-runtime/messaging-bridge'
 import type { AccountContext, MessagingMessage } from '../shared/messaging'
@@ -1941,6 +1942,28 @@ export class ChatHub {
       if (!actor) throw new Error('not_authorized')
       const op = String(body.op ?? '')
       if (op === 'accounts') return { ok: true, data: this.messenger.store.accounts().filter(account => account.ownerId === actor).map(account => ({ ...account, assistantDetached: this.messenger.store.setting(`executor-detached:${account.id}`) === true })) }
+      if (op === 'attachmentCopy') {
+        const ref = String(body.messageRef ?? ''), room = String(body.roomId ?? '')
+        const offset = Number(body.offset), length = Number(body.length)
+        if (!room || !ref || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || length > BLOB_CHUNK_BYTES) throw new Error('invalid_range')
+        for (const account of this.messenger.store.accounts()) {
+          if (account.disabled || account.ownerId !== actor || !this.messenger.store.membership(account.id, room)?.active) continue
+          const message = this.messenger.store.visibleMessage(account.id, ref)
+          if (!message || message.roomId !== room || message.revokedAt) continue
+          const blob = message.attachments?.find(a => isBlindAttachment(a) && a.cipherHash === body.cipherHash)
+          if (!isBlindAttachment(blob) || offset + length > blob.plainSize) continue
+          const copy = this.communication.blobStore.uploadsByOwnerHash(actor, blob.plainHash)
+            .find(u => u.roomId === room && u.accountId === account.id && u.requestId === 'received_' + blob.cipherHash && u.size === blob.plainSize)
+          if (copy) {
+            const result = this.botAttachment(account.id, actor, { kind: 'upload', id: copy.id }, offset, length, room)
+            if (result.ok) return result
+          }
+          if (message.authorAccountId !== account.id) continue
+          const file = this.runtime?.store.artifacts(account.id).find(a => a.hash === blob.plainHash && a.size === blob.plainSize)
+          if (file) return this.botAttachment(account.id, actor, { kind: 'artifact', id: file.id }, offset, length, room)
+        }
+        throw new Error('attachment_unavailable')
+      }
       if (op !== 'executorUnbind') return this.communication.operation(body, actor)
       const account = this.communication.account(String(body.accountId ?? body.botId ?? body.name ?? ''), actor)
       if (op === 'executorUnbind') {
