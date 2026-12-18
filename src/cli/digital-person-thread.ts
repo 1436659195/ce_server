@@ -15,7 +15,7 @@ import { MessagingLocalApi } from './messaging/local-api'
 import type { RpcRequest, RpcResponse } from './bridge'
 
 interface Launch {
-  entry: string
+  entry?: string
   cid: string
   identity: { privateKey: Uint8Array; publicKey: Uint8Array }
   root: string
@@ -214,19 +214,20 @@ export function runDigitalPersonThread() {
 export function digitalPersonThread(options: Launch, handlers: Host, owners: Set<string>) {
   const pending = new Map<number, (message: Result) => void>()
   let thread: Worker | undefined, restart: ReturnType<typeof setTimeout> | undefined
-  let next = 0, stopped = false, delay = 1000, registered = false, endpoint = ''
+  let next = 0, ready = false, stopped = false, delay = 1000, registered = false, endpoint = ''
   const send = <K extends keyof Consumer>(op: K, ...args: Parameters<Consumer[K]>) => { thread?.postMessage({ op, args }) }
   function launch() {
     if (stopped) return
-    const current = new Worker(new URL(options.entry), {workerData:options})
+    const current = new Worker(options.entry ?? Bun.main, {workerData:options})
     thread = current
     current.on('message', message => {
-      if (message.ready) delay = 1000
+      if (message.ready) { ready = true; delay = 1000 }
       else if (message.id) { pending.get(message.id)?.(message); pending.delete(message.id) }
       else void handleHostRequest(message, handlers)
     })
     current.on('error', error => console.error('[ce:bot] 数字人线程异常', (error as Error).message))
     current.once('exit', code => {
+      ready = false
       thread = undefined
       for (const [id, reject] of pending) reject({ id, error:'数字人线程已退出' })
       pending.clear()
@@ -250,6 +251,7 @@ export function digitalPersonThread(options: Launch, handlers: Host, owners: Set
   }
   launch()
   return {
+    get ready() { return ready },
     recover: (...args: Parameters<ChatHub['recover']>) => call('recover', ...args).catch(error => ({ ok: false, error: error.message })),
     authorize(owner: string) { send('authorize', owner) },
     endpoint(value: string) { send('endpoint', endpoint = value) },
