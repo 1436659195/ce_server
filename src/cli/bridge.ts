@@ -29,6 +29,7 @@ export interface HostBackend {
 /** 前端发来的 RPC 请求(明文 JSON,解密后)。op 为 string 以兜住未知操作。 */
 export interface RpcRequest {
   probeOnly?: boolean
+  title?: string
   op: string
   path?: string
   cwd?: string

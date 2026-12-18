@@ -762,7 +762,14 @@ async function main(): Promise<void> {
 
   /** 终端死亡通知:Control{op:'termGone'}。手机据此把对应 tab 标死(死面板)+ 清该编号的
    *  持久改名/类型(实例没了,编号可能被新终端复用,不许错粘)。 */
+  function shareControl(k: string, name: string, source: string) {
+    for (const id of phoneKeys.keys()) {
+      if (id !== source && wsOf(id) === wsOf(source)) offerControl(k, name, id)
+    }
+  }
+
   function offerControl(k: string, name: string, device: string) {
+    if (termRegistry.ownerOf(k)?.id !== wsOf(device)) return
     const control = termRegistry.control(k, device)
     if (control) encryptThenSend(FrameType.Control, enc.encode(JSON.stringify({
       op: 'termControl', name, finger: termRegistry.fingerOf(k), control,
@@ -1265,6 +1272,17 @@ async function main(): Promise<void> {
             } catch (error) {
               resp = { ok: false, error: (error as Error).message }
             }
+          } else if (req.op === 'renameTerminal') {
+            const { name, finger, titleRevision } = req as RpcRequest & { name: string; finger: string; titleRevision: number }
+            const owner = wsOf(srcPhone)
+            const k = termKey(owner, name)
+            if (typeof name === 'string' && termRegistry.rename(k, owner, finger, titleRevision, req.title)) {
+              shareControl(k, name, srcPhone)
+              resp = { ok: true, data: termRegistry.control(k, srcPhone) }
+            } else {
+              offerControl(k, name, srcPhone)
+              resp = { ok: false, error: '终端名称未保存，请刷新后重试' }
+            }
           } else if (req.op === 'takeTerminal') {
             const { name, finger, revision } = req as RpcRequest & { name: string; finger: string; revision: number }
             const owner = wsOf(srcPhone)
@@ -1410,8 +1428,9 @@ async function main(): Promise<void> {
                 const k = termKey(wsId, newName)
                 joinTermViewer(wsId, newName, srcPhone)
                 const finger = termRegistry.assign(k)
-                termRegistry.setOwner(k, { id: wsId, driver: srcPhone, name: phoneKeys.get(srcPhone)?.name ?? '' })
+                termRegistry.setOwner(k, { id: wsId, driver: srcPhone, name: phoneKeys.get(srcPhone)?.name ?? '' }, req.title)
                 managedTerms.add(k)
+                if (termType === 'terminal') shareControl(k, newName, srcPhone)
                 resp = { ok: true, data: { name: newName, finger, control: termRegistry.control(k, srcPhone) } }
               } catch (e) {
                 resp = { ok: false, error: (e as Error).message }
