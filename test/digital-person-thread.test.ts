@@ -23,6 +23,7 @@ test('数字人独立线程处理同步与异步主机请求，透传消息接�
   try {
     service.boot()
     const identity = await service.rpc({op:'chat.machineIdentity'},'owner')
+    expect(service.ready).toBe(true)
     expect(identity).toMatchObject({ok:true, data:{sid:'test-sid', machineId:'test'}})
     expect(existsSync(join(root,'bot-runtime.sqlite'))).toBe(true)
     expect((await service.local({op:'roster'})).ok).toBe(true)
@@ -49,12 +50,14 @@ test('消息线程启动失败时结束未决请求，修复后自动恢复且�
   try {
     const identity = () => service.rpc({op:'chat.machineIdentity'},'owner')
     expect((await identity())?.ok).toBe(false)
+    expect(service.ready).toBe(false)
     await Bun.write(token,'x'.repeat(48))
     let result
     for (let n=0; n<100 && !result?.ok; n++) {
       await Bun.sleep(50)
       result = await identity()
     }
+    expect(service.ready).toBe(true)
     expect(result).toMatchObject({ok:true,data:{sid:'test-sid'}})
     expect(existsSync(join(root,'bot-runtime.sqlite'))).toBe(false)
   } finally { await service.close(); rmSync(root,{recursive:true,force:true}) }
