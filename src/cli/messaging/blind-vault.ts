@@ -62,7 +62,7 @@ export class BlindVault {
   private upload(grant:SignedGrant,id:string):Upload{const row=this.db.query('SELECT * FROM uploads WHERE id=?').get(id) as Upload|null;if(!row||row.owner_id!==grant.ownerId||row.hash!==grant.cipherHash||row.size!==grant.cipherSize||row.state==='cancelled')throw new Error('upload_not_found');return row}
   private receipt(grant:SignedGrant):BlobCustodyReceipt{const object=this.object(grant.ownerId,grant.cipherHash);if(!object)throw new Error('blob_expired');return{deviceId:this.deviceId,ownerId:grant.ownerId,cipherHash:grant.cipherHash,cipherSize:grant.cipherSize,storedAt:object.created_at}}
   private protected(ownerId:string,hash:string):boolean{
-    return Boolean(this.db.query('SELECT 1 FROM leases WHERE owner_id=? AND hash=? AND expires_at>? LIMIT 1').get(ownerId,hash,this.now()))||Boolean(this.db.query("SELECT 1 FROM uploads WHERE owner_id=? AND hash=? AND draft_id IS NOT NULL AND state<>'cancelled' AND updated_at>? LIMIT 1").get(ownerId,hash,this.now()-this.draftTtlMs))
+    return Boolean(this.db.query('SELECT 1 FROM refs WHERE owner_id=? AND hash=? LIMIT 1').get(ownerId,hash))||Boolean(this.db.query('SELECT 1 FROM leases WHERE owner_id=? AND hash=? AND expires_at>? LIMIT 1').get(ownerId,hash,this.now()))||Boolean(this.db.query("SELECT 1 FROM uploads WHERE owner_id=? AND hash=? AND draft_id IS NOT NULL AND state<>'cancelled' AND updated_at>? LIMIT 1").get(ownerId,hash,this.now()-this.draftTtlMs))
   }
   private used(ownerId:string):number{
     const stored=(this.db.query('SELECT COALESCE(SUM(size),0) n FROM objects WHERE owner_id=?').get(ownerId) as {n:number}).n
@@ -76,6 +76,7 @@ export class BlindVault {
     this.db.query('INSERT INTO tombstones(owner_id,hash,expired_at) VALUES(?,?,?) ON CONFLICT(owner_id,hash) DO UPDATE SET expired_at=excluded.expired_at').run(object.owner_id,object.hash,this.now())
   }
   private makeRoom(ownerId:string,additional:number):void{
+    if(this.used(ownerId)+additional<=this.maxBytes)return
     this.gc(ownerId)
     for(const object of this.db.query('SELECT * FROM objects WHERE owner_id=? ORDER BY last_accessed,hash').all(ownerId) as StoredObject[]){if(this.used(ownerId)+additional<=this.maxBytes)break;this.removeObject(object)}
     if(this.used(ownerId)+additional>this.maxBytes)throw new Error('storage_full')
@@ -165,10 +166,9 @@ export class BlindVault {
     let removed=0
     const objects=(ownerId?this.db.query('SELECT * FROM objects WHERE owner_id=? ORDER BY last_accessed').all(ownerId):this.db.query('SELECT * FROM objects ORDER BY last_accessed').all()) as StoredObject[]
     for(const object of objects){
-      const claimed=Boolean(this.db.query('SELECT 1 FROM refs WHERE owner_id=? AND hash=? LIMIT 1').get(object.owner_id,object.hash))
+      if(this.protected(object.owner_id,object.hash))continue
       const lastUpload=(this.db.query("SELECT MAX(updated_at) AS at FROM uploads WHERE owner_id=? AND hash=? AND state<>'cancelled'").get(object.owner_id,object.hash) as {at:number|null}).at??object.created_at
-      const abandoned=!claimed&&lastUpload<this.now()-this.draftTtlMs
-      if((object.last_accessed<this.now()-this.ttlMs||abandoned)&&!this.protected(object.owner_id,object.hash)){this.removeObject(object);removed++}
+      if(object.last_accessed<this.now()-this.ttlMs||lastUpload<this.now()-this.draftTtlMs){this.removeObject(object);removed++}
     }
     return{removed}
   })}

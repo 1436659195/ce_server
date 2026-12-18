@@ -172,13 +172,18 @@ export class MessagingHost {
     const ownerId = this.engine.identity(accountId).account.ownerId
     if (!ownerId) throw new Error('not_authorized')
     const scope = this.communicationScope(accountId, ownerId, roomId), attachments: NonNullable<MessagingMessage['attachments']> = []
+    const received: BlobAttachment[] = []
     const unavailableAttachments: Array<{ name: string; reason: string }> = []
     for (const attachment of message.attachments) {
       if (!isBlindAttachment(attachment)) { attachments.push(attachment); continue }
-      try { attachments.push(await this.attachmentTransport.download(scope, attachment)) }
-      catch { unavailableAttachments.push({ name: attachment.name, reason: 'unavailable_or_expired' }) }
+      try {
+        const copy = await this.attachmentTransport.download(scope, attachment)
+        received.push(copy)
+        attachments.push(copy)
+      } catch { unavailableAttachments.push({ name: attachment.name, reason: 'unavailable_or_expired' }) }
     }
     if (!this.engine.store.visibleMessage(accountId, message.ref) || this.engine.store.message(message.ref)?.revokedAt) throw new Error('not_visible')
+    if (received.length) this.blobs.claim(scope, ownerId, received)
     return { ...message, attachments, ...(unavailableAttachments.length ? { unavailableAttachments } : {}) }
   }
 
